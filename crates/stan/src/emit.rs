@@ -1546,13 +1546,18 @@ impl<'m> Emitter<'m> {
                 self.outer_size_at(*i, entry)
             }
             ("get", [x, sel @ ..]) => self.get(id, *x, sel),
+            ("sum", [x]) if self.shape(*x).is_some_and(|s| s.int && s.rank > 1) => {
+                let values = self.expr(*x)?;
+                Ok(Ex::atom(format!("sum(to_array_1d({}))", values.s)))
+            }
             ("vector", elems) => self.vector(id, elems),
             ("ones" | "zeros", [n])
                 if self.shape(id)
                     == Some(Shape {
                         rank: 1,
                         int: false,
-                    }) =>
+                    })
+                    && self.shape(*n).is_some_and(|s| s.rank == 0) =>
             {
                 let size = self.expr(*n)?;
                 self.table_fn(id, head, None, vec![size])
@@ -1564,15 +1569,6 @@ impl<'m> Emitter<'m> {
                     return Err(Refusal::not_yet(Some(id), "a `fill` of a row vector"));
                 }
                 let v = self.expr(*x)?;
-                // `fill(x, k)` of a real vector is k copies of x (§07), typed
-                // as an array of vectors: `rep_matrix(x, k)` would give k
-                // columns of x.
-                if self.shape(*x).is_some_and(|s| s.rank == 1 && !s.int)
-                    && self.shape(*n).is_some_and(|s| s.rank == 0)
-                {
-                    let k = self.expr(*n)?;
-                    return Ok(Ex::atom(format!("rep_array({}, {})", v.s, k.s)));
-                }
                 self.filled(id, &v.at(P_ATOM), *n)
             }
             ("array", [v, size, order]) => self.rank3_array(id, *v, *size, *order),
@@ -2189,9 +2185,45 @@ impl<'m> Emitter<'m> {
                 .iter()
                 .map(|&i| self.expr(i).map(|e| e.s))
                 .collect::<Result<_>>()?
+        } else if let Some(Type::Array { shape, .. }) = self.ty(n) {
+            let [Dim::Static(rank)] = &*shape else {
+                return Err(Refusal::not_yet(
+                    Some(n),
+                    "a fill with a runtime number of axes",
+                ));
+            };
+            if *rank > 5 {
+                return Err(Refusal::not_yet(Some(id), "a filled array of this rank"));
+            }
+            if self.head(r) == Some("sizeof")
+                && let [of] = self.call(r).unwrap().args[..]
+            {
+                let start = self.sizeof_form(of).map_or(0, |(_, from)| from);
+                let x = self.expr(of)?;
+                (1..=*rank as usize)
+                    .map(|i| format!("dims({})[{}]", x.s, start + i))
+                    .collect()
+            } else {
+                let sizes = self.expr(n)?.at(P_ATOM);
+                (1..=*rank).map(|i| format!("{sizes}[{i}]")).collect()
+            }
         } else {
             vec![self.expr(n)?.s]
         };
+        if matches!(self.ty(id), Some(Type::Array { elem, .. }) if matches!(*elem, Type::Array { .. }))
+        {
+            // §07 copies the whole value into each cell, including a vector-valued cell.
+            if !(1..=3).contains(&extents.len()) {
+                return Err(Refusal::not_yet(
+                    Some(id),
+                    "an array-valued fill of this rank",
+                ));
+            }
+            return Ok(Ex::atom(format!(
+                "rep_array({value}, {})",
+                extents.join(", ")
+            )));
+        }
         // An integer literal under a real result reads as a real literal.
         let value = if !sh.int && value.parse::<i64>().is_ok() {
             format!("{value}.0")
@@ -2199,15 +2231,24 @@ impl<'m> Emitter<'m> {
             value.to_string()
         };
         // Rank 3 is `array[S] matrix[K, B]`, as `array(v, [S, K, B])` is.
-        if let (3, false, [s, k, b]) = (sh.rank, sh.int, extents.as_slice()) {
+        if let (false, [s, k, b]) = (sh.int, extents.as_slice()) {
             return Ok(Ex::atom(format!(
                 "rep_array(rep_matrix({value}, {k}, {b}), {s})"
             )));
         }
-        let f = match (sh.rank, sh.int) {
+        let f = match (extents.len(), sh.int) {
             (1, false) => "rep_vector",
             (2, false) => "rep_matrix",
-            (_, true) => "rep_array",
+            (1..=3, true) => "rep_array",
+            (4 | 5, true) => {
+                // Stan's rep_array takes up to three extents or an existing array.
+                let (outer, inner) = extents.split_at(3);
+                return Ok(Ex::atom(format!(
+                    "rep_array(rep_array({value}, {}), {})",
+                    inner.join(", "),
+                    outer.join(", ")
+                )));
+            }
             _ => return Err(Refusal::not_yet(Some(id), "a filled array of this rank")),
         };
         Ok(Ex::atom(format!("{f}({value}, {})", extents.join(", "))))

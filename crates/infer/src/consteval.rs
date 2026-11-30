@@ -1164,6 +1164,22 @@ pub(crate) fn count_dims_with_zero(
             ConstEval::Val(FixedValue::Real(_)) | ConstEval::Dynamic => {}
         }
     }
+    // A size vector fixes the result rank even when its entries arrive as data.
+    if let Type::Array { shape, .. } = inf.node_annotation(node).0
+        && let [Dim::Static(rank)] = *shape
+    {
+        let rank = rank as usize;
+        if rank <= crate::ops::MAX_STRUCTURAL_RANK {
+            return (vec![Dim::Dynamic; rank].into_boxed_slice(), false);
+        }
+        inf.diags.push(Diagnostic::error_at(
+            node,
+            format!(
+                "size vector has {rank} axes, exceeding the implementation resource guard of {}",
+                crate::ops::MAX_STRUCTURAL_RANK
+            ),
+        ));
+    }
     (Box::new([Dim::Dynamic]), false)
 }
 
