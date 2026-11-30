@@ -1905,6 +1905,14 @@ fn stan_cmd(
     if let Some(path) = data {
         if !program.deferred_data.is_empty() {
             let mut loaded = module.clone();
+            // Data completion needs only the sources the emitted target reads.
+            // Keep imports and unrelated targets out of the loader's inference.
+            let roots: Vec<_> = program
+                .deferred_data
+                .iter()
+                .map(|data| loaded.intern(&data.binding))
+                .collect();
+            flatppl_core::graph::retain_reachable(&mut loaded, &roots);
             load_fixed_data(&mut loaded, &resolver, input, &source, &module)?;
             flatppl_stan::complete_data(&mut program, &loaded).map_err(refuse)?;
         }
