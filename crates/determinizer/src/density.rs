@@ -156,6 +156,7 @@ use flatppl_model_analysis::record_marginals::{RecordField, plan_record_marginal
 use flatppl_model_analysis::{
     StochasticAncestor, measure_stochastic_ancestors, sole_named_ancestor,
 };
+use std::ops::ControlFlow;
 
 #[path = "density_broadcast.rs"]
 pub(crate) mod broadcast;
@@ -1224,20 +1225,7 @@ fn substitute_applied_boundary(
     // evidence of a missed occurrence. Reachability from any value, not just from that
     // target's own value: `k(z = w, w = 0.5)` puts the ambient `w` in the output as
     // input `z`'s value, and `w`'s own value (`0.5`) does not read it.
-    let from_values: Vec<Ref> = bound
-        .iter()
-        .map(|(r, _)| *r)
-        .filter(|r| {
-            bound
-                .iter()
-                .any(|(_, value)| subtree_reaches_boundary_ref(m, *value, &[*r]).is_some())
-        })
-        .collect();
-    let checked: Vec<Ref> = bound
-        .iter()
-        .map(|(r, _)| *r)
-        .filter(|r| !from_values.contains(r))
-        .collect();
+    let checked = unread_boundary_refs(m, bound);
     if let Some(leaked) = subtree_reaches_boundary_ref(m, out, &checked) {
         let name = m.resolve(leaked.name).to_string();
         return Err(refuse(
@@ -1626,11 +1614,46 @@ fn refuse_boundary_named_query_point(
 /// [`crate::kernel::substitute_refs`]. Visiting by node and active scope preserves
 /// that distinction when the same helper is reached in several contexts.
 fn subtree_reaches_boundary_ref(m: &Module, root: NodeId, targets: &[Ref]) -> Option<Ref> {
+    visit_boundary_refs(m, [root], targets, ControlFlow::Break).break_value()
+}
+
+fn unread_boundary_refs(m: &Module, bound: &[(Ref, NodeId)]) -> Vec<Ref> {
+    let values = || bound.iter().map(|(_, v)| *v);
+    let mut unread: Vec<_> = bound.iter().map(|(r, _)| *r).collect();
+    // A nested callable can shadow local placeholders independently. Search each
+    // local on its own to avoid recording every combination of active locals.
+    let nonlocal: Vec<_> = unread
+        .iter()
+        .copied()
+        .filter(|r| r.ns != RefNs::Local)
+        .collect();
+    let _ = visit_boundary_refs(m, values(), &nonlocal, |r| {
+        unread.retain(|candidate| *candidate != r);
+        if unread.is_empty() {
+            ControlFlow::Break(r)
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    unread.retain(|r| {
+        r.ns != RefNs::Local
+            || visit_boundary_refs(m, values(), std::slice::from_ref(r), ControlFlow::Break)
+                .is_continue()
+    });
+    unread
+}
+
+fn visit_boundary_refs(
+    m: &Module,
+    roots: impl IntoIterator<Item = NodeId>,
+    targets: &[Ref],
+    mut visit: impl FnMut(Ref) -> ControlFlow<Ref>,
+) -> ControlFlow<Ref> {
     if targets.is_empty() {
-        return None;
+        return ControlFlow::Continue(());
     }
     let mut scopes = vec![targets.to_vec()];
-    let mut stack = vec![(root, 0)];
+    let mut stack: Vec<_> = roots.into_iter().map(|root| (root, 0)).collect();
     let mut visited = std::collections::HashSet::new();
     let promoted = crate::canon::promoted_input_names(m);
     while let Some((id, scope)) = stack.pop() {
@@ -1647,8 +1670,8 @@ fn subtree_reaches_boundary_ref(m: &Module, root: NodeId, targets: &[Ref]) -> Op
         }
         match m.node(id) {
             Node::Ref(r) => {
-                if let Some(hit) = scopes[scope].iter().find(|t| **t == *r) {
-                    return Some(*hit);
+                if scopes[scope].contains(r) {
+                    visit(*r)?;
                 }
                 if r.ns == RefNs::SelfMod
                     && let Some(bid) = m.binding_by_name(r.name)
@@ -1658,22 +1681,22 @@ fn subtree_reaches_boundary_ref(m: &Module, root: NodeId, targets: &[Ref]) -> Op
                     stack.push((m.declared_binding_rhs(bid), scope));
                 }
             }
-            Node::Call(c) => {
-                let entries: Vec<Ref> = match c.inputs.as_ref() {
-                    Some(Inputs::Spec(es)) => es.iter().map(|(_, r)| *r).collect(),
-                    Some(Inputs::Auto) => m
+            Node::Call(Call {
+                inputs: Some(inputs),
+                ..
+            }) => {
+                let entries: Vec<Ref> = match inputs {
+                    Inputs::Spec(es) => es.iter().map(|(_, r)| *r).collect(),
+                    Inputs::Auto => m
                         .auto_inputs_of(id)
                         .unwrap_or_default()
                         .iter()
                         .map(|(_, r)| *r)
                         .collect(),
-                    None => Vec::new(),
                 };
                 for e in &entries {
-                    if e.ns != RefNs::Local
-                        && let Some(hit) = scopes[scope].iter().find(|t| **t == *e)
-                    {
-                        return Some(*hit);
+                    if e.ns != RefNs::Local && scopes[scope].contains(e) {
+                        visit(*e)?;
                     }
                 }
                 let active: Vec<_> = scopes[scope]
@@ -1695,7 +1718,7 @@ fn subtree_reaches_boundary_ref(m: &Module, root: NodeId, targets: &[Ref]) -> Op
             _ => m.for_each_child(id, |c| stack.push((c, scope))),
         }
     }
-    None
+    ControlFlow::Continue(())
 }
 
 // ---------------------------------------------------------------------------
@@ -9269,6 +9292,66 @@ pub(crate) fn refuse_op(id: NodeId, m: &Module) -> RefuseError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boundary_reads_follow_matched_refs_and_keep_nested_scopes_distinct() {
+        let mut m = flatppl_syntax::parse("a = 1.0\nb = a\nc = 2.0").unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|name| Ref {
+            ns: RefNs::SelfMod,
+            name: m.intern(name),
+        });
+        let local = Ref {
+            ns: RefNs::Local,
+            name: m.intern("x"),
+        };
+        let local_value = m.alloc(Node::Ref(local));
+        let b_value = m.alloc(Node::Ref(b));
+        let shared = build_call(&mut m, "add", &[local_value, b_value]);
+        let functionof = m.intern("functionof");
+        let nested = m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(functionof),
+            args: Box::new([shared]),
+            named: Box::new([]),
+            inputs: Some(Inputs::Spec(Box::new([(local.name, local)]))),
+        }));
+        assert_eq!(subtree_reaches_boundary_ref(&m, nested, &[local]), None);
+        let bound = [(a, shared), (b, nested), (c, nested), (local, nested)];
+        assert_eq!(unread_boundary_refs(&m, &bound), [c]);
+    }
+
+    #[test]
+    fn many_independently_shadowed_locals_share_argument_graphs() {
+        let mut m = Module::new();
+        let pi = m.intern("pi");
+        let seed = m.alloc(Node::Const(pi));
+        let functionof = m.intern("functionof");
+        let mut value = seed;
+        let mut locals = Vec::new();
+        for i in 0..24 {
+            let local = Ref {
+                ns: RefNs::Local,
+                name: m.intern(&format!("x{i}")),
+            };
+            locals.push(local);
+            let arg = m.alloc(Node::Ref(local));
+            let body = build_call(&mut m, "add", &[value, arg]);
+            let nested = m.alloc(Node::Call(Call {
+                head: CallHead::Builtin(functionof),
+                args: Box::new([body]),
+                named: Box::new([]),
+                inputs: Some(Inputs::Spec(Box::new([(local.name, local)]))),
+            }));
+            let applied = m.alloc(Node::Call(Call {
+                head: CallHead::User(nested),
+                args: Box::new([seed]),
+                named: Box::new([]),
+                inputs: None,
+            }));
+            value = build_call(&mut m, "add", &[value, applied]);
+        }
+        let bound: Vec<_> = locals.iter().map(|r| (*r, value)).collect();
+        assert_eq!(unread_boundary_refs(&m, &bound), locals);
+    }
 
     #[test]
     fn draw_reachability_respects_the_query_boundary_on_shared_paths() {
