@@ -1052,6 +1052,78 @@ impl<'m> Emitter<'m> {
         self.unary_real("stablehlo.exponential_minus_one", a)
     }
 
+    /// `log1mexp(x) = ln(1 − eˣ)` (spec §07, domain `interval(-inf, 0)`). Above
+    /// −ln 2, `log(−expm1(x))` keeps the accuracy of `1 − eˣ` near 0; at or below
+    /// it, `log1p(−eˣ)` does. Each branch reads `x` held at an interior point of
+    /// its own range (−½ and −1), so the branch a target may also evaluate stays
+    /// finite. The held point is not the cut: `select(x > c, x, c)` folds to
+    /// `max(x, c)`, whose derivative at the tie x = c is not the branch's.
+    /// `log1mexp(0) = −inf`; above 0 the value is nan, outside the domain.
+    pub(crate) fn log1mexp(&mut self, a: &Value) -> Value {
+        let a = self.convert(a, ElemKind::Real);
+        let cut = self.constant_like(-std::f64::consts::LN_2, &a);
+        let near = self.compare("GT", &a, &cut);
+        let near_hold = self.constant_like(-0.5, &a);
+        let far_hold = self.constant_like(-1.0, &a);
+        let near_x = self.select(&near, &a, &near_hold);
+        let far_x = self.select(&near, &far_hold, &a);
+        let small = self.expm1(&near_x);
+        let small = self.neg(&small);
+        let near_v = self.log(&small);
+        let large = self.exp(&far_x);
+        let large = self.neg(&large);
+        let far_v = self.log1p(&large);
+        self.select(&near, &near_v, &far_v)
+    }
+
+    /// `softplus(x) = ln(1 + eˣ)` (spec §07). Positive `x` reads
+    /// `x + log1p(e⁻ˣ)`, the rest `log1p(eˣ)`, so no lane exponentiates a large
+    /// positive number. Each branch reads `x` held at an interior point of its
+    /// range (1 and −1), not at the cut 0, so the derivative at 0 is ½.
+    pub(crate) fn softplus(&mut self, a: &Value) -> Value {
+        let a = self.convert(a, ElemKind::Real);
+        let zero = self.constant_like(0.0, &a);
+        let positive = self.compare("GT", &a, &zero);
+        let high_hold = self.constant_like(1.0, &a);
+        let low_hold = self.constant_like(-1.0, &a);
+        let high = self.select(&positive, &a, &high_hold);
+        let low = self.select(&positive, &low_hold, &a);
+        let decay = self.neg(&high);
+        let decay = self.exp(&decay);
+        let high_v = self.log1p(&decay);
+        let high_v = self.add(&high, &high_v);
+        let growth = self.exp(&low);
+        let low_v = self.log1p(&growth);
+        self.select(&positive, &high_v, &low_v)
+    }
+
+    /// `logaddexp(a, b) = ln(eᵃ + eᵇ)` (spec §07): the larger argument plus
+    /// `log1p(e^{smaller − larger})`, which never overflows. Ordering by `a ≥ b`
+    /// rather than by `max` gives each argument a derivative of ½ at a tie. Two
+    /// equal infinite arguments give that infinity; their difference would be nan,
+    /// so both read 0 in the other branch.
+    pub(crate) fn logaddexp(&mut self, a: &Value, b: &Value) -> Value {
+        let (a, b) = self.broadcast_pair(a, b);
+        let a = self.convert(&a, ElemKind::Real);
+        let b = self.convert(&b, ElemKind::Real);
+        let inf = self.constant_like(f64::INFINITY, &a);
+        let zero = self.constant_like(0.0, &a);
+        let same = self.compare("EQ", &a, &b);
+        let magnitude = self.abs(&a);
+        let infinite = self.compare("EQ", &magnitude, &inf);
+        let both_infinite = self.and(&same, &infinite);
+        let a_first = self.compare("GE", &a, &b);
+        let high = self.select(&a_first, &a, &b);
+        let low = self.select(&a_first, &b, &a);
+        let high_safe = self.select(&both_infinite, &zero, &high);
+        let low_safe = self.select(&both_infinite, &zero, &low);
+        let gap = self.sub(&low_safe, &high_safe);
+        let gap = self.exp(&gap);
+        let tail = self.log1p(&gap);
+        let finite_v = self.add(&high_safe, &tail);
+        self.select(&both_infinite, &a, &finite_v)
+    }
+
     /// `tan(x) = sin(x) / cos(x)` (spec §07) — the composition
     /// [`Emitter::sin`]'s doc comment records as this crate's choice, both
     /// factors core StableHLO ops. `atan`'s image gate keeps the argument

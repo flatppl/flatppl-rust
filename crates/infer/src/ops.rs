@@ -7905,7 +7905,8 @@ fn broadcast_type(
             "complex" | "cis" | "real" | "imag" | "conj" | "abs" | "abs2" | "exp" | "log" | "sqrt"
             | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh"
             | "acosh" | "atanh" | "invlogit" | "invprobit" | "logit" | "log1p" | "expm1"
-            | "loggamma" | "boolean" | "floor" | "ceil" | "round",
+            | "log1mexp" | "softplus" | "logaddexp" | "loggamma" | "boolean" | "floor" | "ceil"
+            | "round",
             _,
         ) => function_result(inf.module, &op_name, &cells).unwrap_or(Type::Deferred),
         // The comparisons and the logical connectives, whose per-cell result is a
@@ -12422,6 +12423,8 @@ pub(crate) fn function_type_static(name: &str, arg0_scalar: Option<ScalarType>) 
         // §07 lists `posreals` ALONE for these four, with no `complexes` beside
         // it as `log` and `sqrt` carry, so the result is real for every argument.
         "log2" | "log10" | "gamma" | "loggamma" => Some(Type::Scalar(Real)),
+        // §07 lists `interval(-inf, 0)` and `reals` alone: the result is real.
+        "log1mexp" | "softplus" | "logaddexp" => Some(Type::Scalar(Real)),
         // scalar-complex output
         "cis" | "complex" => Some(Type::Scalar(Complex)),
         // scalar-boolean output
