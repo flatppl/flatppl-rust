@@ -459,6 +459,52 @@ static REGISTRY: &[(&str, DistLowering)] = &[
             broadcast: Broadcast::Elementwise,
         },
     ),
+    // flatppl_core::LinkDensity: a law scored from the operand of its link.
+    (
+        "%density_bernoulli_logit",
+        DistLowering {
+            logpdf: bernoulli_logit_logpdf,
+            sample: None,
+            touniform: None,
+            broadcast: Broadcast::Elementwise,
+        },
+    ),
+    (
+        "%density_binomial_logit",
+        DistLowering {
+            logpdf: binomial_logit_logpdf,
+            sample: None,
+            touniform: None,
+            broadcast: Broadcast::Elementwise,
+        },
+    ),
+    (
+        "%density_poisson_log",
+        DistLowering {
+            logpdf: poisson_log_logpdf,
+            sample: None,
+            touniform: None,
+            broadcast: Broadcast::Elementwise,
+        },
+    ),
+    (
+        "%density_continued_poisson_log",
+        DistLowering {
+            logpdf: continued_poisson_log_logpdf,
+            sample: None,
+            touniform: None,
+            broadcast: Broadcast::Elementwise,
+        },
+    ),
+    (
+        "%density_categorical_logit",
+        DistLowering {
+            logpdf: categorical_logit_logpdf,
+            sample: None,
+            touniform: None,
+            broadcast: Broadcast::PerCell(&["eta"]),
+        },
+    ),
 ];
 
 /// Look up a distribution's lowering by its constructor name (`"Normal"`,
@@ -2515,22 +2561,51 @@ pub(crate) fn bernoulli_logit_score(
     e.add(&offset, &common)
 }
 
+/// A Bernoulli or Binomial success parameter: a probability, or its logit.
+enum Success {
+    Probability(Value),
+    Logit(Value),
+}
+
 /// Select the observed probability before taking its log, including p=0 and p=1.
-/// When its logit is known, take the log probability before it rounds to an endpoint.
 fn bernoulli_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let prob = p.get(e, "p")?;
+    bernoulli_mass(e, Success::Probability(prob), v)
+}
+
+/// `Bernoulli(invlogit(eta))`: the log probability before it rounds to an endpoint.
+fn bernoulli_logit_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
+    let eta = p.get(e, "eta")?;
+    bernoulli_mass(e, Success::Logit(eta), v)
+}
+
+fn bernoulli_mass(
+    e: &mut Emitter,
+    success_parameter: Success,
+    v: &Value,
+) -> Result<Value, EmitError> {
     let one = e.scalar(1.0);
     let zero = e.scalar(0.0);
     let success = e.compare("EQ", v, &one);
     let failure = e.compare("EQ", v, &zero);
     let supported = e.or(&success, &failure);
-    let score = if let Some(logit) = e.invlogit_operand(&prob) {
-        bernoulli_logit_score(e, &logit, &success, &supported)
-    } else {
-        let one_minus_p = e.sub(&one, &prob);
-        let selected = e.select(&success, &prob, &one_minus_p);
-        let safe = e.select(&supported, &selected, &one);
-        e.log(&safe)
+    // A probability written as invlogit(eta) in a form the link rules do not
+    // reach, such as a broadcast callback, still scores from its logit.
+    let success_parameter = match success_parameter {
+        Success::Probability(prob) => match e.invlogit_operand(&prob) {
+            Some(logit) => Success::Logit(logit),
+            None => Success::Probability(prob),
+        },
+        logit => logit,
+    };
+    let score = match success_parameter {
+        Success::Logit(logit) => bernoulli_logit_score(e, &logit, &success, &supported),
+        Success::Probability(prob) => {
+            let one_minus_p = e.sub(&one, &prob);
+            let selected = e.select(&success, &prob, &one_minus_p);
+            let safe = e.select(&supported, &selected, &one);
+            e.log(&safe)
+        }
     };
     Ok(outside_count_support(e, &supported, &score))
 }
@@ -2624,6 +2699,24 @@ pub(crate) fn binomial_logit_score(
 fn binomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let n = p.get(e, "n")?;
     let prob = p.get(e, "p")?;
+    binomial_mass(e, n, Success::Probability(prob), v)
+}
+
+/// `Binomial(n, invlogit(eta))`: the less likely outcome keeps its log odds.
+fn binomial_logit_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
+    // The tag has no catalogue entry. Binomial's checks find its count `n`.
+    check_parameters(e, "Binomial", p)?;
+    let n = p.get(e, "n")?;
+    let eta = p.get(e, "eta")?;
+    binomial_mass(e, n, Success::Logit(eta), v)
+}
+
+fn binomial_mass(
+    e: &mut Emitter,
+    n: Value,
+    success_parameter: Success,
+    v: &Value,
+) -> Result<Value, EmitError> {
     let fixed_log_choose = e.fold_log_choose(&n, v);
     let zero = e.scalar(0.0);
     let (supported, v) = count_support(e, v, Some(&n));
@@ -2645,12 +2738,22 @@ fn binomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, Emit
         e.select(&endpoint, &zero, &coefficient)
     });
 
-    if let Some(logit) = e.invlogit_operand(&prob) {
-        let safe = e.select(&supported, &logit, &zero);
-        let term = binomial_logit_score(e, &safe, &v, &n_minus_k);
-        let score = e.add(&log_choose_nk, &term);
-        return Ok(outside_count_support(e, &supported, &score));
-    }
+    let success_parameter = match success_parameter {
+        Success::Probability(prob) => match e.invlogit_operand(&prob) {
+            Some(logit) => Success::Logit(logit),
+            None => Success::Probability(prob),
+        },
+        logit => logit,
+    };
+    let prob = match success_parameter {
+        Success::Logit(logit) => {
+            let safe = e.select(&supported, &logit, &zero);
+            let term = binomial_logit_score(e, &safe, &v, &n_minus_k);
+            let score = e.add(&log_choose_nk, &term);
+            return Ok(outside_count_support(e, &supported, &score));
+        }
+        Success::Probability(prob) => prob,
+    };
     let half = e.scalar(0.5);
     let prob = e.select(&supported, &prob, &half);
     // A zero exponent contributes log(1), even when its probability is zero.
@@ -2803,6 +2906,87 @@ fn continued_poisson_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Va
         // At x=0 the log-density is -rate, including its boundary derivative.
         let boundary = e.select(&zero_variate, &neg_rate, &neg_inf);
         Ok(e.select(&zero_rate, &boundary, &regular))
+    })
+}
+
+/// `ContinuedPoisson(exp(eta))`, scored from the log rate `eta`. The rate's log
+/// is `eta` itself, so no `log(exp(eta))` round trip loses it. Once `exp(eta)`
+/// overflows, the exact log density is below the range and rounds to -inf; at
+/// `eta = +inf` the rate is `inf`, a legal parameter whose log mass at a finite
+/// count is -inf. At `eta = -inf` the rate is zero, as in
+/// [`continued_poisson_logpdf`].
+fn continued_poisson_log_logpdf(
+    e: &mut Emitter,
+    p: &Params,
+    v: &Value,
+) -> Result<Value, EmitError> {
+    let eta = p.get(e, "eta")?;
+    let zero = e.scalar(0.0);
+    let in_support = e.compare("GE", v, &zero);
+    poisson_log_score(e, &eta, v, &in_support)
+}
+
+/// `Poisson(exp(eta))`: [`continued_poisson_log_logpdf`] on the integers, as
+/// [`poisson_logpdf`] is on [`continued_poisson_logpdf`].
+fn poisson_log_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
+    let eta = p.get(e, "eta")?;
+    let zero = e.scalar(0.0);
+    let in_support = e.compare("GE", v, &zero);
+    let in_support = match whole_count(e, v) {
+        Some(whole) => e.and(&in_support, &whole),
+        None => in_support,
+    };
+    poisson_log_score(e, &eta, v, &in_support)
+}
+
+/// The Poisson log mass at log rate `eta`, `x*eta - exp(eta) - lgamma(x + 1)`,
+/// where `in_support`, else -inf.
+///
+/// A reverse pass multiplies the cotangent of `exp(eta)` by `exp(eta)`. Where
+/// every use of an exp is unused, that cotangent is zero, and zero times an
+/// overflowed exp is nan. So the lane where `exp(eta)` overflows scores
+/// `-exp(eta)`, its value there, and keeps that exp live. Every other exp and
+/// the large-count path read eta only where `exp(eta)` stays finite.
+fn poisson_log_score(
+    e: &mut Emitter,
+    eta: &Value,
+    v: &Value,
+    in_support: &Value,
+) -> Result<Value, EmitError> {
+    let zero = e.scalar(0.0);
+    let safe = e.scalar(1.0);
+    mask_support(e, v, in_support, &safe, |e, v| {
+        let inf = e.inf(MlirTy::Scalar);
+        let neg_inf = e.neg(&inf);
+        let zero_rate = e.compare("EQ", eta, &neg_inf);
+        let outside = e.not(in_support);
+        let rate_eta = e.select(&outside, &zero, eta);
+        let rate = e.exp(&rate_eta);
+        let neg_rate = e.neg(&rate);
+        let overflow = e.compare("EQ", &rate, &inf);
+        let cutoff = e.scalar(64.0);
+        let large = e.compare("GE", v, &cutoff);
+        let overflow_or_zero = e.or(&overflow, &zero_rate);
+        let finite_eta = e.select(&overflow_or_zero, &zero, eta);
+        let small_x = e.select(&large, &safe, v);
+        let x_eta = e.mul(&small_x, &finite_eta);
+        let x_plus_one = e.add(&small_x, &safe);
+        let lgamma_x1 = e.lgamma(&x_plus_one);
+        let small = e.sub(&x_eta, &rate);
+        let small = e.sub(&small, &lgamma_x1);
+        let large_x = e.select(&large, v, &cutoff);
+        let log_x = e.log(&large_x);
+        let log_cutoff = e.log(&cutoff);
+        let large_eta = e.select(&large, &finite_eta, &log_cutoff);
+        let large_rate = e.exp(&large_eta);
+        let log_x_over_rate = e.sub(&log_x, &large_eta);
+        let stable = poisson_large_logpdf(e, &large_x, &large_rate, &log_x, &log_x_over_rate);
+        let regular = e.select(&large, &stable, &small);
+        let zero_variate = e.compare("EQ", v, &zero);
+        // At x=0 the log-density is -rate, including its boundary derivative.
+        let boundary = e.select(&zero_variate, &neg_rate, &neg_inf);
+        let score = e.select(&zero_rate, &boundary, &regular);
+        Ok(e.select(&overflow, &neg_rate, &score))
     })
 }
 
@@ -3128,6 +3312,29 @@ fn categorical_score(
     idx: &Value,
     base: i64,
 ) -> Result<Value, EmitError> {
+    categorical_select(e, id, probs, idx, base, false)
+}
+
+/// `Categorical(softmax(eta))` at one category: `logsoftmax(eta)` selected, so a
+/// probability that underflows keeps its finite log.
+fn categorical_logit_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
+    let eta = p.field_id(e, "eta")?;
+    let variate = p.variate_id()?;
+    let logs = crate::norms::lower_softmax(e, variate, &[eta], crate::norms::Softmax::Log)?;
+    whole_category(e, v, 1, |e, v| {
+        categorical_select(e, variate, &logs, v, 1, true)
+    })
+}
+
+/// The probability or, with `logs`, the log probability of category `idx`.
+fn categorical_select(
+    e: &mut Emitter,
+    id: NodeId,
+    probs: &Value,
+    idx: &Value,
+    base: i64,
+    logs: bool,
+) -> Result<Value, EmitError> {
     let n = match e.cell_ty(probs) {
         MlirTy::Ranked(dims) if dims.len() == 1 => dims[0],
         _ => None,
@@ -3153,7 +3360,7 @@ fn categorical_score(
         && category - (base as u64) < n
     {
         let selected = e.gather_cells(probs, idx, base);
-        return Ok(e.log(&selected));
+        return Ok(if logs { selected } else { e.log(&selected) });
     }
     let lower = e.int_value_const(base);
     let upper = e.int_value_const(base + n as i64);
@@ -3166,9 +3373,13 @@ fn categorical_score(
     } else {
         e.gather(probs, &safe_idx, base)
     };
-    let one = e.scalar(1.0);
-    let safe_prob = e.select(&valid, &selected, &one);
-    let score = e.log(&safe_prob);
+    let score = if logs {
+        selected
+    } else {
+        let one = e.scalar(1.0);
+        let safe_prob = e.select(&valid, &selected, &one);
+        e.log(&safe_prob)
+    };
     let outside = e.inf(MlirTy::Scalar);
     let outside = e.neg(&outside);
     Ok(e.select(&valid, &score, &outside))

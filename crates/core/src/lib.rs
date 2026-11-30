@@ -107,3 +107,64 @@ impl RestrictedSample {
         }
     }
 }
+
+/// Compiler-only `builtin_logdensityof` tags for a law whose parameter is a link
+/// of `eta`: the law scored from `eta` directly. A backend that reads the laws
+/// rewrites to them on its lowered stage; they have no source-language spelling
+/// and no FlatPDL form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkDensity {
+    /// `Bernoulli(invlogit(eta))`.
+    BernoulliLogit,
+    /// `Binomial(n, invlogit(eta))`.
+    BinomialLogit,
+    /// `Poisson(exp(eta))`.
+    PoissonLog,
+    /// `ContinuedPoisson(exp(eta))`.
+    ContinuedPoissonLog,
+    /// `Categorical(softmax(eta))`.
+    CategoricalLogit,
+}
+
+impl LinkDensity {
+    pub const ALL: [Self; 5] = [
+        Self::BernoulliLogit,
+        Self::BinomialLogit,
+        Self::PoissonLog,
+        Self::ContinuedPoissonLog,
+        Self::CategoricalLogit,
+    ];
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|law| law.tag() == tag)
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::BernoulliLogit => "%density_bernoulli_logit",
+            Self::BinomialLogit => "%density_binomial_logit",
+            Self::PoissonLog => "%density_poisson_log",
+            Self::ContinuedPoissonLog => "%density_continued_poisson_log",
+            Self::CategoricalLogit => "%density_categorical_logit",
+        }
+    }
+
+    /// The law the tag scores.
+    pub fn constructor(self) -> &'static str {
+        match self {
+            Self::BernoulliLogit => "Bernoulli",
+            Self::BinomialLogit => "Binomial",
+            Self::PoissonLog => "Poisson",
+            Self::ContinuedPoissonLog => "ContinuedPoisson",
+            Self::CategoricalLogit => "Categorical",
+        }
+    }
+
+    /// The record fields of the tag, in order.
+    pub fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::BinomialLogit => &["n", "eta"],
+            _ => &["eta"],
+        }
+    }
+}

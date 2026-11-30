@@ -43,6 +43,11 @@ fn interval_bound(terms: &[Term], id: usize) -> Option<i64> {
 }
 
 fn trigger(m: &Module, profile: Profile) -> bool {
+    // A broadcast law with a link reaches the StableHLO link rules, though no
+    // head below names it.
+    if matches!(profile, Profile::StableHlo { .. }) && !crate::lowered::linked_nodes(m).is_empty() {
+        return true;
+    }
     (0..m.node_count()).any(|i| {
         let Node::Call(c) = m.node(NodeId::from_usize(i)) else {
             return false;
@@ -375,6 +380,9 @@ struct Project<'a> {
     fixed_poisson: bool,
     glm_operands: HashSet<NodeId>,
     glm_shaped: HashSet<usize>,
+    /// StableHLO projects only the calls of a law with a link parameter by
+    /// their lowered heads, which its link rules read.
+    linked: HashSet<NodeId>,
 }
 
 impl<'a> Project<'a> {
@@ -395,6 +403,11 @@ impl<'a> Project<'a> {
             concats: vec![],
             poisson: vec![],
             glm_shaped: HashSet::new(),
+            linked: if matches!(profile, Profile::StableHlo { .. }) && stage == Stage::Lowered {
+                crate::lowered::linked_nodes(m)
+            } else {
+                HashSet::new()
+            },
             glm_operands: (0..m.node_count())
                 .map(NodeId::from_usize)
                 .filter(|&id| glm_node(m, id, profile))
@@ -415,9 +428,11 @@ impl<'a> Project<'a> {
         matches!(self.profile, Profile::StableHlo { .. })
     }
 
-    /// The portable rules of the lowered stage, on a determinized module.
-    fn lowered(&self) -> bool {
-        self.profile == Profile::Portable && self.stage == Stage::Lowered
+    /// Whether `id` projects by its lowered head: every call on the portable
+    /// lowered stage, and on StableHLO the calls of a law with a link.
+    fn lowered_head(&self, id: NodeId) -> bool {
+        (self.profile == Profile::Portable && self.stage == Stage::Lowered)
+            || self.linked.contains(&id)
     }
 
     /// A read of a named data value or of one of its record fields by name.
@@ -732,7 +747,7 @@ impl<'a> Project<'a> {
             }
             Node::Call(c)
                 if allowed
-                    && self.lowered()
+                    && self.lowered_head(id)
                     && let Some((head, operands)) = crate::lowered::head(m, c) =>
             {
                 let args = operands
@@ -753,11 +768,16 @@ impl<'a> Project<'a> {
         };
         // Distinct physical numeric operations may accumulate adjoints in different orders.
         // Keep a separate occurrence opaque, even when its operands are identical.
-        let term = if matches!(term, Term::Call(_, _)) && self.indices.contains_key(&term) {
-            Term::Leaf(id.index())
-        } else {
-            term
-        };
+        // A predicate has no adjoint, so its occurrences share one term, which the
+        // link rules rewrite once.
+        let predicate =
+            matches!(&term, Term::Call(head, _) if head == "iszero" || head == "broadcast.iszero");
+        let term =
+            if matches!(term, Term::Call(_, _)) && !predicate && self.indices.contains_key(&term) {
+                Term::Leaf(id.index())
+            } else {
+                term
+            };
         if let Some(&i) = self.indices.get(&term) {
             self.by_node.insert(id, i);
             return Some(i);

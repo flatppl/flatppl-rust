@@ -459,7 +459,18 @@ g = Normal(mu = 0.0, sigma = 1.0)
 d = weighted(x -> exp(x), g)
 lp = logdensityof(d, 0.5)";
     let m = parse_infer(src);
-    let out = determinize(&m).expect("function-weighted weighted must lower");
+    // The structure of the lowering itself: the lowered stage would fold
+    // `log(exp(0.5))` to `0.5`.
+    let out = flatppl_determinizer::determinize_with_options(
+        &m,
+        &flatppl_infer::ModuleBundle::new(),
+        None,
+        &flatppl_determinizer::LoweringOptions {
+            disable_lowered_stage: true,
+            ..Default::default()
+        },
+    )
+    .expect("function-weighted weighted must lower");
     assert!(
         flatppl_determinizer::is_flatpdl(&out).is_ok(),
         "must be FlatPDL"

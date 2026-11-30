@@ -101,6 +101,24 @@ pub fn determinize_with_options(
     determinize_with_options_and_rules(m, bundle, roots, options, &RulePolicy::default())
 }
 
+/// The lowered stage of the portable rules, typed, or `None` when it changes
+/// nothing. It runs after the sufficient-statistics reductions, which read the
+/// laws it rewrites. A caller that runs those reductions after determinizing,
+/// such as likelihood preparation, determinizes with `disable_lowered_stage`
+/// and calls this on the reduced module.
+pub fn lowered_stage(
+    module: &Module,
+    options: &crate::LoweringOptions<'_>,
+    rules: &RulePolicy,
+) -> Option<Module> {
+    if options.disable_optimizations || options.disable_lowered_stage {
+        return None;
+    }
+    let mut lowered = flatppl_optimise::optimise_lowered(module, None, rules)?;
+    let _ = flatppl_infer::infer(&mut lowered);
+    Some(lowered)
+}
+
 /// Transform `m` using a caller-selected policy for portable egglog rewrites.
 pub fn determinize_with_options_and_rules(
     m: &Module,
@@ -377,12 +395,8 @@ fn determinize_inner(
                 }
                 // After the reductions, which read the laws the lowered rules
                 // rewrite, and before conformance, which the rewrite must pass.
-                if !options.disable_optimizations
-                    && !options.disable_lowered_stage
-                    && let Some(lowered) = flatppl_optimise::optimise_lowered(&work, None, rules)
-                {
+                if let Some(lowered) = lowered_stage(&work, options, rules) {
                     work = lowered;
-                    let _ = flatppl_infer::infer(&mut work);
                 }
                 match crate::is_flatpdl_with_options(&work, options) {
                     Ok(()) => return Ok(work),

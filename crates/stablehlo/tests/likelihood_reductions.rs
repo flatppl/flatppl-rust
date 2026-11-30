@@ -10,10 +10,12 @@ fn model(source: &str) -> Module {
         .collect::<Vec<_>>();
     assert!(errors.is_empty(), "{errors:?}");
     let roots = [module.intern("inputs"), module.intern("outputs")];
-    flatppl_determinizer::determinize_with_roots(
+    // Determinize as the StableHLO backend does: its emitter reads the laws.
+    flatppl_determinizer::determinize_with_options(
         &module,
         &flatppl_infer::ModuleBundle::new(),
         Some(&roots),
+        &EmitOptions::default().lowering_options(),
     )
     .unwrap()
 }

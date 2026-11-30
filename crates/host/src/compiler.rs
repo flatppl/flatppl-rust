@@ -619,6 +619,9 @@ impl Context {
             Some(&roots),
             &flatppl_determinizer::LoweringOptions {
                 disable_sufficient_statistics: true,
+                // Preparation reads the laws, and compiling its queries runs
+                // the lowered stage of their target.
+                disable_lowered_stage: true,
                 preserve_rand_tuple: true,
                 ..Default::default()
             },
@@ -845,6 +848,9 @@ impl Context {
             Some(&roots),
             &flatppl_determinizer::LoweringOptions {
                 disable_sufficient_statistics: true,
+                // Preparation reads the laws, and compiling its queries runs
+                // the lowered stage of their target.
+                disable_lowered_stage: true,
                 preserve_rand_tuple: true,
                 ..Default::default()
             },
