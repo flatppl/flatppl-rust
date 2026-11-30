@@ -117,6 +117,23 @@ outputs = logdensityof(Normal(0, 1), theta) + logdensityof(Normal(mu, 1), 0.0)
 }
 
 #[test]
+fn log_space_builtins_use_the_stan_library_functions() {
+    // Stan Math (stanc3 2.39) declares log1m_exp(real), log1p_exp(real) and
+    // log_sum_exp(real, real), each elementwise over vectors too.
+    let source = r#"# emit: target=outputs
+flatppl_compat = "0.1"
+theta = elementof(reals)
+mu = softplus(theta) + log1mexp(-1.0 - softplus(theta)) + logaddexp(theta, 1.0)
+inputs = theta
+outputs = logdensityof(Normal(0, 1), theta) + logdensityof(Normal(mu, 1), 0.0)
+"#;
+    let code = emit(source).code;
+    assert!(code.contains("log1p_exp(theta)"), "{code}");
+    assert!(code.contains("log1m_exp("), "{code}");
+    assert!(code.contains("log_sum_exp(theta, 1"), "{code}");
+}
+
+#[test]
 fn stan_gram_preserves_a_named_random_matrix() {
     let source = r#"
 flatppl_compat = "0.1"

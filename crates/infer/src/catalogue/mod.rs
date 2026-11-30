@@ -1362,6 +1362,10 @@ mod tests {
             ("loggamma", None),
             ("loggamma", Some(ScalarType::Complex)),
             ("loggamma", Some(ScalarType::Integer)),
+            ("log1mexp", None),
+            ("softplus", None),
+            ("softplus", Some(ScalarType::Integer)),
+            ("logaddexp", None),
             // scalar-complex output
             ("cis", None),
             ("complex", None),

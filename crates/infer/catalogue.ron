@@ -416,6 +416,12 @@ Catalogue(
         Builtin(name: "atanh",     sig: Function(params: [Scalar(Complex)], names: ["x"], result: RealOrComplexOfArg(0))),
         Builtin(name: "log1p",     sig: Function(params: [Scalar(Real)], names: ["x"], result: RealOrComplexOfArg(0))),
         Builtin(name: "expm1",     sig: Function(params: [Scalar(Real)], names: ["x"], result: RealOrComplexOfArg(0))),
+        // log1mexp / softplus / logaddexp: §07 lists no `complexes`, so each result
+        // is real. As for `log1p`, no constant check: outside its domain
+        // `log1mexp` evaluates to nan.
+        Builtin(name: "log1mexp",  sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real))),
+        Builtin(name: "softplus",  sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real), result_set: NonNegReals)),
+        Builtin(name: "logaddexp", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["a", "b"], result: Scalar(Real))),
         // gamma / loggamma: §07 gives both `posreals` alone, with no `complexes`
         // beside it — same reading as `log2`/`log10` above.
         Builtin(name: "gamma",     sig: Function(params: [Scalar(Real)], param_sets: [PosReals], names: ["x"], result: Scalar(Real))),

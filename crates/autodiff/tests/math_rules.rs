@@ -334,3 +334,23 @@ fn projected_complex_matrix_exponential_roundtrips_both_input_coordinates() {
         }
     }
 }
+
+#[test]
+fn log_space_builtins_differentiate_to_standard_queries() {
+    for (input, output) in [
+        ("interval(-inf, 0.0)", "log1mexp(x)"),
+        ("reals", "softplus(x)"),
+        ("reals", "logaddexp(x, 2.0 * x)"),
+        ("cartpow(reals, 2)", "sum(logaddexp.(x, [1.0, -1.0]))"),
+    ] {
+        let module = lower(&format!(
+            "x = elementof({input})\ninputs = x\noutputs = {output}\n"
+        ));
+        for differentiate in [gradient, jvp, vjp] {
+            let differentiated = differentiate(&module, &["x"]).unwrap();
+            let text = flatppl_syntax::print(&differentiated);
+            assert!(!text.contains("Missing"), "{text}");
+            lower(&text);
+        }
+    }
+}
