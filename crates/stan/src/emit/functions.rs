@@ -60,6 +60,8 @@ pub(crate) struct FnCtx {
     pub self_inputs: HashSet<Symbol>,
     /// The argument node a broadcast user law binds each local to.
     pub args: HashMap<Symbol, NodeId>,
+    /// Unary link and predictor at this element, for distribution table patterns.
+    pub linked_inputs: HashMap<Symbol, (&'static str, Ex)>,
     /// Module bindings between the body and those inputs (spec §04
     /// "Reification to functions and kernels"): their values change with the
     /// inputs, so the body computes them. Every other binding is captured.
@@ -1254,6 +1256,7 @@ impl<'m> Emitter<'m> {
         }
         let mut elem_tys = Vec::new();
         let mut locals = HashMap::new();
+        let mut linked_inputs = HashMap::new();
         let arg_nodes: HashMap<Symbol, NodeId> = entries
             .iter()
             .zip(&args)
@@ -1277,6 +1280,20 @@ impl<'m> Emitter<'m> {
             let t = self
                 .ty(a)
                 .ok_or_else(|| Refusal::not_yet(Some(a), "an untyped argument"))?;
+            if let Type::Array { shape, elem } = &t
+                && shape.len() == 1
+                && let Some((link, stan, operand)) = self.elementwise_link(a)
+            {
+                let mut predictor = self.expr(operand)?;
+                if self.fctx.is_none() && !super::structure::is_identifier(&predictor.s) {
+                    predictor = Ex::atom(self.place("eta", operand, Ok(predictor))?);
+                }
+                let cell = Ex::atom(format!("{}[{index}]", predictor.at(P_ATOM)));
+                locals.insert(r.name, Ex::atom(format!("{stan}({})", cell.s)));
+                linked_inputs.insert(r.name, (link, cell));
+                elem_tys.push((**elem).clone());
+                continue;
+            }
             let e = self.expr(a)?;
             let (et, s) = match t {
                 Type::Array { shape, elem } if shape.len() == 1 => {
@@ -1310,6 +1327,7 @@ impl<'m> Emitter<'m> {
             scoped,
             inline_only: true,
             args: arg_nodes,
+            linked_inputs,
             ..Default::default()
         };
         self.mark_boundary(&mut ctx, m, body, &entries)?;

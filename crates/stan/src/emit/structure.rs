@@ -4588,7 +4588,7 @@ impl<'m> Emitter<'m> {
         }
         let mut per: HashMap<String, bool> = HashMap::new();
         for (v, b) in &binds {
-            if let pattern::Bound::Node(n) = b {
+            if let pattern::Bound::Node(n) | pattern::Bound::Indexed { result: n, .. } = b {
                 let rank = self.shape(*n).map(|s| s.rank).unwrap_or(0);
                 per.insert(
                     v.clone(),
@@ -4643,7 +4643,9 @@ impl<'m> Emitter<'m> {
             {
                 1
             }
-            pattern::Bound::Node(n) => me.shape(*n).map(|s| s.rank).unwrap_or(0),
+            pattern::Bound::Node(n) | pattern::Bound::Indexed { result: n, .. } => {
+                me.shape(*n).map(|s| s.rank).unwrap_or(0)
+            }
             _ => 0,
         };
         let whole_scalar = binds.values().all(|b| rank_of(self, b) == 0);
