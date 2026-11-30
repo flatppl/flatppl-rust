@@ -246,7 +246,7 @@ impl Partition {
         let magnitude = map(m, "abs", &[used]);
         let bounded = map(m, "lt", &[magnitude, bound]);
         let safe = build_call(m, "lall", &[bounded]);
-        let compact = self.compact_score(m, source);
+        let compact = self.compact_score(m, source, safe);
         let fallback = self.log_rate_original(m);
         let guard = build_call(m, "ifelse", &[safe, compact, fallback]);
         m.mark_guarded_likelihood(guard);
@@ -280,7 +280,10 @@ impl Partition {
         build_call(m, "sum", &[cells])
     }
 
-    fn compact_score(&self, m: &mut Module, source: NodeId) -> NodeId {
+    /// The grouped score. Its log rates read `ifelse(safe, eta, 0)`: a target
+    /// may evaluate the branch the guard does not take, and there an
+    /// overflowed `exp` gives a nan derivative through its zero cotangent.
+    fn compact_score(&self, m: &mut Module, source: NodeId, safe: NodeId) -> NodeId {
         let sites = vector(m, self.summaries.iter().map(|(site, _)| Scalar::Int(*site)));
         let totals = vector(
             m,
@@ -300,7 +303,7 @@ impl Partition {
                 .iter()
                 .map(|(_, group)| Scalar::Real(group.log_factorial)),
         );
-        let rate = rates(m, source, sites);
+        let rate = rates(m, source, sites, safe);
         let log_rate = map(m, "log", &[rate]);
         let linear = map(m, "mul", &[totals, log_rate]);
         let exposure = map(m, "mul", &[counts, rate]);
@@ -312,7 +315,7 @@ impl Partition {
         }
         let sites = vector(m, self.native.iter().map(|&(site, _)| Scalar::Int(site)));
         let observed = vector(m, self.native.iter().map(|&(_, count)| Scalar::Int(count)));
-        let rate = rates(m, source, sites);
+        let rate = rates(m, source, sites, safe);
         let record = head(m, "record");
         let rate_name = m.intern("rate");
         let broadcast = m.intern("broadcast");
@@ -343,9 +346,11 @@ fn vector(m: &mut Module, values: impl Iterator<Item = Scalar>) -> NodeId {
     build_call(m, "vector", &values)
 }
 
-fn rates(m: &mut Module, source: NodeId, sites: NodeId) -> NodeId {
+fn rates(m: &mut Module, source: NodeId, sites: NodeId, safe: NodeId) -> NodeId {
     let selected = build_call(m, "get", &[source, sites]);
-    map(m, "exp", &[selected])
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    let guarded = map(m, "ifelse", &[safe, selected, zero]);
+    map(m, "exp", &[guarded])
 }
 
 fn map(m: &mut Module, op: &str, values: &[NodeId]) -> NodeId {

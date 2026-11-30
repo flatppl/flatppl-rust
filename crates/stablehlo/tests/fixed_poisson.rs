@@ -142,3 +142,53 @@ fn a_lone_broadcast_link_law_reaches_the_link_rules() {
         assert!(printed.contains("%density_poisson_log"), "{printed}");
     }
 }
+
+/// A target may evaluate the arm the guard does not take. Every rate of the
+/// grouped arm is the exp of a log rate selected by the guard, so no exp in
+/// that arm sees a log rate outside the compact range, where an overflowed
+/// exp would give a nan derivative through its zero cotangent.
+#[test]
+fn the_grouped_arm_reads_its_log_rates_through_the_guard() {
+    let source = query("", "", 64);
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let mlir = lower(
+            &source,
+            &EmitOptions {
+                dtype,
+                ..Default::default()
+            },
+        );
+        let case = mlir
+            .split_once("\"stablehlo.case\"")
+            .expect("the grouped score keeps its case")
+            .1;
+        // The second region is the grouped arm.
+        let grouped = case.split_once("}, {").expect("the case has two regions").1;
+        let grouped = grouped.split_once("stablehlo.return").unwrap().0;
+        let defined_by_select = |operand: &str| {
+            grouped.lines().any(|line| {
+                line.trim_start()
+                    .starts_with(&format!("{operand} = stablehlo.select"))
+            })
+        };
+        let operands: Vec<&str> = grouped
+            .lines()
+            .filter_map(|line| {
+                line.split_once("stablehlo.exponential ")
+                    .map(|(_, rest)| rest)
+            })
+            .map(|rest| rest.split([' ', ':']).next().unwrap())
+            .collect();
+        assert_eq!(
+            operands.len(),
+            2,
+            "one exp for the summaries, one for the native rows:\n{grouped}"
+        );
+        for operand in operands {
+            assert!(
+                defined_by_select(operand),
+                "{operand} is not guarded:\n{grouped}"
+            );
+        }
+    }
+}
