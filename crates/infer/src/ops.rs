@@ -30,7 +30,7 @@ pub(crate) type NamedInfo = (Symbol, NodeId, Type, Phase);
 
 /// Maximum array rank inference materializes from a compact count expression.
 /// This is an implementation resource guard, not a FlatPPL language limit.
-const MAX_STRUCTURAL_RANK: usize = 64;
+pub(crate) const MAX_STRUCTURAL_RANK: usize = 64;
 
 pub(crate) fn literal_type(s: &Scalar) -> Type {
     match s {
