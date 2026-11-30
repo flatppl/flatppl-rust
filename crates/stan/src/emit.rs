@@ -272,6 +272,8 @@ pub(crate) struct Emitter<'m> {
     flat: Option<Flat>,
     /// Restrict law rows to each law's general pattern (a `joint`'s parts).
     general_rows: bool,
+    /// A truncated law needs a Stan distribution with a CDF.
+    needs_cdf: bool,
     /// Set while printing an observed value: `splitblocks(A, [1, n])` is
     /// then A, its rows in order.
     rows_ok: bool,
@@ -494,6 +496,7 @@ impl<'m> Emitter<'m> {
             owner: None,
             flat: None,
             general_rows: false,
+            needs_cdf: false,
             rows_ok: false,
             selects: HashMap::new(),
             filter_counts: HashMap::new(),

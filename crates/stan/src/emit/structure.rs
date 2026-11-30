@@ -769,6 +769,9 @@ impl<'m> Emitter<'m> {
                     };
                     lines = vec![g];
                 }
+                if let Some(law) = f.law {
+                    lines = self.positive_truncation_guard(&lhs, law, lines);
+                }
             }
             self.prior.extend(lines);
         }
@@ -1888,6 +1891,7 @@ impl<'m> Emitter<'m> {
             {
                 lines = vec![g];
             }
+            lines = self.positive_truncation_guard(&lhs, o.law, lines);
             let site = self.normal_site(&lhs, o.value, o.law, conditioned.len());
             factors.push((lines, site));
             if let Some(draw) = o.draw
@@ -1940,6 +1944,55 @@ impl<'m> Emitter<'m> {
         hi: Option<&str>,
         body: Vec<String>,
     ) -> Option<String> {
+        self.guarded_lower(data, lo, hi, false, body)
+    }
+
+    /// `posreals` is open at zero; `interval(0, inf)` includes zero.
+    fn positive_truncation_guard(
+        &mut self,
+        lhs: &str,
+        measure: NodeId,
+        lines: Vec<String>,
+    ) -> Vec<String> {
+        // Integer restrictions already use the inclusive lower bound 1.
+        if self.decls.get(lhs).is_some_and(StanType::is_int)
+            || !self.strict_positive_truncation(measure)
+        {
+            return lines;
+        }
+        match self.guarded_lower(lhs, Some("0"), None, true, lines.clone()) {
+            Some(guard) => vec![guard],
+            None => lines,
+        }
+    }
+
+    fn strict_positive_truncation(&self, measure: NodeId) -> bool {
+        let m = self.resolve(measure);
+        match self.head(m) {
+            Some("iid" | "normalize") => {
+                self.strict_positive_truncation(self.call(m).unwrap().args[0])
+            }
+            Some("truncate") => {
+                let c = self.call(m).unwrap();
+                let mut set = self.resolve(c.args[1]);
+                while self.head(set) == Some("cartpow") {
+                    set = self.resolve(self.call(set).unwrap().args[0]);
+                }
+                matches!(self.m.node(set), Node::Const(c) if self.name(*c) == "posreals")
+                    || self.strict_positive_truncation(c.args[0])
+            }
+            _ => false,
+        }
+    }
+
+    fn guarded_lower(
+        &mut self,
+        data: &str,
+        lo: Option<&str>,
+        hi: Option<&str>,
+        open_lower: bool,
+        body: Vec<String>,
+    ) -> Option<String> {
         if lo.is_none() && hi.is_none() {
             return None;
         }
@@ -1957,10 +2010,11 @@ impl<'m> Emitter<'m> {
             };
             let mut parts = Vec::new();
             if let Some(l) = lo {
+                let cmp = if open_lower { "<=" } else { "<" };
                 parts.push(if vector(lo) {
-                    format!("min({v} - {l}) < 0")
+                    format!("min({v} - {l}) {cmp} 0")
                 } else {
-                    format!("{small} < {l}")
+                    format!("{small} {cmp} {l}")
                 });
             }
             if let Some(h) = hi {
@@ -2101,7 +2155,7 @@ impl<'m> Emitter<'m> {
             return Ok(vec![]);
         }
         let flat = self.flat_order(lhs);
-        let (law, per_element) = match self.head(m) {
+        let (mut law, per_element) = match self.head(m) {
             Some("Lebesgue") => return Ok(vec![]),
             Some("iid")
                 if self.head(self.resolve(self.call(m).unwrap().args[0])) == Some("iid") =>
@@ -2152,8 +2206,37 @@ impl<'m> Emitter<'m> {
             },
             _ => (self.law(m, false)?, false),
         };
+        let per_element = per_element || law.call != law.indexed;
+        self.relies_on_bounds |= law.support.is_some();
         self.declared_variate(lhs, &law, m)?;
         self.integer_data(m, &law, lhs)?;
+        // A Cartesian restriction of independent, non-identical components
+        // divides by each component's own mass. Render the scalar mass so the
+        // normal tail helper keeps its accuracy for parameter-dependent ends.
+        if per_element
+            && lhs_rank == 1
+            && let Some((lo, hi)) = law.trunc.clone()
+        {
+            let i = self.fresh_index();
+            let row = format!("{lhs}[{i}]");
+            let lp = self.law_density(m, &law, &row, Some(&i))?;
+            let call = law.call_text(Some(&i));
+            let shared = std::mem::replace(&mut law.call, call);
+            let mass = self.interval_lmass(&law, lo.as_deref(), hi.as_deref());
+            law.call = shared;
+            let mass = self.nonzero_normalizer(mass);
+            let n = self.extent_of(lhs);
+            let line = format!("for ({i} in 1:{n}) {{\n  target += {lp} - {mass};\n}}");
+            self.used.remove(&i);
+            let (lo, hi) = law.within(lo.as_deref(), hi.as_deref());
+            let lines = vec![line];
+            return Ok(
+                match self.guarded(lhs, lo.as_deref(), hi.as_deref(), lines.clone()) {
+                    Some(guard) => vec![guard],
+                    None => lines,
+                },
+            );
+        }
         if let Some(lines) = self.interval_mass(lhs, &law, lhs_rank, per_element)? {
             return Ok(lines);
         }
@@ -2593,17 +2676,26 @@ impl<'m> Emitter<'m> {
             lp
         };
         let point = x.at(P_ATOM);
-        Ok(
-            match Self::outside_test(
-                &point,
-                false,
-                law.within(lo.as_deref(), hi.as_deref()).0.as_deref(),
-                law.within(lo.as_deref(), hi.as_deref()).1.as_deref(),
-            ) {
-                Some(out) => format!("({out} ? negative_infinity() : {lp})"),
-                None => lp,
-            },
-        )
+        let strict = !law.discrete && self.strict_positive_truncation(m);
+        let (lo, hi) = law.within(lo.as_deref(), hi.as_deref());
+        let outside = Self::outside_test(
+            &point,
+            false,
+            lo.as_deref().filter(|&lo| !(strict && lo == "0")),
+            hi.as_deref(),
+        );
+        let outside = if strict {
+            Some(match outside {
+                Some(out) => format!("{point} <= 0 || {out}"),
+                None => format!("{point} <= 0"),
+            })
+        } else {
+            outside
+        };
+        Ok(match outside {
+            Some(out) => format!("({out} ? negative_infinity() : {lp})"),
+            None => lp,
+        })
     }
 
     /// A parameter declared by the sets a record-level `truncate` gives it:
@@ -3410,9 +3502,31 @@ impl<'m> Emitter<'m> {
 
     fn truncated(&mut self, t: NodeId) -> Result<Law> {
         let c = self.call(t).unwrap();
-        let (inner, set) = (c.args[0], self.resolve(c.args[1]));
-        let mut law = self.law(inner, false)?;
-        if law.multivariate {
+        let (inner, mut set) = (c.args[0], self.resolve(c.args[1]));
+        if self.head(set) == Some("cartpow")
+            && !matches!(self.ty(inner), Some(Type::Measure { domain, .. })
+                if matches!(domain.as_ref(), Type::Array { shape, elem }
+                    if shape.len() == 1 && matches!(elem.as_ref(), Type::Scalar(_))))
+        {
+            return Err(Refusal::not_yet(
+                Some(t),
+                "a Cartesian truncation beyond a scalar vector",
+            ));
+        }
+        while self.head(set) == Some("cartpow") {
+            set = self.resolve(self.call(set).unwrap().args[0]);
+        }
+        let inner = self.resolve(inner);
+        let inner = if self.head(inner) == Some("iid") {
+            self.call(inner).unwrap().args[0]
+        } else {
+            inner
+        };
+        let previous = std::mem::replace(&mut self.needs_cdf, true);
+        let law = self.law_any(inner);
+        self.needs_cdf = previous;
+        let mut law = law?;
+        if law.multivariate || law.declared {
             return Err(Refusal::not_yet(Some(t), "truncate of a multivariate law"));
         }
         if !law.lcdf {
@@ -4078,6 +4192,9 @@ impl<'m> Emitter<'m> {
     /// integer-typed (integers by type, not value).
     pub(super) fn integer_ends(&self, s: NodeId) -> bool {
         let s = self.resolve(s);
+        if self.head(s) == Some("cartpow") {
+            return self.integer_ends(self.call(s).unwrap().args[0]);
+        }
         if self.head(s) != Some("interval") {
             return true;
         }
@@ -4103,6 +4220,11 @@ impl<'m> Emitter<'m> {
                 "reals" => Ok((None, None)),
                 other => Err(Refusal::not_yet(Some(s), format!("the set `{other}`"))),
             },
+            // A Cartesian power restricts every scalar component to the same
+            // interval; multivariate truncation is refused by `truncated`.
+            _ if self.head(s) == Some("cartpow") => {
+                self.interval(self.resolve(self.call(s).unwrap().args[0]))
+            }
             _ if self.head(s) == Some("interval") => {
                 let c = self.call(s).unwrap();
                 let mut ends = Vec::new();
@@ -4165,8 +4287,12 @@ impl<'m> Emitter<'m> {
             let pat = pattern::parse(&row.pattern);
             let mut binds = HashMap::new();
             if self.match_call(&pat, args, &mut binds) {
-                found = Some((row, pat, binds));
-                break;
+                if !self.needs_cdf || row.lcdf {
+                    found = Some((row, pat, binds));
+                    break;
+                }
+                // Keep the usual diagnostic if no matching row has a CDF.
+                found.get_or_insert((row, pat, binds));
             }
         }
         let Some((row, pat, binds)) = found else {
