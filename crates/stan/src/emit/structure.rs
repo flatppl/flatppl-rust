@@ -52,7 +52,7 @@ pub(super) struct Law {
     pub ceil_arg: Option<usize>,
     /// Statements the law adds after its `~` line (`target += lgamma(K + 1);`).
     pub extra: Vec<String>,
-    /// The restriction lives in the variate's declaration (`ordered[K]`):
+    /// The restriction lives in the variate's declaration (e.g. `ordered[K]`):
     /// the law is exact only on a parameter declared from its sets.
     pub declared: bool,
     /// A row with `normalized: false` (`ContinuedPoisson`): its statement is
@@ -496,7 +496,7 @@ impl<'m> Emitter<'m> {
         let Some(t) = self.decls.get(stan).cloned() else {
             return Ok(None);
         };
-        let (mut ordered, mut positive) = (false, false);
+        let (mut ordered, mut positive, mut zerosum) = (false, false, false);
         let (mut lowers, mut uppers) = (Vec::new(), Vec::new());
         for &s in &f.sets {
             let mut e = self.resolve(s);
@@ -505,6 +505,7 @@ impl<'m> Emitter<'m> {
             }
             match (self.head(e), self.m.node(e)) {
                 (Some("ordered"), _) => ordered = true,
+                (Some("zerosum"), _) => zerosum = true,
                 (Some("interval"), _) => {
                     let (lo, hi) = self.interval(e)?;
                     lowers.extend(lo);
@@ -527,7 +528,7 @@ impl<'m> Emitter<'m> {
             return Ok(None);
         }
         let input_ordered = matches!(t.base, "ordered" | "positive_ordered");
-        if ordered != input_ordered {
+        if ordered != input_ordered || zerosum != (t.base == "sum_to_zero_vector") {
             return Ok(None);
         }
         // A bound the declaration states (or `positive_ordered`'s 0) is carried.
@@ -2710,7 +2711,7 @@ impl<'m> Emitter<'m> {
         hints: &[Option<NodeId>],
     ) -> Result<StanType> {
         let mut t = self.declare_ty(ty, None, true, f.node, stan, hints)?;
-        let (mut ordered, mut positive) = (false, false);
+        let (mut ordered, mut positive, mut zerosum) = (false, false, false);
         let mut lowers: Vec<String> = Vec::new();
         let mut uppers: Vec<String> = Vec::new();
         for &s in &f.sets {
@@ -2720,6 +2721,7 @@ impl<'m> Emitter<'m> {
             }
             match (self.head(e), self.m.node(e)) {
                 (Some("ordered"), _) => ordered = true,
+                (Some("zerosum"), _) => zerosum = true,
                 (Some("interval"), _) => {
                     let (lo, hi) = self.interval(e)?;
                     lowers.extend(lo);
@@ -2739,6 +2741,17 @@ impl<'m> Emitter<'m> {
         }
         lowers.dedup();
         uppers.dedup();
+        if zerosum {
+            if ordered || positive || !lowers.is_empty() || !uppers.is_empty() {
+                return Err(Refusal::not_yet(
+                    Some(f.node),
+                    "a zero-sum parameter with additional restrictions",
+                ));
+            }
+            t.base = "sum_to_zero_vector";
+            t.bounds = Default::default();
+            return Ok(t);
+        }
         if ordered {
             // Stan has no bounded ordered type.
             if !lowers.is_empty() || !uppers.is_empty() {
@@ -2870,10 +2883,13 @@ impl<'m> Emitter<'m> {
                             .or_else(|| b.named.first().map(|n| n.value))
                     });
                 match set {
-                    Some(set) => match self.ordered_iid(m, c.args[0], set)? {
-                        Some(law) => Ok(law),
-                        None => Err(Refusal::not_yet(Some(m), "the law `tilt` in this form")),
-                    },
+                    Some(set) => {
+                        if let Some(law) = self.ordered_iid(m, c.args[0], set)? {
+                            return Ok(law);
+                        }
+                        self.zerosum_normal(c.args[0], set)?
+                            .ok_or_else(|| Refusal::not_yet(Some(m), "the law `tilt` in this form"))
+                    }
                     None => Err(Refusal::not_yet(Some(m), "the law `tilt` in this form")),
                 }
             }
@@ -3366,6 +3382,39 @@ impl<'m> Emitter<'m> {
         Ok(Some(law))
     }
 
+    /// On the chart x = (u, -sum(u)), the quadratic form is I + 11',
+    /// whose determinant is K. The ambient IID Normal density integrates to
+    /// 1 / (sigma * sqrt(2*pi*K)) in these K-1 coordinate dimensions.
+    fn zerosum_normal(&mut self, measure: NodeId, set: NodeId) -> Result<Option<Law>> {
+        let (iid, set) = (self.resolve(measure), self.resolve(set));
+        if self.head(iid) != Some("iid") || self.head(set) != Some("zerosum") {
+            return Ok(None);
+        }
+        let ic = self.call(iid).unwrap();
+        let (d, k) = (self.resolve(ic.args[0]), ic.args[1]);
+        let k_set = self.call(set).unwrap().args[0];
+        let (Some(kl), Some(ks)) = (self.lin_int(k), self.lin_int(k_set)) else {
+            return Ok(None);
+        };
+        if kl != ks || self.head(d) != Some("Normal") {
+            return Ok(None);
+        }
+        let args = self.law_args("Normal", d)?;
+        if self.literal_number(args[0]) != Some(0.0)
+            || !self.shape(args[1]).is_some_and(|s| s.rank == 0)
+        {
+            return Ok(None);
+        }
+        let mut law = self.law(d, false)?;
+        let sigma = self.real(args[1])?.s;
+        let n = self.real(k)?.s;
+        law.extra.push(format!(
+            "target += log({sigma}) + 0.5 * log(2 * pi() * {n});"
+        ));
+        law.declared = true;
+        Ok(Some(law))
+    }
+
     /// `ordered(K)`, `posreals`, `nonnegreals` or `cartpow` of a positive set:
     /// a set the parameter's declared type carries (see `declare_from_sets`).
     fn declarable_set(&self, s: NodeId) -> bool {
@@ -3377,8 +3426,8 @@ impl<'m> Emitter<'m> {
             || matches!(self.m.node(e), Node::Const(c) if matches!(self.name(*c), "posreals" | "nonnegreals"))
     }
 
-    /// The sets a prior law's truncation chain restricts its variate to, when
-    /// one is `ordered`: they declare the parameter.
+    /// The sets that declare the parameter: a chain containing `ordered`, or
+    /// the `zerosum` base of a tilt.
     pub(super) fn law_sets(&self, law: NodeId) -> Vec<NodeId> {
         let mut sets = Vec::new();
         let mut m = self.resolve(law);
@@ -3401,10 +3450,10 @@ impl<'m> Emitter<'m> {
                 _ => break,
             }
         }
-        let ordered = sets
+        let declared = sets
             .iter()
-            .any(|&s| self.head(self.resolve(s)) == Some("ordered"));
-        if ordered { sets } else { vec![] }
+            .any(|&s| matches!(self.head(self.resolve(s)), Some("ordered" | "zerosum")));
+        if declared { sets } else { vec![] }
     }
 
     /// A positional `joint` of scalar laws over a vector variate (§06
