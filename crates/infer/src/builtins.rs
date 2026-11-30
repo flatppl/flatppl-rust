@@ -340,6 +340,7 @@ pub fn is_base_name(name: &str) -> bool {
 /// observed-value or rngstate argument.
 pub fn is_kernel_tag_name(name: &str) -> bool {
     flatppl_core::RestrictedSample::from_tag(name).is_some()
+        || flatppl_core::LinkDensity::from_tag(name).is_some()
         || crate::catalogue::builtin()
             .distribution_param_names(name)
             .is_some()

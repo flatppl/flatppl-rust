@@ -31,7 +31,7 @@ pub use driver::{
     determinize_with_options, determinize_with_options_and_report,
     determinize_with_options_and_rules, determinize_with_options_report_and_rules,
     determinize_with_roots, determinize_with_sampling_report,
-    determinize_with_sampling_report_and_rules,
+    determinize_with_sampling_report_and_rules, lowered_stage,
 };
 pub use flatppl_model_analysis::{
     AnalysisError, ConjugateMatch, ConjugateRowId, CoordinatePrecision, GroupPartition,
@@ -66,7 +66,9 @@ pub struct LoweringOptions<'a> {
     /// Leave independent likelihood factors unreduced.
     pub disable_sufficient_statistics: bool,
     /// Skip the portable rules of the lowered stage. A backend that reads the
-    /// laws of the lowered module, such as StableHLO, runs its own.
+    /// laws of the lowered module, such as StableHLO, runs its own. A caller
+    /// that reduces the likelihood after determinizing runs `lowered_stage`
+    /// after its reductions.
     pub disable_lowered_stage: bool,
     /// Share regular grouped Normal scale reciprocals across residual terms.
     pub share_normal_scale: bool,

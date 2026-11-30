@@ -1531,6 +1531,8 @@ fn determinize_cmd(
     };
     let lowering = flatppl_determinizer::LoweringOptions {
         disable_sufficient_statistics: !sufficient_statistics || preparation.is_some(),
+        // Preparation reduces the likelihood below, and the stage follows it.
+        disable_lowered_stage: preparation.is_some(),
         ..Default::default()
     };
     let mut report = flatppl_determinizer::ReductionReport::default();
@@ -1578,7 +1580,12 @@ fn determinize_cmd(
         };
         fs::write(path, rendered)
             .map_err(|e| Failure::Plain(format!("writing preparation: {e}")))?;
-        lowered = prepared.score;
+        let stage = flatppl_determinizer::LoweringOptions {
+            disable_lowered_stage: false,
+            ..lowering
+        };
+        lowered = flatppl_determinizer::lowered_stage(&prepared.score, &stage, rules)
+            .unwrap_or(prepared.score);
     } else if sufficient_statistics {
         if explain_reductions {
             let mut report = flatppl_determinizer::ReductionReport::default();

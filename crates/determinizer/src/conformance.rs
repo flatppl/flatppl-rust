@@ -192,7 +192,9 @@ fn check_node(
         let is_tag = tags.contains(&id)
             && flatppl_infer::builtins::is_kernel_tag_name(name)
             && (options.restricted_sampling
-                || flatppl_core::RestrictedSample::from_tag(name).is_none());
+                || flatppl_core::RestrictedSample::from_tag(name).is_none())
+            // A link density belongs to a backend's lowered stage, never to FlatPDL.
+            && flatppl_core::LinkDensity::from_tag(name).is_none();
         let intrinsic = matches!(
             name,
             flatppl_core::LOG_INTEGRAL

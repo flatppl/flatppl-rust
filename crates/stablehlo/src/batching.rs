@@ -250,6 +250,7 @@ impl Emitter<'_> {
                             | "Normal"
                             | "Cauchy"
                             | "Bernoulli"
+                            | "%density_bernoulli_logit"
                             | "Uniform"
                             | "Exponential"
                             | "inf"

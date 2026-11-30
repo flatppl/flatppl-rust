@@ -13,6 +13,9 @@ fn prepare_unpacked(module: &Module, data: &[String]) -> flatppl_determinizer::P
     .unwrap()
 }
 
+/// Determinize with the reductions on, or off for a later preparation. The
+/// lowered stage stays off: these tests compare the reductions alone, and
+/// `tests/lowered_stage.rs` covers the stage.
 fn lower(source: &str, enabled: bool) -> Module {
     let mut module = flatppl_syntax::parse(source).unwrap();
     let errors = flatppl_infer::infer(&mut module);
@@ -29,6 +32,7 @@ fn lower(source: &str, enabled: bool) -> Module {
         Some(&roots),
         &LoweringOptions {
             disable_sufficient_statistics: !enabled,
+            disable_lowered_stage: true,
             ..Default::default()
         },
     )

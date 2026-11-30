@@ -247,9 +247,37 @@ impl Partition {
         let bounded = map(m, "lt", &[magnitude, bound]);
         let safe = build_call(m, "lall", &[bounded]);
         let compact = self.compact_score(m, source);
-        let guard = build_call(m, "ifelse", &[safe, compact, self.original]);
+        let fallback = self.log_rate_original(m);
+        let guard = build_call(m, "ifelse", &[safe, compact, fallback]);
         m.mark_guarded_likelihood(guard);
         guard
+    }
+
+    /// The original score with each cell scored from its log rate, as the
+    /// StableHLO link rules write it, so the fallback keeps the Poisson limits
+    /// where `exp` of a log rate overflows.
+    fn log_rate_original(&self, m: &mut Module) -> NodeId {
+        let [lanes, _, _, selected] = self.readers;
+        let Node::Call(call) = m.node(lanes) else {
+            return self.original;
+        };
+        let observed = call.args[3];
+        let record = head(m, "record");
+        let eta = m.intern("eta");
+        let broadcast = m.intern("broadcast");
+        let parameters = m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(broadcast),
+            args: Box::new([record]),
+            named: Box::new([NamedArg {
+                kind: NamedKind::Kwarg,
+                name: eta,
+                value: selected,
+            }]),
+            inputs: None,
+        }));
+        let law = head(m, flatppl_core::LinkDensity::PoissonLog.tag());
+        let cells = map(m, "builtin_logdensityof", &[law, parameters, observed]);
+        build_call(m, "sum", &[cells])
     }
 
     fn compact_score(&self, m: &mut Module, source: NodeId) -> NodeId {
