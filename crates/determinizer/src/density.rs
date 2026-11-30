@@ -2945,7 +2945,42 @@ fn lower_value_law(
 /// pushforward's forward map (`pushfwd(functionof(u -> u + z), M)`), where a
 /// reachable draw genuinely does randomize the resulting law.
 fn measure_reaches_draw(m: &Module, node: NodeId, exempt: &[NodeId]) -> bool {
-    !measure_stochastic_ancestors(m, node, exempt).is_empty()
+    // Reachability depends only on the node while the query boundary is fixed.
+    // The ancestor list used by marginalization also counts repeated occurrences.
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![node];
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match m.node(id) {
+            Node::Ref(Ref {
+                ns: RefNs::SelfMod,
+                name,
+            }) => {
+                if !m.is_conditioned_input(*name)
+                    && let Some(binding) = m.binding_by_name(*name)
+                {
+                    pending.push(m.declared_binding_rhs(binding));
+                }
+            }
+            Node::Call(call) => {
+                if draw_argument(m, id).is_some() {
+                    if !exempt.contains(&id) {
+                        return true;
+                    }
+                } else if !matches!(call.head, CallHead::Builtin(s) if m.resolve(s) == "lawof") {
+                    pending.extend(
+                        call.args
+                            .iter()
+                            .chain(call.named.iter().map(|arg| &arg.value)),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -9234,6 +9269,35 @@ pub(crate) fn refuse_op(id: NodeId, m: &Module) -> RefuseError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draw_reachability_respects_the_query_boundary_on_shared_paths() {
+        let mut m = flatppl_syntax::parse(
+            "z = draw(Normal(0.0, 1.0))\nmu = exp(z)\nmodel = Normal(mu = mu, sigma = 1.0)\nclosed = lawof(z)\np = 0.25",
+        ).unwrap();
+        let [z, model, closed, point] = ["z", "model", "closed", "p"].map(|name| {
+            let name = m.intern(name);
+            m.binding_by_name(name).unwrap()
+        });
+        let draw = m.binding(z).rhs;
+        let model = m.binding(model).rhs;
+        let closed = m.binding(closed).rhs;
+        let point = m.binding(point).rhs;
+        let mut shared = point;
+        for _ in 0..40 {
+            shared = build_call(&mut m, "add", &[shared, shared]);
+        }
+        m.pin_binding_to_query_point(z, point);
+        assert!(!measure_reaches_draw(&m, shared, &[]));
+        assert!(!measure_reaches_draw(&m, closed, &[]));
+        assert!(measure_reaches_draw(&m, model, &[]));
+        assert!(!measure_reaches_draw(&m, model, &[draw]));
+        let name = m.binding(z).name;
+        m.push_conditioned_inputs(&[name]);
+        assert!(!measure_reaches_draw(&m, model, &[]));
+        m.pop_conditioned_inputs(1);
+        assert!(measure_reaches_draw(&m, model, &[]));
+    }
 
     #[test]
     fn empty_multi_axis_ksuperpose_has_zero_mass_and_negative_infinite_density() {
