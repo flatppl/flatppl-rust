@@ -14,6 +14,36 @@ use std::collections::{HashMap, HashSet};
 /// The loop index a per-element argument of a broadcast law is rendered with.
 pub(super) const LOOP: &str = "\u{1}";
 
+const REGRESSION_FINITE: &str = r#"int flatppl_regression_finite(real x) {
+  return !(is_inf(x) || is_nan(x));
+}
+int flatppl_regression_finite(vector x) {
+  for (i in 1:num_elements(x))
+    if (!flatppl_regression_finite(x[i])) return 0;
+  return 1;
+}
+int flatppl_regression_finite(matrix x) {
+  for (i in 1:rows(x))
+    for (j in 1:cols(x))
+      if (!flatppl_regression_finite(x[i, j])) return 0;
+  return 1;
+}
+int flatppl_regression_finite(array[] matrix x) {
+  for (i in 1:size(x))
+    if (!flatppl_regression_finite(x[i])) return 0;
+  return 1;
+}
+int flatppl_regression_finite(array[] vector x) {
+  for (i in 1:size(x))
+    if (!flatppl_regression_finite(x[i])) return 0;
+  return 1;
+}
+int flatppl_regression_finite(array[] real x) {
+  for (i in 1:size(x))
+    if (!flatppl_regression_finite(x[i])) return 0;
+  return 1;
+}"#;
+
 /// A law as a Stan sampling statement right-hand side.
 pub(super) struct Law {
     /// `stan(args)` for one statement over the whole variate.
@@ -40,6 +70,8 @@ pub(super) struct Law {
     /// The `distributions.ron` guard with its arguments filled: `{y}` stays.
     /// The second form indexes per element ([`LOOP`]).
     pub guard: Option<(String, String)>,
+    /// Domain checks evaluated at this law's use, whole or per broadcast element.
+    validation: Option<(String, String)>,
     /// The `distributions.ron` variate bounds as written (`0`, `{n} - 1`):
     /// with `guard`, the support a Dirac atom beside this law is tested
     /// against.
@@ -176,9 +208,19 @@ impl Law {
     /// `y ~ call T[…];`, or `target += D_lpdf(y | args);` for an
     /// unnormalized row. `call` is the bare `stan(args)` (`call_text`); its
     /// name and arguments come from the row, not from a printed suffix.
-    pub(super) fn statement(&self, at: NodeId, y: &str, call: &str) -> Result<String> {
+    pub(super) fn statement(
+        &self,
+        at: NodeId,
+        y: &str,
+        call: &str,
+        index: Option<&str>,
+    ) -> Result<String> {
         if !self.unnormalized {
-            return Ok(format!("{y} ~ {};", self.truncate(call.to_string())));
+            let statement = format!("{y} ~ {};", self.truncate(call.to_string()));
+            return Ok(match self.validation_at(index) {
+                Some(check) => format!("if ({check}) {{\n  {statement}\n}}"),
+                None => statement,
+            });
         }
         // An unnormalized row has no CDF, so it is never truncated here.
         let args = call
@@ -197,6 +239,13 @@ impl Law {
             format!("target += {name}_lpdf({y});")
         } else {
             format!("target += {name}_lpdf({y} | {args});")
+        })
+    }
+
+    fn validation_at(&self, index: Option<&str>) -> Option<String> {
+        self.validation.as_ref().map(|(whole, each)| match index {
+            Some(i) => each.replace(LOOP, i),
+            None => whole.clone(),
         })
     }
 }
@@ -2198,7 +2247,7 @@ impl<'m> Emitter<'m> {
                         self.declared_variate(lhs, &law, m)?;
                         let y = format!("{lhs}[{}]", k + 1);
                         let mut lines =
-                            vec![law.statement(m, &law.lhs(&y), &law.call_text(None))?];
+                            vec![law.statement(m, &law.lhs(&y), &law.call_text(None), None)?];
                         lines.extend(law.extra.iter().cloned());
                         out.extend(self.unchecked_guard(&y, false, &law, lines)?);
                     }
@@ -2260,7 +2309,7 @@ impl<'m> Emitter<'m> {
             let index = per_element.then_some(i.as_str());
             let row = format!("{lhs}[{i}]");
             let variate = self.variate_text(&law, lhs, &row, 1);
-            let statement = law.statement(m, &law.lhs(&variate), &law.call_text(index))?;
+            let statement = law.statement(m, &law.lhs(&variate), &law.call_text(index), index)?;
             // A row guard of a vector law (`Multinomial`: each row sums to n)
             // tests each row, inside the loop.
             let per_row = law.multivariate && law.guard.is_some();
@@ -2318,7 +2367,7 @@ impl<'m> Emitter<'m> {
             }
             _ => (self.variate_text(&law, lhs, lhs, 0), law.call_text(None)),
         };
-        let mut out = vec![law.statement(m, &law.lhs(&target), &rhs)?];
+        let mut out = vec![law.statement(m, &law.lhs(&target), &rhs, None)?];
         out.extend(law.extra.iter().cloned());
         let out = self.unchecked_guard(lhs, lhs_rank > 0, &law, out)?;
         Ok(self.support_guarded(lhs, &law, out))
@@ -2614,10 +2663,14 @@ impl<'m> Emitter<'m> {
         let (name, args) = (&call[..open], &call[open + 1..call.len() - 1]);
         let suffix = if law.discrete { "_lpmf" } else { "_lpdf" };
         let y = law.lhs(&self.variate_text(law, y, y, 0));
-        Ok(if args.is_empty() {
+        let density = if args.is_empty() {
             format!("{name}{suffix}({y})")
         } else {
             format!("{name}{suffix}({y} | {args})")
+        };
+        Ok(match law.validation_at(index) {
+            Some(check) => format!("({check} ? {density} : negative_infinity())"),
+            None => density,
         })
     }
 
@@ -4350,7 +4403,97 @@ impl<'m> Emitter<'m> {
                 format!("the law `{name}` in this form"),
             ));
         };
-        self.law_from_row(m, name, row, pat, binds, broadcast)
+        let mut law = self.law_from_row(m, name, row, pat, binds, broadcast)?;
+        if module.is_none()
+            && let Some(arguments) = self.written_regression_arguments(name, args, broadcast)
+        {
+            let params = arguments
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            let binds = arguments
+                .into_iter()
+                .map(|(name, node)| (name, pattern::Bound::Node(node)))
+                .collect();
+            law.validation = self.regression_validation(&params, &binds, &HashMap::new())?;
+        }
+        Ok(law)
+    }
+
+    /// The exact §09 identities, even when extraction keeps the written law.
+    /// Other scalar probability/rate expressions keep their own domains.
+    fn written_regression_arguments(
+        &self,
+        name: &str,
+        args: &[NodeId],
+        broadcast: bool,
+    ) -> Option<Vec<(String, NodeId)>> {
+        if !broadcast {
+            return None;
+        }
+        let (eta, sigma) = match (name, args) {
+            ("Normal", &[eta, sigma]) if self.shape(sigma)?.rank == 0 => (eta, Some(sigma)),
+            ("Bernoulli", &[p]) => {
+                let ("invlogit", _, eta) = self.elementwise_link(p)? else {
+                    return None;
+                };
+                (eta, None)
+            }
+            ("Poisson", &[rate]) => {
+                let ("exp", _, eta) = self.elementwise_link(rate)? else {
+                    return None;
+                };
+                (eta, None)
+            }
+            _ => return None,
+        };
+        let product = |node: NodeId| {
+            let node = self.resolve(node);
+            let [x, beta] = self.call(node)?.args[..] else {
+                return None;
+            };
+            (self.head(node) == Some("mul")
+                && self.shape(x)?.rank == 2
+                && self.shape(beta)?.rank == 1)
+                .then_some((x, beta))
+        };
+        let (alpha, x, beta) = if let Some((x, beta)) = product(eta) {
+            (None, x, beta)
+        } else {
+            let eta = self.resolve(eta);
+            let call = self.call(eta)?;
+            let terms = if self.head(eta) == Some("add") {
+                call.args.as_ref()
+            } else if self.head(eta) == Some("broadcast")
+                && matches!(self.m.node(*call.args.first()?), Node::Const(f) if self.name(*f) == "add")
+            {
+                &call.args[1..]
+            } else {
+                return None;
+            };
+            let [a, b] = terms else {
+                return None;
+            };
+            if let Some((x, beta)) = product(*b)
+                && self.shape(*a)?.rank == 0
+            {
+                (Some(*a), x, beta)
+            } else if let Some((x, beta)) = product(*a)
+                && self.shape(*b)?.rank == 0
+            {
+                (Some(*b), x, beta)
+            } else {
+                return None;
+            }
+        };
+        let mut arguments = vec![("x".into(), x), ("beta".into(), beta)];
+        if let Some(alpha) = alpha {
+            arguments.push(("alpha".into(), alpha));
+        }
+        if let Some(sigma) = sigma {
+            arguments.push(("sigma".into(), sigma));
+        }
+        Some(arguments)
     }
 
     /// Stan's GLM functions read the design matrix as data. A regression law
@@ -4377,6 +4520,13 @@ impl<'m> Emitter<'m> {
         if self.m.phase_of(self.resolve(x)) == Some(Phase::Fixed) {
             return Ok(None);
         }
+        let params = flatppl_infer::distribution_param_names(member).unwrap_or_default();
+        let binds = params
+            .iter()
+            .zip(args)
+            .map(|(name, &node)| (name.clone(), pattern::Bound::Node(node)))
+            .collect();
+        let validation = self.regression_validation(&params, &binds, &HashMap::new())?;
         let Some(row) = tables::law_rows_by_head(law, None)
             .into_iter()
             .find(|row| row.id == id)
@@ -4406,7 +4556,74 @@ impl<'m> Emitter<'m> {
             binds.insert("a".to_string(), pattern::Bound::Expr(eta));
         }
         let pat = pattern::parse(&row.pattern);
-        self.law_from_row(m, law, row, pat, binds, true).map(Some)
+        let mut law = self.law_from_row(m, law, row, pat, binds, true)?;
+        law.validation = validation;
+        Ok(Some(law))
+    }
+
+    /// §09 requires finite regression operands even when no observations, or
+    /// a perfectly classified infinite logit, would bypass Stan Math's checks.
+    fn regression_validation(
+        &mut self,
+        params: &[String],
+        binds: &HashMap<String, pattern::Bound>,
+        per: &HashMap<String, bool>,
+    ) -> Result<Option<(String, String)>> {
+        let mut whole = Vec::new();
+        let mut each = Vec::new();
+        for name in params {
+            let Some(bound) = binds.get(name) else {
+                continue;
+            };
+            match bound {
+                pattern::Bound::Node(node)
+                    if self.shape(*node).is_some_and(|s| s.int)
+                        || self.literal_number(*node).is_some_and(f64::is_finite) =>
+                {
+                    continue;
+                }
+                pattern::Bound::Lit(value) if value.parse::<f64>().is_ok_and(f64::is_finite) => {
+                    continue;
+                }
+                _ => {}
+            }
+            self.add_functions(REGRESSION_FINITE);
+            let validator = format!("flatppl_regression_check_{name}");
+            self.add_functions(&format!(
+                "int {validator}(int finite) {{\n  if (!finite) reject(\"FlatPPL regression argument {name} must be finite\");\n  return 1;\n}}"
+            ));
+            let template = format!("flatppl_regression_finite({{{name}}})");
+            let is_per = |v: &str| per.get(v).copied().unwrap_or(false);
+            let check = self.fill(&template, binds, &is_per, None)?;
+            let value = self.fill(&format!("{{{name}}}"), binds, &is_per, None)?;
+            let fixed = self.is_data(&value)
+                || matches!(bound, pattern::Bound::Node(node)
+                    if self.m.phase_of(self.resolve(*node)) == Some(Phase::Fixed));
+            if self.fctx.is_none() && fixed {
+                let suffix = format!("= {check};");
+                let local =
+                    if let Some(line) = self.tdata.iter().find(|line| line.ends_with(&suffix)) {
+                        line.strip_prefix("int ")
+                            .unwrap()
+                            .split_whitespace()
+                            .next()
+                            .unwrap()
+                            .to_string()
+                    } else {
+                        let local = self.fresh(&format!("regression_{name}_finite"));
+                        self.tdata.push(format!("int {local} {suffix}"));
+                        local
+                    };
+                let checked = format!("{validator}({local})");
+                whole.push(checked.clone());
+                each.push(checked);
+            } else {
+                whole.push(format!("{validator}({check})"));
+                let indexed = self.fill(&template, binds, &is_per, Some(LOOP))?;
+                each.push(format!("{validator}({indexed})"));
+            }
+        }
+        Ok((!whole.is_empty()).then(|| (whole.join(" && "), each.join(" && "))))
     }
 
     /// A law called with one record argument, its fields as the keyword
@@ -4596,6 +4813,11 @@ impl<'m> Emitter<'m> {
                 );
             }
         }
+        let validation = if row.module.as_deref() == Some("regression 0.1") {
+            self.regression_validation(&row.params, &binds, &per)?
+        } else {
+            None
+        };
         // A real container argument (`real_container_args`) takes an integer
         // array as `to_vector(…)` or `to_matrix(…)`, by its declared rank; a
         // real one prints as it is, and is not printed here, so its data
@@ -4703,6 +4925,7 @@ impl<'m> Emitter<'m> {
             discrete: row.suffix == "lpmf",
             support: None,
             guard,
+            validation,
             bounds: variate_bounds(&row.variate),
             tail: row.tail.clone(),
             floor_arg: (!row.floor.is_empty())

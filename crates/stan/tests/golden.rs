@@ -238,7 +238,22 @@ fn a_linear_predictor_on_data_uses_the_stan_glm_functions() {
         let (default, unrewritten) = emit_glm(&source);
         assert!(default.contains(glm), "{law}:\n{default}");
         assert!(unrewritten.contains(written), "{law}:\n{unrewritten}");
+        assert!(
+            default.contains("flatppl_regression_finite(beta)"),
+            "{default}"
+        );
+        assert!(
+            unrewritten.contains("flatppl_regression_finite(beta)"),
+            "{unrewritten}"
+        );
     }
+}
+
+#[test]
+fn raw_scalar_bernoulli_keeps_its_probability_domain() {
+    let code = emit("# emit: target=outputs\np = elementof(unitinterval)\ninputs = p\noutputs = logdensityof(Bernoulli(p), 1)\n").code;
+    assert!(code.contains("bernoulli(p)"), "{code}");
+    assert!(!code.contains("flatppl_regression"), "{code}");
 }
 
 /// The design matrix is a field of a record, read by its name.
@@ -307,6 +322,8 @@ L = likelihoodof(K, record(y = {observed}))
         let code = emit(&source).code;
         assert!(code.contains(statement), "{law}:\n{code}");
         assert!(!code.contains("_glm"), "{law}:\n{code}");
+        assert!(code.contains("flatppl_regression_finite(x)"), "{code}");
+        assert!(code.contains("flatppl_regression_finite(beta)"), "{code}");
     }
 }
 
@@ -365,17 +382,16 @@ fn goldens_without_optimisation() {
         let expected = std::fs::read_to_string(path.with_extension("stan")).unwrap();
         let stem = path.file_stem().unwrap().to_str().unwrap();
         if let Some(&(_, written)) = LAW_REPLACED.iter().find(|(name, _)| *name == stem) {
-            let changed: Vec<_> = program
-                .code
-                .lines()
-                .zip(expected.lines())
-                .filter(|(unoptimised, golden)| unoptimised != golden)
-                .map(|(unoptimised, _)| unoptimised.trim())
-                .collect();
-            let same_length = program.code.lines().count() == expected.lines().count();
-            if !same_length || changed != [written] {
+            // Disabling GLM recognition preserves the written scalar law;
+            // the recognized law also has its §09 argument-domain checks.
+            let mut expected_statements = tildes(&expected);
+            let last = expected_statements
+                .last_mut()
+                .expect("likelihood statement");
+            *last = written.to_string();
+            if tildes(&program.code) != expected_statements {
                 failures.push(format!(
-                    "{name}: expected only `{written}` to differ\n{}",
+                    "{name}: expected the written likelihood `{written}`\n{}",
                     program.code
                 ));
             }
