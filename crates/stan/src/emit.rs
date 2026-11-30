@@ -304,7 +304,9 @@ pub(crate) struct Emitter<'m> {
     /// A copy of the module for instantiating function bodies.
     scratch: Option<Module>,
     /// (function, argument types) → Stan function and its captured names.
-    fn_memo: HashMap<(NodeId, String), (String, Vec<String>)>,
+    fn_memo: HashMap<(NodeId, String), functions::FnInstance>,
+    /// Module-level result types resolved while specializing callbacks.
+    emitted_types: HashMap<NodeId, Type>,
     /// Function text (name left out) → its Stan name.
     fn_texts: HashMap<String, String>,
     /// Function parameters lifted over whole arrays (see `aggregate::lift`).
@@ -510,6 +512,7 @@ impl<'m> Emitter<'m> {
             scans: HashMap::new(),
             scratch: None,
             fn_memo: HashMap::new(),
+            emitted_types: HashMap::new(),
             fn_texts: HashMap::new(),
             vlocals: None,
             sizes,
@@ -540,6 +543,7 @@ impl<'m> Emitter<'m> {
             .last()
             .and_then(|s| s.get(&id).cloned())
             .or_else(|| self.fctx.as_ref().and_then(|c| c.scoped.get(&id).cloned()))
+            .or_else(|| self.emitted_types.get(&id).cloned())
             .or_else(|| self.m.type_of(id).cloned())
     }
 
@@ -1395,6 +1399,9 @@ impl<'m> Emitter<'m> {
     }
 
     fn expr(&mut self, id: NodeId) -> Result<Ex> {
+        if let Some(functions::InlineArg::Value(e)) = self.bound_object(id) {
+            return Ok(e);
+        }
         if let Some(e) = self.fctx.as_ref().and_then(|c| c.lifted.get(&id)) {
             return Ok(e.clone());
         }
@@ -1602,6 +1609,7 @@ impl<'m> Emitter<'m> {
             }
             ("colstack", [cols]) => self.stack(id, *cols, "append_col", false),
             ("rowstack", [rows]) => self.stack(id, *rows, "append_row", true),
+            ("joinblocks", [blocks]) => self.join_vector_blocks(id, *blocks),
             ("%call", _) => match self.is_user_call(id) {
                 Some(fun) => self.user_call(id, fun, &args),
                 None => self.module_call(id),
@@ -2267,16 +2275,14 @@ impl<'m> Emitter<'m> {
                 None => "stacked".to_string(),
             };
             let refused = Refusal::not_yet(Some(id), "a stacked array");
-            if matches!(&self.owner, Some((_, root)) if *root == id) {
-                return Err(refused);
-            }
             // A declared `array[K] vector[M]`: one row (column) per step.
-            if let Ok(e) = self.expr(original)
+            if let e = self.expr(original)?
                 && let Some(t) = self.decls.get(&e.s).cloned()
                 && t.array.len() == 1
                 && matches!(t.base, "vector" | "complex_vector")
                 && t.dims.len() == 1
             {
+                self.refresh_type(id);
                 let fixed = self.m.phase_of(id) == Some(Phase::Fixed);
                 let stan = self.fresh(&base);
                 let decl = self.declare(id, None, false, &stan, &[])?;
@@ -2379,6 +2385,12 @@ impl<'m> Emitter<'m> {
             {
                 let f = f.to_string();
                 let cols = self.scan_table(scan)?;
+                if !self.ty(id).as_ref().is_some_and(functions::concrete)
+                    && let Some(ty) = self.scan_column_type(scan, &f)
+                    && let Some(ctx) = &mut self.fctx
+                {
+                    ctx.scoped.insert(id, ty);
+                }
                 return cols
                     .get(&f)
                     .map(|s| Ex::atom(s.clone()))
