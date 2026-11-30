@@ -318,13 +318,21 @@ impl<'m> Emitter<'m> {
             Some("sub") if self.reads_log_density(rhs) => {
                 Err(Refusal::not_yet(Some(rhs), "a difference of log densities"))
             }
-            // `restrict(J, x)` along observed leaves is the posterior of the
-            // split (§06 "Measure restriction", selector form).
+            // Selector disintegration for observed leaves, complement
+            // disintegration for fixed ancestors (§06 "Measure restriction").
             Some("restrict") => {
                 let (split, x) = self.restrict_split(rhs)?;
                 let fields = self.record_prior_fields(split.complement.clone())?;
                 // The fields keep the joint's sets.
                 let joint = self.call(rhs).unwrap().args[0];
+                if split.ancestors {
+                    let pairs = split.selected.iter().map(|&(f, v)| (Some(f), v)).collect();
+                    let obs = self.record_observations(pairs, x)?;
+                    self.observe(obs)?;
+                    self.declare_params(joint, &fields)?;
+                    self.bind_derived_draws(&fields)?;
+                    return self.prior_statements(&fields);
+                }
                 self.declare_params(joint, &fields)?;
                 self.bind_derived_draws(&fields)?;
                 let obs = self.split_observations(rhs, &split, x, true)?;
@@ -688,6 +696,10 @@ impl<'m> Emitter<'m> {
             (None, None) => None,
         };
         self.point_fields = fields.iter().map(|f| f.field).collect();
+        if split.as_ref().is_some_and(|(sp, _)| sp.ancestors) {
+            self.observe(obs.unwrap())?;
+            return self.prior_statements(&fields);
+        }
         self.prior_statements(&fields)?;
         match obs {
             Some(o) => self.observe(o),
