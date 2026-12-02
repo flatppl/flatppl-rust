@@ -33,15 +33,14 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the design and the road ahead.
 
 ## Installation (early users)
 
-Requires a Rust toolchain (≥ 1.85, e.g. via [rustup](https://rustup.rs)).
-The crates are not published to crates.io yet; install the CLI straight from
-the repository:
+Install the CLI and its importers from source with a current stable Rust toolchain. [Install Rust](https://rustup.rs)
 
 ```sh
-cargo install --git https://github.com/flatppl/flatppl-rust flatppl-cli
+cargo install --locked --all-features --git https://github.com/flatppl/flatppl-rust flatppl-cli
 ```
 
-This places a `flatppl` binary on your Cargo bin path:
+Use `flatppl-lsp` in place of `flatppl-cli` to install the standalone language server.
+The CLI installs as `flatppl` on your Cargo bin path.
 
 ```sh
 flatppl convert model.flatppl model.flatpir   # FlatPPL → FlatPIR
