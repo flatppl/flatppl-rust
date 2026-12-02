@@ -104,12 +104,17 @@ fn auto_detects_hs3_and_pyhf_by_extension() {
     );
 }
 
-/// Path to the committed HS3 fixture directory (relative to CARGO_MANIFEST_DIR,
-/// which for the CLI crate is `crates/cli`).
+/// Path to a committed HS3 or pyhf fixture (relative to CARGO_MANIFEST_DIR,
+/// which for the CLI crate is `crates/cli`). The pyhf fixtures live with the
+/// pyhf importer, the native HS3 ones with the HS3 importer.
 fn fixture(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/hs3/tests/fixtures")
-        .join(name)
+    let hs3 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/hs3/tests/fixtures");
+    let pyhf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/pyhf/tests/fixtures");
+    if hs3.join(name).exists() {
+        hs3.join(name)
+    } else {
+        pyhf.join(name)
+    }
 }
 
 #[test]

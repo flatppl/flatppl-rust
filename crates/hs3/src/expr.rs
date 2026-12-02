@@ -40,8 +40,8 @@
 //! non-associative at the `cmp` level, so this is a genuine parse error, not
 //! an unimplemented-but-valid construct.
 
-use crate::builder::Builder;
 use crate::error::{Error, Result};
+use flatppl_convert::Builder;
 use flatppl_core::id::NodeId;
 use flatppl_core::node::{Call, CallHead, Inputs, Node, Ref, RefNs};
 
@@ -909,7 +909,7 @@ impl<'b, 'm> Parser<'b, 'm> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::Builder;
+    use flatppl_convert::Builder;
     use flatppl_core::Module;
     use flatppl_syntax::{Syntax, parse, print_with};
 

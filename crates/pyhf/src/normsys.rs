@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use flatppl_core::width_classes::{class_width, width_classes};
 use flatppl_core::{Node, NodeId, Ref, RefNs, Symbol};
 
-use crate::builder::Builder;
 use crate::histfactory::{INTERP_NORMSYS_DEFAULT, Multiplier};
+use flatppl_convert::Builder;
 
 pub(crate) const PRODUCT_THRESHOLD: usize = 96;
 

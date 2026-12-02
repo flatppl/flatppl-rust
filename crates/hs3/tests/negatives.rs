@@ -42,7 +42,7 @@ fn assert_unimplemented_hs3(label: &str, json: &str, needle: &str) {
 
 /// Assert that `read_pyhf(json)` errors and the message contains `needle`.
 fn assert_err_pyhf(label: &str, json: &str, needle: &str) {
-    match flatppl_hs3::read_pyhf(json) {
+    match flatppl_pyhf::read_pyhf(json) {
         Ok(_) => panic!("{label}: expected Err, got Ok"),
         Err(e) => {
             let msg = e.to_string();
@@ -167,7 +167,7 @@ fn histosys_modifier_path_converts() {
            "data":{"hi":{"contents":[11.0,13.0]},"lo":{"contents":[9.0,11.0]}}}]}]}],
         "observations":[{"name":"c","data":[10.0,12.0]}],
         "measurements":[{"name":"m","config":{"poi":""}}]}"#;
-    let m = flatppl_hs3::read_pyhf(json).expect("histosys must convert");
+    let m = flatppl_pyhf::read_pyhf(json).expect("histosys must convert");
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     // histosys adds its interpolation shift to the original nominal
     // (the sample's expected yields), then the channel model is a reified Poisson.
@@ -206,7 +206,7 @@ fn shapefactor_modifier_path_converts() {
           {"name":"sf","type":"shapefactor","data":null}]}]}],
         "observations":[{"name":"c","data":[10.0,12.0]}],
         "measurements":[{"name":"m","config":{"poi":""}}]}"#;
-    let m = flatppl_hs3::read_pyhf(json).expect("shapefactor must convert");
+    let m = flatppl_pyhf::read_pyhf(json).expect("shapefactor must convert");
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     // shapefactor is an unconstrained per-bin multiplicative scale: no aux term.
     assert!(

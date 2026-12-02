@@ -258,7 +258,7 @@ fn golden_mixture_nonextended_has_normalize() {
 // the observed-data vector [50.0, 60.0]. (Smoke-tested in pyhf_real.rs; here we
 // assert the exact obs_model and likelihood expressions.)
 // ---------------------------------------------------------------------------
-const FIXTURE_2BIN: &str = include_str!("fixtures/2bin_1channel.json");
+const FIXTURE_2BIN: &str = include_str!("../../pyhf/tests/fixtures/2bin_1channel.json");
 
 #[test]
 fn golden_pyhf_2bin_assembly() {

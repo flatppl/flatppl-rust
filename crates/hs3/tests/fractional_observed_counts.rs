@@ -80,7 +80,7 @@ fn native_hs3_integer_counts_emit_continued_poisson() {
 
 #[test]
 fn pyhf_fractional_counts_emit_continued_poisson() {
-    let m = flatppl_hs3::read_pyhf(&pyhf_workspace("51.5, 48.0")).unwrap();
+    let m = flatppl_pyhf::read_pyhf(&pyhf_workspace("51.5, 48.0")).unwrap();
     let text = printed(&m);
     let model = model_binding(&text);
     assert!(
@@ -95,7 +95,7 @@ fn pyhf_fractional_counts_emit_continued_poisson() {
 
 #[test]
 fn pyhf_integer_counts_emit_continued_poisson() {
-    let m = flatppl_hs3::read_pyhf(&pyhf_workspace("51.0, 48.0")).unwrap();
+    let m = flatppl_pyhf::read_pyhf(&pyhf_workspace("51.0, 48.0")).unwrap();
     let text = printed(&m);
     let model = model_binding(&text);
     assert!(
@@ -126,7 +126,7 @@ fn pyhf_integer_and_fractional_channels_share_one_family() {
   ],
   "measurements": [{ "name": "m", "config": { "poi": "mu" } }]
 }"#;
-    let text = printed(&flatppl_hs3::read_pyhf(json).unwrap());
+    let text = printed(&flatppl_pyhf::read_pyhf(json).unwrap());
     let integer = model_binding(&text);
     assert!(
         integer.contains("broadcast(hepphys.ContinuedPoisson"),
@@ -145,7 +145,7 @@ fn pyhf_integer_and_fractional_channels_share_one_family() {
 /// Negative and non-finite counts have no `ContinuedPoisson` density and stay refused.
 #[test]
 fn pyhf_negative_counts_still_refused() {
-    let err = flatppl_hs3::read_pyhf(&pyhf_workspace("-1.0, 48.0"))
+    let err = flatppl_pyhf::read_pyhf(&pyhf_workspace("-1.0, 48.0"))
         .expect_err("a negative observed count must be refused")
         .to_string();
     assert!(

@@ -18,7 +18,8 @@ This monorepo is a Cargo workspace; member crates live under `crates/`:
 * [`flatppl-optimise`](crates/optimise) — output-driven pruning and egglog rewrites for the typed model DAG
 * [`flatppl-model-analysis`](crates/model-analysis) — dependency analysis, scalar conjugacy, sufficient statistics, incremental scores and Normal coordinate maps
 * [`flatppl-autodiff`](crates/autodiff) — source-to-source AD with egglog rules
-* [`flatppl-hs3`](crates/hs3) — HS3 / pyhf → FlatPPL importer
+* [`flatppl-pyhf`](crates/pyhf) — pyhf / HistFactory → FlatPPL importer
+* [`flatppl-hs3`](crates/hs3) — HS3 → FlatPPL importer; its `histfactory_dist` uses `flatppl-pyhf`
 * [`flatppl-formula`](crates/formula) — Gaussian regression formulas → FlatPPL, with reusable data recipes
 * [`flatppl-convert`](crates/convert) — shared IR construction helpers for converters
 * [`flatppl-fileaccess`](crates/fileaccess) — resolve a `source` (local path or `http`/`https` URL) to a local file, with the shared remote-content cache (native host layer)

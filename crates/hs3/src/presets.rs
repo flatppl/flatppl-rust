@@ -1,6 +1,6 @@
 //! parameter_points / domains -> FlatPPL preset bindings (03-value-types.md).
-use crate::builder::Builder;
 use crate::model::{Domain, DomainAxis, ParameterPoint};
+use flatppl_convert::Builder;
 use flatppl_core::NodeId;
 use flatppl_core::node::{Call, CallHead, NamedArg, NamedKind, Node};
 
@@ -72,8 +72,8 @@ fn bound_node(b: &mut Builder, v: Option<f64>, positive: bool) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::Builder;
     use crate::model::{DomainAxis, ParamValue, ParameterPoint};
+    use flatppl_convert::Builder;
     use flatppl_syntax::{Syntax, print_with};
 
     #[test]

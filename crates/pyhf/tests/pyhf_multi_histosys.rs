@@ -22,7 +22,7 @@ const TWO_HISTOSYS: &str = r#"{
 
 #[test]
 fn two_histosys_shifts_add_against_the_original_nominal() {
-    let m = flatppl_hs3::read(TWO_HISTOSYS).unwrap();
+    let m = flatppl_pyhf::read_pyhf(TWO_HISTOSYS).unwrap();
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     // Keep the modifier axis through interpolation, then sum additive shifts.
     // Nesting interpolation around another modifier's result changes the model.
@@ -58,7 +58,7 @@ fn histosys_interpolation_is_shared_across_samples() {
     let mut extra = samples[1].clone();
     extra["name"] = "other_background".into();
     samples.push(extra);
-    let module = flatppl_hs3::read(&doc.to_string()).unwrap();
+    let module = flatppl_pyhf::read_pyhf(&doc.to_string()).unwrap();
     let text = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
     assert_eq!(
         text.matches("pyhf_helpers.histosys_shift").count(),
@@ -86,7 +86,7 @@ const HISTOSYS_AND_SHAPESYS: &str = r#"{
 
 #[test]
 fn shapesys_tau_uses_the_unshifted_nominal() {
-    let m = flatppl_hs3::read(HISTOSYS_AND_SHAPESYS).unwrap();
+    let m = flatppl_pyhf::read_pyhf(HISTOSYS_AND_SHAPESYS).unwrap();
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     // tau is the constraint's OBSERVED aux data. Built from the post-histosys
     // nominal it would depend on the histosys alpha, which pyhf's tau does not.
@@ -120,7 +120,7 @@ const SPANNING_STATERROR: &str = r#"{
 
 #[test]
 fn a_staterror_name_spans_the_channels_that_carry_it() {
-    let m = flatppl_hs3::read(SPANNING_STATERROR).unwrap();
+    let m = flatppl_pyhf::read_pyhf(SPANNING_STATERROR).unwrap();
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     // ONE parameter over the union of both channels' bins, not one per channel.
     assert!(
@@ -158,7 +158,7 @@ fn a_staterror_name_spans_the_channels_that_carry_it() {
 /// before spanning existed: a plain reference, not a one-element slice.
 #[test]
 fn a_single_channel_staterror_is_not_sliced() {
-    let m = flatppl_hs3::read(
+    let m = flatppl_pyhf::read_pyhf(
         r#"{
   "channels": [
     { "name": "c",

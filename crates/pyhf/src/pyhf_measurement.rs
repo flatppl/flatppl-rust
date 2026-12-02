@@ -5,10 +5,10 @@
 //! bounds and fixed flags, constraint family, widths and nominal auxiliary
 //! data, plus the channel layout. It is
 //! dead code for every query, so the emitted StableHLO does not change.
-use crate::builder::{Builder, sanitize_ident};
 use crate::error::{Error, Result};
 use crate::histfactory::{shapesys_tau, staterror_delta};
 use crate::model::{Modifier, PyhfDocument, PyhfParam};
+use flatppl_convert::{Builder, sanitize_ident};
 use flatppl_core::id::NodeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

@@ -14,7 +14,7 @@ const PYHF: &str = r#"{
 
 #[test]
 fn pyhf_uncorrelated_background_assembles() {
-    let m = flatppl_hs3::read(PYHF).unwrap();
+    let m = flatppl_pyhf::read_pyhf(PYHF).unwrap();
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     assert!(
         text.contains("broadcast(hepphys.ContinuedPoisson"),

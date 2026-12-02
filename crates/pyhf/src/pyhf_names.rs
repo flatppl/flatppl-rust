@@ -1,7 +1,8 @@
 //! Preserve pyhf parameter identity across FlatPPL's narrower name grammar.
 
-use crate::builder::{Builder, check_binding_name, sanitize_ident};
+use crate::error::check_binding_name;
 use crate::model::{PyhfDocument, PyhfParam};
+use flatppl_convert::{Builder, sanitize_ident};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn rename_parameters(doc: &mut PyhfDocument) -> BTreeMap<String, String> {

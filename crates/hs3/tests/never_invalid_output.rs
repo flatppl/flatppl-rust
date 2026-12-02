@@ -271,7 +271,7 @@ fn a_misspelled_pyhf_key_errs() {
        "observations":[{"name":"ch","data":[10.0]}],
        "measurments":[{"name":"m","config":{"poi":"mu","parameters":[]}}],
        "version":"1.0.0"}"#;
-    let msg = match flatppl_hs3::read_pyhf(json) {
+    let msg = match flatppl_pyhf::read_pyhf(json) {
         Ok(_) => panic!("expected Err, got Ok"),
         Err(e) => e.to_string(),
     };

@@ -6,7 +6,8 @@ const FIXTURE_MULTICHAN_OLD: &str = include_str!("fixtures/multichan_old.json");
 /// The canonical pyhf 2-bin 1-channel workspace (new format) must convert fully.
 #[test]
 fn two_bin_one_channel_converts() {
-    let m = flatppl_hs3::read(FIXTURE_2BIN).expect("2bin_1channel.json must parse and convert");
+    let m =
+        flatppl_pyhf::read_pyhf(FIXTURE_2BIN).expect("2bin_1channel.json must parse and convert");
     let text = print_with(&m, Syntax::Minimal);
     assert!(
         text.contains("broadcast(hepphys.ContinuedPoisson"),
@@ -39,7 +40,7 @@ fn two_bin_one_channel_converts() {
 /// convert end-to-end (no Err).
 #[test]
 fn multichan_old_converts() {
-    let m = flatppl_hs3::read(FIXTURE_MULTICHAN_OLD)
+    let m = flatppl_pyhf::read_pyhf(FIXTURE_MULTICHAN_OLD)
         .expect("multichan_old.json must convert end-to-end");
     let text = print_with(&m, Syntax::Minimal);
 

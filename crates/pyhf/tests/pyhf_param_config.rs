@@ -10,7 +10,7 @@
 //! NaN or infinite.
 
 fn convert(src: &str) -> String {
-    let m = flatppl_hs3::read(src).unwrap();
+    let m = flatppl_pyhf::read_pyhf(src).unwrap();
     flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal)
 }
 
@@ -131,7 +131,7 @@ fn duplicate_parameter_configs_are_refused() {
         r#"{ "name": "g", "factors": [50.0, 80.0] },
             { "name": "g", "factors": [60.0, 90.0] }"#,
     ] {
-        let err = flatppl_hs3::read(&ws(SHAPESYS, params))
+        let err = flatppl_pyhf::read_pyhf(&ws(SHAPESYS, params))
             .expect_err("duplicate parameter configurations must be refused");
         assert!(
             err.to_string().contains("more than once"),
@@ -144,7 +144,7 @@ fn duplicate_parameter_configs_are_refused() {
 fn a_field_the_paramset_does_not_use_is_refused() {
     // pyhf: InvalidModel. A normsys / histosys paramset has no sigmas.
     for modifier in [NORMSYS, HISTOSYS] {
-        let err = flatppl_hs3::read(&ws(modifier, r#"{ "name": "t", "sigmas": [2.0] }"#))
+        let err = flatppl_pyhf::read_pyhf(&ws(modifier, r#"{ "name": "t", "sigmas": [2.0] }"#))
             .expect_err("a sigmas override on a normsys/histosys must be refused");
         let msg = err.to_string();
         assert!(
@@ -152,7 +152,7 @@ fn a_field_the_paramset_does_not_use_is_refused() {
             "message must name the field, got: {msg}"
         );
     }
-    let err = flatppl_hs3::read(&ws(STATERROR, r#"{ "name": "st", "factors": [1.0, 1.0] }"#))
+    let err = flatppl_pyhf::read_pyhf(&ws(STATERROR, r#"{ "name": "st", "factors": [1.0, 1.0] }"#))
         .expect_err("a factors override on a staterror must be refused");
     assert!(err.to_string().contains("does not use `factors`"), "{err}");
 }
@@ -160,7 +160,7 @@ fn a_field_the_paramset_does_not_use_is_refused() {
 #[test]
 fn a_wrong_length_override_is_refused() {
     // pyhf: InvalidModel ("Incorrect number of values").
-    let err = flatppl_hs3::read(&ws(STATERROR, r#"{ "name": "st", "sigmas": [0.2] }"#))
+    let err = flatppl_pyhf::read_pyhf(&ws(STATERROR, r#"{ "name": "st", "sigmas": [0.2] }"#))
         .expect_err("one sigma for a two-bin staterror must be refused");
     let msg = err.to_string();
     assert!(
@@ -303,7 +303,7 @@ fn an_unselected_measurement_cannot_supply_lumi_config() {
             }
         }));
 
-    flatppl_hs3::read(&source.to_string())
+    flatppl_pyhf::read_pyhf(&source.to_string())
         .expect_err("the selected measurement has no required luminosity configuration");
 }
 
@@ -334,7 +334,7 @@ fn a_spanning_staterror_override_covers_every_channels_bins() {
         "expected all four configured sigmas, got:\n{text}"
     );
     // A wrong length is still refused, now against the spanning count.
-    let err = flatppl_hs3::read(
+    let err = flatppl_pyhf::read_pyhf(
         r#"{
   "channels": [
     { "name": "chA",

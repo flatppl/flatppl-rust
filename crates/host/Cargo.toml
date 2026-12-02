@@ -15,7 +15,7 @@ flatppl-infer = { path = "../infer" }
 flatppl-determinizer = { path = "../determinizer" }
 flatppl-stablehlo = { path = "../stablehlo" }
 flatppl-fileaccess = { path = "../fileaccess" }
-flatppl-hs3 = { path = "../hs3" }
+flatppl-pyhf = { path = "../pyhf" }
 flatppl-formula = { path = "../formula", features = ["arrow"] }
 flatppl-data = { path = "../data", features = ["arrow-compression", "safetensors"] }
 flatppl-mathdoc = { path = "../mathdoc", default-features = false }

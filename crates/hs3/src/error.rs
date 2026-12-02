@@ -28,6 +28,15 @@ pub enum Error {
     /// produced surface text that `flatppl_syntax` cannot parse back. Carries
     /// the parser's error message.
     RoundTrip(String),
+    /// An error of the pyhf / HistFactory lowering, which a native HS3
+    /// `histfactory_dist` shares. Displays as the wrapped error.
+    Pyhf(flatppl_pyhf::Error),
+}
+
+impl From<flatppl_pyhf::Error> for Error {
+    fn from(e: flatppl_pyhf::Error) -> Self {
+        Error::Pyhf(e)
+    }
 }
 
 impl From<serde_json::Error> for Error {
@@ -57,6 +66,7 @@ impl fmt::Display for Error {
             Error::RoundTrip(msg) => {
                 write!(f, "imported module failed to re-parse: {msg}")
             }
+            Error::Pyhf(e) => fmt::Display::fmt(e, f),
         }
     }
 }
@@ -65,9 +75,15 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Json(e) => Some(e),
+            Error::Pyhf(e) => std::error::Error::source(e),
             _ => None,
         }
     }
+}
+
+/// A binding name the module can hold, else [`Error::Unsupported`].
+pub(crate) fn check_binding_name(name: &str, what: &str) -> Result<()> {
+    flatppl_convert::check_binding_name(name, what).map_err(Error::Unsupported)
 }
 
 #[cfg(test)]

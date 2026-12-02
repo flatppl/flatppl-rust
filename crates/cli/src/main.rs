@@ -896,18 +896,18 @@ fn convert(
         FromFormat::Pyhf => {
             let source = flatppl_cli::read_regular_utf8(input)
                 .map_err(|e| format!("reading `{}`: {e}", flatppl_cli::terminal_path(input)))?;
-            let options = flatppl_hs3::PyhfOptions {
+            let options = flatppl_pyhf::PyhfOptions {
                 measurement: pyhf.measurement.clone(),
                 observations: match pyhf.observations {
-                    ObservationsArg::Bound => flatppl_hs3::Observations::Bound,
-                    ObservationsArg::External => flatppl_hs3::Observations::External,
+                    ObservationsArg::Bound => flatppl_pyhf::Observations::Bound,
+                    ObservationsArg::External => flatppl_pyhf::Observations::External,
                 },
                 auxiliary: match pyhf.auxiliary {
-                    ObservationsArg::Bound => flatppl_hs3::Auxiliary::Bound,
-                    ObservationsArg::External => flatppl_hs3::Auxiliary::External,
+                    ObservationsArg::Bound => flatppl_pyhf::Auxiliary::Bound,
+                    ObservationsArg::External => flatppl_pyhf::Auxiliary::External,
                 },
             };
-            let module = flatppl_hs3::read_pyhf_with(&source, &options)
+            let module = flatppl_pyhf::read_pyhf_with(&source, &options)
                 .map_err(|e| Failure::Plain(format!("pyhf: {e}")))?;
             note_dropped_analyses(&source);
             module

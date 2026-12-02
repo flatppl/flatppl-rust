@@ -3,7 +3,7 @@
 //! The expected values are pyhf's own: `Workspace.model(measurement_name=...)`
 //! then `config.par_order` and each paramset's `suggested_init`,
 //! `suggested_bounds`, `suggested_fixed`, `width()` and `auxdata`.
-use flatppl_hs3::{Auxiliary, Observations, PyhfOptions};
+use flatppl_pyhf::{Auxiliary, Observations, PyhfOptions};
 use flatppl_syntax::{Syntax, print_with};
 
 /// Two channels and two measurements. The fixture covers a name shared by
@@ -13,7 +13,7 @@ const WORKSPACE: &str = include_str!("fixtures/pyhf_measurements.json");
 
 fn convert(options: &PyhfOptions) -> String {
     print_with(
-        &flatppl_hs3::read_pyhf_with(WORKSPACE, options).unwrap(),
+        &flatppl_pyhf::read_pyhf_with(WORKSPACE, options).unwrap(),
         Syntax::Minimal,
     )
 }
@@ -108,7 +108,7 @@ fn measurement_option_selects_the_likelihood_and_the_record() {
 
 #[test]
 fn measurement_option_refuses_an_unknown_name_and_a_model() {
-    let error = flatppl_hs3::read_pyhf_with(WORKSPACE, &select("third")).unwrap_err();
+    let error = flatppl_pyhf::read_pyhf_with(WORKSPACE, &select("third")).unwrap_err();
     assert!(
         error
             .to_string()
@@ -116,7 +116,7 @@ fn measurement_option_refuses_an_unknown_name_and_a_model() {
         "{error}"
     );
     let model = include_str!("fixtures/pyhf_model.json");
-    let error = flatppl_hs3::read_pyhf_with(model, &select("first")).unwrap_err();
+    let error = flatppl_pyhf::read_pyhf_with(model, &select("first")).unwrap_err();
     assert!(
         error
             .to_string()
@@ -158,7 +158,7 @@ fn a_wrong_length_override_is_refused() {
         .unwrap()
         .push(serde_json::json!({"name": "sh", "inits": [1.0]}));
     let error =
-        flatppl_hs3::read_pyhf_with(&source.to_string(), &PyhfOptions::default()).unwrap_err();
+        flatppl_pyhf::read_pyhf_with(&source.to_string(), &PyhfOptions::default()).unwrap_err();
     assert!(
         error
             .to_string()
@@ -217,7 +217,7 @@ fn external_centres_follow_pyhf_auxdata_order() {
 fn external_centres_avoid_a_parameter_name() {
     let source = WORKSPACE.replace("\"k\"", "\"pyhf_auxdata\"");
     let text = print_with(
-        &flatppl_hs3::read_pyhf_with(&source, &external_centres()).unwrap(),
+        &flatppl_pyhf::read_pyhf_with(&source, &external_centres()).unwrap(),
         Syntax::Minimal,
     );
     assert!(text.contains("pyhf_auxdata = elementof(reals)"), "{text}");
@@ -234,7 +234,7 @@ fn a_model_without_constraints_has_no_centres() {
         {"name": "s", "data": [5.0], "modifiers": [
             {"name": "mu", "type": "normfactor", "data": null}]}]}]}"#;
     let text = print_with(
-        &flatppl_hs3::read_pyhf_with(model, &external_centres()).unwrap(),
+        &flatppl_pyhf::read_pyhf_with(model, &external_centres()).unwrap(),
         Syntax::Minimal,
     );
     assert!(!text.contains("pyhf_auxdata"), "{text}");
