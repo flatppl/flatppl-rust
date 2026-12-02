@@ -347,6 +347,10 @@ impl Template {
                     || matches!(head.as_str(), "MapUnary" | "MapBinary" | "MapTernary")
                 {
                     tensor::broadcast(&mut emitter.module, op, &children)
+                } else if let (BuiltinId::Rowstack | BuiltinId::Colstack, [value]) =
+                    (op, children.as_slice())
+                {
+                    tensor::restack(emitter, *value, op == BuiltinId::Colstack)
                 } else {
                     graph::call(&mut emitter.module, op, &children)
                 }
@@ -438,9 +442,8 @@ impl Template {
                 crate::callbacks::pack_rows(&mut emitter.module, values.bar, rows)
             }
             ("PackColumn", [slot]) => {
-                let m = &mut emitter.module;
-                let matrix = graph::call(m, BuiltinId::Rowstack, &[values.bar]);
-                tensor::stack_pick(m, matrix, self.int(*slot)? + 1, true)
+                let matrix = tensor::restack(emitter, values.bar, false);
+                tensor::stack_pick(&mut emitter.module, matrix, self.int(*slot)? + 1, true)
             }
             ("PackSeed", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
@@ -571,7 +574,7 @@ impl Template {
                 let value = self.emit(*value, emitter, values)?;
                 if let Some((rows, _)) = tensor::nested_vector(&emitter.module, primal) {
                     if head == "FlattenRows" {
-                        graph::call(&mut emitter.module, BuiltinId::Rowstack, &[value])
+                        tensor::restack(emitter, value, false)
                     } else {
                         crate::callbacks::pack_rows(&mut emitter.module, value, rows)
                     }

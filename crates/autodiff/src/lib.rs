@@ -431,6 +431,7 @@ fn run(
     }
     let result = build_abi(&mut emitter.module, &values);
     emitter.module.set_binding_rhs(query.output, result);
+    emitter.drop_unread_folds();
     if let Some(diagnostic) = flatppl_infer::infer(&mut emitter.module)
         .into_iter()
         .find(|d| d.severity == flatppl_infer::Severity::Error)
@@ -2314,6 +2315,11 @@ struct Emitter {
     integral_log_weights: HashMap<NodeId, (NodeId, NodeId)>,
     vector_scans: HashMap<NodeId, vector_scan::Prepared>,
     vector_scan_bars: HashMap<NodeId, NodeId>,
+    /// Vectors of all rows (or columns) of a matrix that `tensor::unstack` built, so that
+    /// stacking them again gives the matrix back (`tensor::restack`).
+    unstacked: HashMap<NodeId, (NodeId, bool)>,
+    /// Bindings of such vectors that `tensor::restack` folded. Unread ones are dropped.
+    folded: HashSet<BindingId>,
 }
 
 impl Emitter {
@@ -2332,6 +2338,8 @@ impl Emitter {
             integral_log_weights: HashMap::new(),
             vector_scans: HashMap::new(),
             vector_scan_bars: HashMap::new(),
+            unstacked: HashMap::new(),
+            folded: HashSet::new(),
         }
     }
 
@@ -2370,6 +2378,27 @@ impl Emitter {
         let zero = real(&mut self.module, 0.0);
         tensor::fill_like(self, zero, primal)
             .ok_or_else(|| Error::new(Some(primal), "cannot construct a shape-matched zero"))
+    }
+
+    fn drop_unread_folds(&mut self) {
+        let folded = std::mem::take(&mut self.folded);
+        if folded.is_empty() {
+            return;
+        }
+        let mut read = HashSet::new();
+        for (id, binding) in self.module.bindings() {
+            if !folded.contains(&id) {
+                self.module.collect_referenced_names(binding.rhs, &mut read);
+            }
+        }
+        let keep = self
+            .module
+            .bindings()
+            .filter_map(|(id, binding)| {
+                (!folded.contains(&id) || read.contains(&binding.name)).then_some(id)
+            })
+            .collect();
+        self.module.retain_bindings(&keep);
     }
 
     fn define(&mut self, base: &str, rhs: NodeId) -> NodeId {

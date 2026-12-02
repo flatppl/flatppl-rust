@@ -897,6 +897,11 @@ impl<'a> Project<'a> {
                     [FactArg::Str(head), FactArg::Expr(source)],
                 ));
             }
+            if let Some(matrix) = concat::restacked_matrix(m, id, |n| self.cuts.resolve(m, n)) {
+                let matrix = self.project(matrix, depth + 1)?;
+                self.facts
+                    .push(fact("restacked-matrix", i, [FactArg::Expr(matrix)]));
+            }
             if let Some(witness)=gaussian::witness(m,id) && let Node::Call(call)=m.node(id) &&
                 // A promoted record or kernel replaces the structure from which
                 // these fields were read. Individual fields still project as inputs.

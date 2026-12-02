@@ -79,11 +79,11 @@ pub(super) fn add_typed(emitter: &mut Emitter, ty: &Type, terms: &[NodeId]) -> N
     } else if let Type::Tuple(items) = ty {
         crate::tuple::add(emitter, items, terms)
     } else if let Some((count, _)) = nested_vector_type(ty) {
-        let m = &mut emitter.module;
         let matrices: Vec<_> = terms
             .iter()
-            .map(|&term| graph::call(m, BuiltinId::Rowstack, &[term]))
+            .map(|&term| restack(emitter, term, false))
             .collect();
+        let m = &mut emitter.module;
         let matrix = fold_add(m, &matrices);
         callbacks::pack_rows(m, matrix, count)
     } else if array_of_arrays(ty).is_some() {
@@ -438,7 +438,35 @@ pub(super) fn unstack(emitter: &mut Emitter, bar: NodeId, count: u32, columns: b
     let parts: Vec<_> = (1..=i64::from(count))
         .map(|index| stack_pick(module, bar, index, columns))
         .collect();
-    graph::call(module, BuiltinId::Vector, &parts)
+    let vector = graph::call(module, BuiltinId::Vector, &parts);
+    emitter.unstacked.insert(vector, (bar, columns));
+    vector
+}
+
+/// `rowstack(value)` (`colstack` with `columns`). When `value` is the vector of all rows
+/// (columns) that `unstack` took from a matrix, stacking them again is that matrix.
+pub(super) fn restack(emitter: &mut Emitter, value: NodeId, columns: bool) -> NodeId {
+    let mut node = value;
+    let mut bound = None;
+    if let Node::Ref(reference) = emitter.module.node(node)
+        && reference.ns == flatppl_core::RefNs::SelfMod
+        && let Some(binding) = emitter.module.binding_by_name(reference.name)
+    {
+        node = emitter.module.binding(binding).rhs;
+        bound = Some(binding);
+    }
+    if let Some(&(matrix, unstacked_columns)) = emitter.unstacked.get(&node)
+        && unstacked_columns == columns
+    {
+        emitter.folded.extend(bound);
+        return matrix;
+    }
+    let op = if columns {
+        BuiltinId::Colstack
+    } else {
+        BuiltinId::Rowstack
+    };
+    graph::call(&mut emitter.module, op, &[value])
 }
 
 pub(super) fn insert_nested(
@@ -678,7 +706,7 @@ pub(super) fn scatter_typed(
         let matrix = graph::call(&mut emitter.module, BuiltinId::Rowstack, &[primal]);
         let bar = match rank {
             0 => bar,
-            1 => graph::call(&mut emitter.module, BuiltinId::Rowstack, &[bar]),
+            1 => restack(emitter, bar, false),
             _ => return None,
         };
         let matrix = scatter_axes(emitter, bar, matrix, selectors, base, 2)?;

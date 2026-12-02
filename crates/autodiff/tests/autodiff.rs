@@ -463,3 +463,35 @@ outputs = sum(picked .* weights)
         flatppl_determinizer::is_flatpdl(&parsed).unwrap();
     }
 }
+
+#[test]
+fn stacking_all_unstacked_rows_again_reads_the_matrix() {
+    let module = lower(
+        "
+P = elementof(cartpow(reals, [3, 2]))
+rows = ((row, matrix) -> matrix[row, :]).(indicesof(zeros(3)), [P])
+picked = rows[[1, 3, 3]]
+lp = sum(rowstack(picked) * [1.0, 2.0])
+inputs = P
+outputs = lp
+",
+    );
+    let text = flatppl_syntax::print(&gradient(&module, &["P"]).unwrap());
+    // The cotangent of `picked` is a matrix. Its pullback through `rows[...]` gives the rows
+    // of that matrix, and the pullback of the row map stacks them again: the matrix itself.
+    assert!(!text.contains("rowstack(_ad_"), "{text}");
+    // The vector of rows that the fold made redundant is not left behind unread.
+    let tokens: Vec<_> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .collect();
+    for line in text.lines() {
+        if let Some((name, _)) = line.split_once(" = ")
+            && name.starts_with("_ad_bar")
+        {
+            let uses = tokens.iter().filter(|&&token| token == name).count();
+            assert!(uses > 1, "{name} is unread:\n{text}");
+        }
+    }
+    let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+    assert_inferred(&mut reparsed);
+}

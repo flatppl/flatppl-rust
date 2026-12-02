@@ -627,6 +627,7 @@ impl Projection {
             .collect();
         inner.module.retain_bindings(&retained);
         emitter.module = inner.module;
+        emitter.folded.extend(inner.folded);
         Ok((primal, derivative))
     }
 }
