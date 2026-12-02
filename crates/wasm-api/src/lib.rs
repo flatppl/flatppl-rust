@@ -35,7 +35,7 @@ pub fn convert_str(input: &str, from: &str, to: &str) -> Result<String, String> 
         ));
     }
     let module = match from {
-        "pyhf" => flatppl_hs3::read_pyhf(input).map_err(|e| format!("pyhf import: {e}"))?,
+        "pyhf" => flatppl_pyhf::read_pyhf(input).map_err(|e| format!("pyhf import: {e}"))?,
         "hs3" => flatppl_hs3::read_hs3(input).map_err(|e| format!("hs3 import: {e}"))?,
         "formula" => convert_formula(input, None)?.module,
         other => {
@@ -162,7 +162,7 @@ mod tests {
     use super::{convert_str, export_math_str};
 
     // A real pyhf workspace, shared with the hs3 crate's own tests.
-    const PYHF_2BIN: &str = include_str!("../../hs3/tests/fixtures/2bin_1channel.json");
+    const PYHF_2BIN: &str = include_str!("../../pyhf/tests/fixtures/2bin_1channel.json");
 
     #[test]
     fn export_math_writes_a_document_in_the_requested_format() {

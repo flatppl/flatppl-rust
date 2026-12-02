@@ -1,9 +1,9 @@
 //! histfactory_dist -> broadcast/arithmetic effects + per-modifier auxiliary
 //! likelihood terms (12-profiles.md; pyhf/ROOT-verified). Point-free (no `fn`).
 use crate::auxiliary::{Constraint, Normal};
-use crate::builder::Builder;
 use crate::error::{Error, Result};
 use crate::model::{Modifier, SampleData};
+use flatppl_convert::Builder;
 use flatppl_core::id::NodeId;
 
 /// The sample's nominal data as a FlatPPL array node.
@@ -864,7 +864,7 @@ fn histosys_contents(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::Builder;
+    use flatppl_convert::Builder;
     use flatppl_syntax::{Syntax, print_with};
 
     #[test]

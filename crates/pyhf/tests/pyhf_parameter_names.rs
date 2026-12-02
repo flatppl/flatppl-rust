@@ -22,7 +22,7 @@ fn workspace(names: [&str; 3]) -> Value {
 
 fn convert(value: &Value) -> String {
     print_with(
-        &flatppl_hs3::read_pyhf(&value.to_string()).unwrap(),
+        &flatppl_pyhf::read_pyhf(&value.to_string()).unwrap(),
         Syntax::Minimal,
     )
 }

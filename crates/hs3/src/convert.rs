@@ -7,17 +7,19 @@
 //! intentionally NOT imported: it is layered on top of the model rather than
 //! part of it. Such a block is silently passed over rather than rejected, since
 //! real HS3 files routinely bundle one alongside the model.
-use crate::builder::{Builder, check_binding_name};
 use crate::dist_spec;
 use crate::distribution::{
     RefMeasure, VariateName, emit_distribution, emit_product, field_node, needs_hepphys,
     product_factors, product_shared_variate, reference_measure, variate_name,
 };
+use crate::error::check_binding_name;
 use crate::error::{Error, Result};
 use crate::expr;
-use crate::model::{Datum, Distribution, Document, Function, HistFactory, Modifier};
+use crate::model::{Datum, Distribution, Document, Function};
 use crate::presets::{emit_domain, emit_parameter_point};
+use flatppl_convert::Builder;
 use flatppl_core::{Module, NodeId};
+use flatppl_pyhf::{HistFactory, Modifier};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn document_to_module(doc: &Document) -> Result<Module> {
@@ -656,7 +658,7 @@ fn emit_functions(m: &mut Module, doc: &Document) -> Result<BTreeMap<String, Nod
     let mut b = Builder::new(m);
     // Bind the special-functions standard module once if any expression uses erf/erfc.
     if doc_uses_specfun(doc) {
-        crate::pyhf::bind_standard_module(&mut b, "specfun", "special-functions", "0.1");
+        flatppl_pyhf::bind_standard_module(&mut b, "specfun", "special-functions", "0.1");
     }
     for f in &doc.functions {
         emit_function(&mut b, f, &observables, &mut parameters)?;
@@ -835,12 +837,12 @@ fn emit_distributions(
             .iter()
             .any(|d| d.kind == "histfactory_dist");
         if needs_hp && !has_histfactory {
-            crate::pyhf::emit_standard_module(&mut b);
+            flatppl_pyhf::emit_standard_module(&mut b);
         }
         // Bind the polynomials standard module once if any distribution uses chebychev_dist.
         let needs_poly = doc.distributions.iter().any(|d| d.kind == "chebychev_dist");
         if needs_poly {
-            crate::pyhf::bind_standard_module(&mut b, "poly", "polynomials", "0.1");
+            flatppl_pyhf::bind_standard_module(&mut b, "poly", "polynomials", "0.1");
         }
         // Resolve each distribution's variate once, so product_dist can classify
         // its factors (shared variate → density product, else independent joint).
@@ -1038,7 +1040,7 @@ fn emit_distributions(
 fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
     let mut b = Builder::new(m);
     let mut bound_hepphys = false;
-    let mut terms = crate::pyhf::Terms::default();
+    let mut terms = flatppl_pyhf::Terms::default();
 
     // Every channel's staterror layout first: a name shared across channels is
     // ONE parameter over the union of their bins, and it is declared while the
@@ -1056,7 +1058,7 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
             .filter(|mo| mo.kind == "staterror")
             .filter_map(|mo| mo.effective_param())
             .collect();
-        crate::pyhf::register_staterror_layout(&mut terms, &d.name, n_bins, &params);
+        flatppl_pyhf::register_staterror_layout(&mut terms, &d.name, n_bins, &params);
     }
 
     for d in &doc.distributions {
@@ -1070,7 +1072,7 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
         // through the likelihood that references it.
         let obs_vals = find_histfactory_observed(doc, &d.name)
             .ok_or_else(|| Error::NoObservation(d.name.clone()))?;
-        crate::pyhf::validate_observed_counts(&d.name, &obs_vals)?;
+        flatppl_pyhf::validate_observed_counts(&d.name, &obs_vals)?;
 
         // A `lumi` modifier needs a luminosity constraint (a Normal aux with a
         // sigma from the measurement's lumi-config). The native HS3 Document
@@ -1092,7 +1094,7 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
 
         // Bind hepphys once (the channel assembler emits hepphys.* calls).
         if !bound_hepphys {
-            crate::pyhf::emit_standard_module(&mut b);
+            flatppl_pyhf::emit_standard_module(&mut b);
             bound_hepphys = true;
         }
 
@@ -1167,17 +1169,17 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
 
         // Observed array node.
         let obs_elems: Vec<_> = obs_vals.iter().map(|v| b.lit_real(*v)).collect();
-        let observed = crate::pyhf::Observed {
+        let observed = flatppl_pyhf::Observed {
             node: b.array(&obs_elems),
             n_bins: obs_vals.len(),
         };
 
-        crate::pyhf::assemble_channel(&mut b, &d.name, &samples, observed, None, &mut terms)?;
+        flatppl_pyhf::assemble_channel(&mut b, &d.name, &samples, observed, None, &mut terms)?;
     }
     // Flat top-level `likelihood` over the histfactory channels (the
     // `histfactory_dist` internals can restructure; the generic-distribution HS3
     // path is separate and unaffected).
-    crate::pyhf::bind_likelihood(&mut b, &terms);
+    flatppl_pyhf::bind_likelihood(&mut b, &terms);
     Ok(())
 }
 

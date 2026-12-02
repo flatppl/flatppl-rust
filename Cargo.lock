@@ -841,6 +841,7 @@ dependencies = [
  "flatppl-lint",
  "flatppl-mathdoc",
  "flatppl-optimise",
+ "flatppl-pyhf",
  "flatppl-stablehlo",
  "flatppl-stan",
  "flatppl-syntax",
@@ -933,9 +934,9 @@ dependencies = [
  "flatppl-determinizer",
  "flatppl-fileaccess",
  "flatppl-formula",
- "flatppl-hs3",
  "flatppl-infer",
  "flatppl-mathdoc",
+ "flatppl-pyhf",
  "flatppl-stablehlo",
  "flatppl-syntax",
  "serde",
@@ -949,6 +950,7 @@ version = "0.1.0"
 dependencies = [
  "flatppl-convert",
  "flatppl-core",
+ "flatppl-pyhf",
  "flatppl-syntax",
  "serde",
  "serde_json",
@@ -1025,6 +1027,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "flatppl-pyhf"
+version = "0.1.0"
+dependencies = [
+ "flatppl-convert",
+ "flatppl-core",
+ "flatppl-syntax",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flatppl-python-api"
 version = "0.1.0"
 dependencies = [
@@ -1077,6 +1090,7 @@ dependencies = [
  "flatppl-formula",
  "flatppl-hs3",
  "flatppl-mathdoc",
+ "flatppl-pyhf",
  "flatppl-syntax",
  "serde",
  "serde_json",

@@ -18,7 +18,7 @@ fn repeated_pyhf_modifiers_keep_the_last_sample_local_payload() {
         "measurements": [{"name": "m", "config": {"poi": "alpha"}}]
     });
     let emit = |doc: &serde_json::Value| {
-        let module = flatppl_hs3::read_pyhf(&doc.to_string()).unwrap();
+        let module = flatppl_pyhf::read_pyhf(&doc.to_string()).unwrap();
         flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal)
     };
     let repeated = emit(&doc);
@@ -45,7 +45,7 @@ fn long_scalar_products_keep_per_bin_factors_separate() {
         "observations": [{"name": "c", "data": [20.0, 40.0]}],
         "measurements": [{"name": "m", "config": {"poi": "f0"}}]
     });
-    let module = flatppl_hs3::read_pyhf(&doc.to_string()).unwrap();
+    let module = flatppl_pyhf::read_pyhf(&doc.to_string()).unwrap();
     let text = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
     // Each run of scalars between per-bin factors folds into one row, so the
     // rows keep the chain's order. A run of 96 reduces with `prod`.
@@ -184,7 +184,7 @@ fn scalar_runs_multiply_rows_of_one_lane_tensor() {
         "observations": [{"name": "c", "data": [42.0, 58.0]}, {"name": "d", "data": [6.0]}],
         "measurements": [{"name": "m", "config": {"poi": "mu"}}]
     });
-    let module = flatppl_hs3::read_pyhf(&doc.to_string()).unwrap();
+    let module = flatppl_pyhf::read_pyhf(&doc.to_string()).unwrap();
     let text = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
     for line in [
         // One lane tensor for the model. Each run with two or more batched
@@ -237,7 +237,7 @@ fn a_lone_run_keeps_its_own_width() {
         "observations": [{"name": "c", "data": [11.0]}],
         "measurements": [{"name": "m", "config": {"poi": "mu"}}]
     });
-    let module = flatppl_hs3::read_pyhf(&doc.to_string()).unwrap();
+    let module = flatppl_pyhf::read_pyhf(&doc.to_string()).unwrap();
     let text = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
     // Padding a lone row to a tree width would repeat its parameter in alpha.
     assert!(
@@ -266,7 +266,7 @@ fn a_width_class_pads_short_samples_within_the_padding_bound() {
         "observations": [{"name": "c", "data": [8.0, 16.0]}],
         "measurements": [{"name": "m", "config": {"poi": "n_s0"}}]
     });
-    let module = flatppl_hs3::read_pyhf(&doc.to_string()).unwrap();
+    let module = flatppl_pyhf::read_pyhf(&doc.to_string()).unwrap();
     let text = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
     // One unit row in 16 stays under the bound, so all samples share a call.
     assert_eq!(

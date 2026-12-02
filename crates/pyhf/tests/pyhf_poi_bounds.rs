@@ -23,7 +23,7 @@ const PYHF: &str = r#"{
 
 #[test]
 fn poi_emitted_as_record() {
-    let m = flatppl_hs3::read(PYHF).unwrap();
+    let m = flatppl_pyhf::read_pyhf(PYHF).unwrap();
     let text = print_with(&m, Syntax::Minimal);
     assert!(
         text.contains(
@@ -46,7 +46,7 @@ fn measurement_labels_preserve_parameter_and_likelihood_bindings() {
         {"name": "_", "config": {"poi": "mu"}},
         {"name": "pi", "config": {"poi": "mu"}}
     ]);
-    let module = flatppl_hs3::read(&source.to_string()).unwrap();
+    let module = flatppl_pyhf::read_pyhf(&source.to_string()).unwrap();
     let text = print_with(&module, Syntax::Minimal);
     let metadata: Vec<_> = text
         .lines()

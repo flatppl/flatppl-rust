@@ -2,7 +2,7 @@
 
 use flatppl_core::NodeId;
 
-use crate::builder::Builder;
+use flatppl_convert::Builder;
 
 pub(crate) struct Constraint {
     pub likelihood: NodeId,

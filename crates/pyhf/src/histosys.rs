@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use flatppl_core::NodeId;
 
-use crate::builder::Builder;
 use crate::histfactory::{INTERP_HISTOSYS_DEFAULT, Interpolation};
+use flatppl_convert::Builder;
 
 /// A sample's template after its additive modifiers.
 pub(crate) struct Shifted {

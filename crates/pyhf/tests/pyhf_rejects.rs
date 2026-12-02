@@ -10,7 +10,7 @@
 
 /// Assert that `read_pyhf(json)` errors and the message contains every needle.
 fn assert_err_pyhf(label: &str, json: &str, needles: &[&str]) {
-    match flatppl_hs3::read_pyhf(json) {
+    match flatppl_pyhf::read_pyhf(json) {
         Ok(_) => panic!("{label}: expected Err, got Ok"),
         Err(e) => {
             let msg = e.to_string();
@@ -112,7 +112,7 @@ fn shapesys_name_repeated_within_a_sample_errs() {
         "measurements": [{"name": "m", "config": {"poi": "gamma"}}]
     });
     // pyhf refuses a repeated non-shareable modifier before resolving payloads.
-    assert!(flatppl_hs3::read_pyhf(&source.to_string()).is_err());
+    assert!(flatppl_pyhf::read_pyhf(&source.to_string()).is_err());
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn replaced_pyhf_modifier_still_requires_well_typed_data() {
             "measurements": [{"name": "m", "config": {"poi": "alpha"}}]
         });
         assert!(
-            flatppl_hs3::read_pyhf(&source.to_string()).is_err(),
+            flatppl_pyhf::read_pyhf(&source.to_string()).is_err(),
             "{kind}"
         );
     }
@@ -239,7 +239,7 @@ fn normfactor_shared_across_channels_declares_once() {
        "observations":[{"name":"chA","data":[5.0,10.0]},{"name":"chB","data":[7.0,3.0]}],
        "measurements":[{"name":"m","config":{"poi":"mu","parameters":[]}}],
        "version":"1.0.0"}"#;
-    let m = flatppl_hs3::read_pyhf(json).expect("pyhf accepts this workspace");
+    let m = flatppl_pyhf::read_pyhf(json).expect("pyhf accepts this workspace");
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     assert_eq!(
         text.matches("mu = elementof(reals)").count(),
@@ -261,7 +261,7 @@ fn normsys_and_histosys_may_share_a_name() {
        "observations":[{"name":"chA","data":[10.0,20.0]},{"name":"chB","data":[10.0,20.0]}],
        "measurements":[{"name":"m","config":{"poi":"","parameters":[]}}],
        "version":"1.0.0"}"#;
-    let m = flatppl_hs3::read_pyhf(json).expect("pyhf accepts this workspace");
+    let m = flatppl_pyhf::read_pyhf(json).expect("pyhf accepts this workspace");
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     assert_eq!(
         text.matches("a = elementof(reals)").count(),
@@ -309,7 +309,7 @@ fn empty_poi_is_accepted() {
        "observations":[{"name":"ch","data":[55.0,70.0]}],
        "measurements":[{"name":"m","config":{"poi":"","parameters":[]}}],
        "version":"1.0.0"}"#;
-    let m = flatppl_hs3::read_pyhf(json).expect("an empty poi is not a dangling reference");
+    let m = flatppl_pyhf::read_pyhf(json).expect("an empty poi is not a dangling reference");
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     assert!(
         !text.contains("record(poi"),

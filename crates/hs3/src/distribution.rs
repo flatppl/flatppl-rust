@@ -1,10 +1,10 @@
 //! Fundamental HS3 distribution `type` -> FlatPPL distribution call.
-use crate::builder::Builder;
 use crate::dist_spec::{self, Variate};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::expr::{Callback, wrap_callback};
 use crate::model::Distribution;
+use flatppl_convert::Builder;
 use flatppl_core::id::NodeId;
 use flatppl_core::node::{Call, CallHead, NamedArg, NamedKind, Node};
 
@@ -1069,8 +1069,8 @@ pub fn emit_conditional(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::Builder;
     use crate::model::Distribution;
+    use flatppl_convert::Builder;
     use flatppl_syntax::{Syntax, print_with};
     use std::collections::BTreeMap;
 

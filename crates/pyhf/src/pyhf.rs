@@ -4,7 +4,7 @@
 //! profiles doc: each channel → `broadcast(hepphys.ContinuedPoisson, expected)`
 //! obs model, with modifier effects generating auxiliary likelihood terms as
 //! needed.
-use crate::builder::{Builder, check_binding_name};
+use crate::error::check_binding_name;
 use crate::error::{Error, Result};
 use crate::histfactory::{
     AuxOverride, Effect, Multiplier, ParamDomain, PendingConstraint, PyhfParamset,
@@ -13,6 +13,7 @@ use crate::histfactory::{
     sample_nominal, staterror_gaussian,
 };
 use crate::model::{Modifier, PyhfDocument, PyhfParam, SampleData};
+use flatppl_convert::Builder;
 use flatppl_core::Module;
 use flatppl_core::id::NodeId;
 use flatppl_core::node::{Call, CallHead, Inputs, Node, Ref, RefNs};
@@ -52,11 +53,13 @@ pub enum Auxiliary {
 }
 
 /// Convert a pyhf model or workspace document into a FlatPPL [`Module`].
+#[cfg(test)]
 pub fn pyhf_to_module(doc: PyhfDocument) -> Result<Module> {
     pyhf_to_module_with(doc, &PyhfOptions::default())
 }
 
-/// [`pyhf_to_module`] with a chosen measurement, observation and centre form.
+/// Convert a pyhf model or workspace document into a FlatPPL [`Module`], with a
+/// chosen measurement, observation and centre form.
 pub fn pyhf_to_module_with(mut doc: PyhfDocument, options: &PyhfOptions) -> Result<Module> {
     if let Some(name) = &options.measurement {
         doc.select_measurement(name).map_err(Error::Unsupported)?;
@@ -489,7 +492,7 @@ fn emit_pyhf(b: &mut Builder, doc: &PyhfDocument, options: &PyhfOptions) -> Resu
 }
 
 /// Emit `alias = standard_module("<module>", "<version>")`.
-pub(crate) fn bind_standard_module(b: &mut Builder, alias: &str, module: &str, version: &str) {
+pub fn bind_standard_module(b: &mut Builder, alias: &str, module: &str, version: &str) {
     let name_arg = b.str_lit(module);
     let ver_arg = b.str_lit(version);
     let head = b.sym("standard_module");
@@ -503,7 +506,7 @@ pub(crate) fn bind_standard_module(b: &mut Builder, alias: &str, module: &str, v
 }
 
 /// Emit `hepphys = standard_module("particle-physics", "0.1")`.
-pub(crate) fn emit_standard_module(b: &mut Builder) {
+pub fn emit_standard_module(b: &mut Builder) {
     bind_standard_module(b, "hepphys", "particle-physics", "0.1");
 }
 
@@ -1432,7 +1435,7 @@ fn block(b: &mut Builder, cells: Vec<NodeId>, shape: [usize; 3]) -> NodeId {
 ///
 /// Negative or non-finite counts are refused: `ContinuedPoisson` has no density
 /// there. Fractional counts (Asimov data) are valid.
-pub(crate) fn validate_observed_counts(channel_name: &str, values: &[f64]) -> Result<()> {
+pub fn validate_observed_counts(channel_name: &str, values: &[f64]) -> Result<()> {
     if let Some((bin, value)) = values
         .iter()
         .enumerate()

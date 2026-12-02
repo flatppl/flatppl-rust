@@ -164,7 +164,7 @@ const PYHF_CHAN_JSON: &str = r#"{
 
 #[test]
 fn histfactory_channel_has_doc_comments_and_roundtrips() {
-    let m = flatppl_hs3::read_pyhf(PYHF_CHAN_JSON).expect("read_pyhf must succeed");
+    let m = flatppl_pyhf::read_pyhf(PYHF_CHAN_JSON).expect("read_pyhf must succeed");
     let text = print_with(&m, Syntax::Minimal);
     eprintln!("=== histfactory channel doc-comment ===\n{text}\n=== end ===");
 
