@@ -8,6 +8,7 @@ mod emit;
 mod factors;
 mod histfactory;
 mod primitives;
+pub(crate) use primitives::{derivative, integral};
 mod score;
 
 use crate::{Diagnostic, Hs3Mode};

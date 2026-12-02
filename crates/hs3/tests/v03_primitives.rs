@@ -67,3 +67,57 @@ fn variate_dependent_scale_is_inside_the_density_callback() {
     assert!(binding.contains("logweighted(functionof("), "{binding}");
     assert!(!binding.contains("Normal("), "{binding}");
 }
+
+#[test]
+fn calculus_and_legacy_generic_keep_their_named_bindings() {
+    let doc = json!({
+        "metadata":{"hs3_version":"0.2"},
+        "distributions":[{"name":"g","type":"gaussian_dist","x":"x","mean":0,"sigma":1}],
+        "functions":[
+            {"name":"poly","type":"generic","expression":"x*x*x"},
+            {"name":"dg","type":"derivative","x":"x","function":"g","order":1,"eps":0.001},
+            {"name":"ig","type":"integral","integrand":"g","variables":["x"],"domain":"sub","normalization":["x"]},
+            {"name":"ip","type":"integral","integrand":"poly","variables":["x"],"domain":"sub"}
+        ],
+        "domains":[{"name":"default_domain","axes":[{"name":"x","min":-2,"max":2}]},
+                   {"name":"sub","axes":[{"name":"x","min":0,"max":2}]}]
+    });
+    let module = read_hs3(&doc.to_string()).unwrap();
+    let text = print_with(&module, Syntax::Minimal);
+    assert!(
+        text.contains("dg = functionof(")
+            && text.contains("ig = divide(")
+            && text.contains("ip = mul("),
+        "{text}"
+    );
+    let mut invalid = doc;
+    invalid["functions"][1]["order"] = json!(4);
+    assert!(read_hs3(&invalid.to_string()).is_err());
+}
+
+#[test]
+fn legacy_conditional_product_uses_one_record_and_one_normalization() {
+    let doc = json!({
+        "metadata":{"hs3_version":"0.2"},
+        "functions":[{"name":"line","type":"polynomial","x":"y","coefficients":[1.0,0.5]}],
+        "domains":[{"name":"default_domain","axes":[{"name":"x","min":-2,"max":2},{"name":"y","min":-2,"max":2}]}],
+        "distributions":[
+            {"name":"model","type":"product_dist","factors":["gy","gx"]},
+            {"name":"gx","type":"gaussian_dist","x":"x","mean":"line","sigma":0.5},
+            {"name":"gy","type":"gaussian_dist","x":"y","mean":0.0,"sigma":1.0}
+        ],
+        "data":[{"name":"data","type":"unbinned","axes":[{"name":"y","min":-2,"max":2},{"name":"x","min":-2,"max":2}],"entries":[[0.0,0.5]]}]
+    });
+    let module = read_hs3(&doc.to_string()).unwrap();
+    let text = print_with(&module, Syntax::Minimal);
+    let row = text.lines().find(|l| l.starts_with("model = ")).unwrap();
+    assert!(
+        row.starts_with("model = normalize(logweighted(")
+            && row.matches("logdensityof(").count() == 2,
+        "{row}"
+    );
+    assert!(
+        row.contains("cartprod(y = interval(") && row.contains("x = interval("),
+        "{row}"
+    );
+}
