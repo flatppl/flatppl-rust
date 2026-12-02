@@ -1,4 +1,8 @@
-//! Loop-preserving differentiation of a fixed-grid record scan projection.
+//! Loop-preserving differentiation of a fixed-grid record or tuple scan projection.
+//!
+//! The derivative scans carry a record state. A tuple state enters it item by item,
+//! under the internal field names `item1`, `item2`, …, and leaves it as a tuple:
+//! §03 keeps a tuple out of a record.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -23,8 +27,12 @@ pub(super) struct Projection {
     sequence: NodeId,
     parameters: Vec<NodeId>,
     tuple_parameters: bool,
+    /// The record state's fields; empty for a tuple state.
     fields: Vec<Symbol>,
-    projected: Symbol,
+    /// The item types of a tuple state; `None` for a record state.
+    items: Option<Vec<Type>>,
+    /// The position of the projected field or item.
+    projected: usize,
     length: u32,
 }
 
@@ -34,9 +42,7 @@ impl Projection {
         let [scan, key] = *projection.args.as_ref() else {
             return None;
         };
-        let Node::Lit(Scalar::Str(name)) = module.node(key) else {
-            return None;
-        };
+        let key = module.node(key).clone();
         let scan = callbacks::resolve_unpromoted(module, inputs, scan)?;
         let call = expect_builtin_call(module, scan, "scan")?;
         if !projection.named.is_empty() || !call.named.is_empty() {
@@ -45,26 +51,69 @@ impl Projection {
         let [callback, initial, sequence, params] = *call.args.as_ref() else {
             return None;
         };
-        let Some(Type::Table {
-            columns,
-            nrows: Dim::Static(length),
-        }) = module.type_of(scan)
-        else {
-            return None;
+        let (length, state, items) = match (module.type_of(scan)?, &key) {
+            (
+                Type::Table {
+                    columns,
+                    nrows: Dim::Static(length),
+                },
+                Node::Lit(Scalar::Str(_)),
+            ) => (
+                *length,
+                columns
+                    .iter()
+                    .map(|(name, ty)| (Some(*name), ty.clone()))
+                    .collect::<Vec<_>>(),
+                None,
+            ),
+            (Type::Tuple(histories), Node::Lit(Scalar::Int(_))) => {
+                let mut length = None;
+                let mut items = Vec::with_capacity(histories.len());
+                for history in histories.iter() {
+                    let Type::Array { shape, elem } = history else {
+                        return None;
+                    };
+                    let [Dim::Static(len)] = **shape else {
+                        return None;
+                    };
+                    if length.replace(len).is_some_and(|other| other != len) {
+                        return None;
+                    }
+                    items.push((**elem).clone());
+                }
+                let state = items.iter().map(|ty| (None, ty.clone())).collect();
+                (length?, state, Some(items))
+            }
+            _ => return None,
         };
-        if *length == 0
-            || tensor::real_shape(module, sequence) != Some(&[Dim::Static(*length)])
-            || module.type_of(initial) != Some(&Type::Record(columns.clone()))
-            || columns
+        let expected = match &items {
+            Some(items) => Type::Tuple(items.clone().into()),
+            None => Type::Record(
+                state
+                    .iter()
+                    .filter_map(|(name, ty)| Some(((*name)?, ty.clone())))
+                    .collect(),
+            ),
+        };
+        if length == 0
+            || tensor::real_shape(module, sequence) != Some(&[Dim::Static(length)])
+            || module.type_of(initial) != Some(&expected)
+            || state
                 .iter()
                 .any(|(_, ty)| !matches!(tensor::real_shape_of(ty), Some([] | [Dim::Static(1..)])))
         {
             return None;
         }
-        let projected = columns
-            .iter()
-            .find(|(symbol, _)| module.resolve(*symbol) == name.as_ref())?
-            .0;
+        let projected = match key {
+            Node::Lit(Scalar::Str(name)) => state.iter().position(|(symbol, _)| {
+                symbol.is_some_and(|symbol| module.resolve(symbol) == name.as_ref())
+            })?,
+            Node::Lit(Scalar::Int(index)) => {
+                let index = usize::try_from(index.checked_sub(1)?).ok()?;
+                (index < state.len()).then_some(index)?
+            }
+            _ => return None,
+        };
         let (body, formals) = recurrence::callback(module, inputs, callback)?;
         if formals.len() != 3 || formals.iter().any(|arg| arg.ns != RefNs::Local) {
             return None;
@@ -88,9 +137,10 @@ impl Projection {
             sequence,
             parameters,
             tuple_parameters: tuple.is_some(),
-            fields: columns.iter().map(|(name, _)| *name).collect(),
+            fields: state.iter().filter_map(|(name, _)| *name).collect(),
+            items,
             projected,
-            length: *length,
+            length,
         })
     }
 
@@ -109,6 +159,8 @@ impl Projection {
         let state_zero = emitter.zero_like(self.initial)?;
         let primal_scan = emitter.primal(self.scan);
         let m = &mut emitter.module;
+        let state_zero = self.carried(m, state_zero);
+        let initial = self.carried(m, self.initial);
         let symbols = Fields::new(m, self.parameters.len());
         let carry = local(m, "_ad_scan_reverse_carry");
         let tick = local(m, "_ad_scan_reverse_index");
@@ -120,7 +172,7 @@ impl Projection {
                 named_parameters(m, &symbols.parameters, &self.parameters),
             ),
             (symbols.tape, self.columns(m, primal_scan)),
-            (symbols.initial, self.initial),
+            (symbols.initial, initial),
             (symbols.times, self.sequence),
             (symbols.bar, bar),
         ];
@@ -139,14 +191,15 @@ impl Projection {
 
         let mut previous_fields = Vec::new();
         let mut incoming_fields = Vec::new();
-        for &name in &self.fields {
+        let names = self.names(m);
+        for (i, &name) in names.iter().enumerate() {
             let series = field(m, context_tape, name);
             let old = at(m, series, safe);
             let initial = field(m, context_initial, name);
             let value = build_call(m, "ifelse", &[first, initial, old]);
             previous_fields.push((name, value));
             let accumulated = field(m, carry_state, name);
-            let incoming = if name == self.projected {
+            let incoming = if i == self.projected {
                 let incoming = at(m, context_bar, tick);
                 build_call(m, "add", &[accumulated, incoming])
             } else {
@@ -197,6 +250,7 @@ impl Projection {
         let state_series = field(m, scan, symbols.state);
         let param_series = field(m, scan, symbols.params);
         let state = at(m, state_series, last);
+        let state = self.returned(m, state);
         let params = at(m, param_series, last);
         let mut result = vec![state];
         result.extend(parameter_fields(m, params, &symbols.parameters));
@@ -219,6 +273,8 @@ impl Projection {
             None => emitter.zero_like(self.initial)?,
         };
         let m = &mut emitter.module;
+        let starting_tangent = self.carried(m, starting_tangent);
+        let initial = self.carried(m, self.initial);
         let symbols = Fields::new(m, self.parameters.len());
         let carry = local(m, "_ad_scan_forward_carry");
         let time = local(m, "_ad_scan_forward_time");
@@ -253,22 +309,97 @@ impl Projection {
         let start = build_record(
             m,
             &[
-                (symbols.state, self.initial),
+                (symbols.state, initial),
                 (symbols.tangent, starting_tangent),
             ],
         );
         let scan = build_call(m, "scan", &[function, start, self.sequence, context_value]);
         let tangents = field(m, scan, symbols.tangent);
-        Ok(field(m, tangents, self.projected))
+        let projected = self.names(m)[self.projected];
+        Ok(field(m, tangents, projected))
     }
 
     fn columns(&self, module: &mut Module, scan: NodeId) -> NodeId {
         let columns: Vec<_> = self
-            .fields
+            .names(module)
             .iter()
-            .map(|&name| (name, field(module, scan, name)))
+            .enumerate()
+            .map(|(i, &name)| (name, self.member(module, scan, i, name)))
             .collect();
         build_record(module, &columns)
+    }
+
+    /// The carried record's field names: the record state's own fields, or `item1`,
+    /// `item2`, … for a tuple state.
+    fn names(&self, module: &mut Module) -> Vec<Symbol> {
+        match &self.items {
+            Some(items) => (1..=items.len())
+                .map(|i| module.intern(&format!("item{i}")))
+                .collect(),
+            None => self.fields.clone(),
+        }
+    }
+
+    /// Member `i` (named `name`) of a state or of a scan's history.
+    fn member(&self, module: &mut Module, value: NodeId, i: usize, name: Symbol) -> NodeId {
+        if let Node::Call(call) = module.node(value)
+            && call.head == CallHead::Builtin(flatppl_core::BuiltinId::Tuple)
+            && let Some(&item) = call.args.get(i)
+            && self.items.is_some()
+        {
+            return item;
+        }
+        if self.items.is_some() {
+            let index = tensor::int(module, i as i64 + 1);
+            at(module, value, index)
+        } else {
+            field(module, value, name)
+        }
+    }
+
+    /// A carried state (or its first entry) as one value per scan argument: the
+    /// record itself, or one item per field for a tuple state.
+    fn spread(&self, module: &mut Module, values: &[NodeId]) -> Vec<NodeId> {
+        let Some((&state, rest)) = values.split_first() else {
+            return Vec::new();
+        };
+        let mut spread = if self.items.is_some() {
+            self.names(module)
+                .iter()
+                .map(|&name| field(module, state, name))
+                .collect()
+        } else {
+            vec![state]
+        };
+        spread.extend(rest.iter().copied());
+        spread
+    }
+
+    /// A state as the derivative scans carry it: a record, item by item for a tuple.
+    fn carried(&self, module: &mut Module, state: NodeId) -> NodeId {
+        if self.items.is_none() {
+            return state;
+        }
+        let fields: Vec<_> = self
+            .names(module)
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name, self.member(module, state, i, name)))
+            .collect();
+        build_record(module, &fields)
+    }
+
+    /// A carried state in the scan's own state form.
+    fn returned(&self, module: &mut Module, carried: NodeId) -> NodeId {
+        if self.items.is_none() {
+            return carried;
+        }
+        let items: Vec<_> = self
+            .names(module)
+            .iter()
+            .map(|&name| field(module, carried, name))
+            .collect();
+        tuple(module, &items)
     }
 
     fn local_products(
@@ -297,16 +428,33 @@ impl Projection {
         let (outputs, old_output) = site("outputs").ok_or_else(refused)?;
         let first = tensor::int(&mut module, 1);
         let time = at(&mut module, self.sequence, first);
-        let base: Vec<_> = [self.initial, time]
+        // A tuple state enters as one argument per item.
+        let (states, state_types) = match &self.items {
+            Some(items) => (
+                (0..items.len())
+                    .map(|i| {
+                        let index = tensor::int(&mut module, i as i64 + 1);
+                        at(&mut module, self.initial, index)
+                    })
+                    .collect::<Vec<_>>(),
+                items.clone(),
+            ),
+            None => (
+                vec![self.initial],
+                vec![module.type_of(self.initial).cloned().ok_or_else(refused)?],
+            ),
+        };
+        let arity = states.len();
+        let base: Vec<_> = states
             .into_iter()
+            .chain([time])
             .chain(self.parameters.iter().copied())
             .collect();
         let mut local = Vec::new();
         let mut names = Vec::new();
-        let state_type = module.type_of(self.initial).cloned().ok_or_else(refused)?;
         for (i, arg) in base.into_iter().enumerate() {
             let boundary = build_call(&mut module, "identity", &[arg]);
-            module.set_type(boundary, if i == 0 { state_type.clone() } else { REAL });
+            module.set_type(boundary, state_types.get(i).cloned().unwrap_or(REAL));
             let value = recurrence::bind_value(&mut module, boundary, "_ad_scan_argument")
                 .ok_or_else(refused)?;
             let Node::Ref(reference) = module.node(value) else {
@@ -316,11 +464,16 @@ impl Projection {
             local.push(value);
         }
         let capture = if self.tuple_parameters {
-            build_call(&mut module, "tuple", &local[2..])
+            build_call(&mut module, "tuple", &local[arity + 1..])
         } else {
-            local[2]
+            local[arity + 1]
         };
-        let actuals = [local[0], local[1], capture];
+        let state = if self.items.is_some() {
+            tuple(&mut module, &local[..arity])
+        } else {
+            local[0]
+        };
+        let actuals = [state, local[arity], capture];
         let substitutions: Vec<_> = self.formals.iter().copied().zip(actuals).collect();
         let body = recurrence::substitute(
             &mut module,
@@ -331,6 +484,22 @@ impl Projection {
             0,
         )
         .ok_or_else(refused)?;
+        // The derivative scans carry a record, so a tuple step result is read item by
+        // item into one.
+        let body = if self.items.is_some() {
+            let fields: Vec<_> = self
+                .names(&mut module)
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let index = tensor::int(&mut module, i as i64 + 1);
+                    (name, at(&mut module, body, index))
+                })
+                .collect();
+            build_record(&mut module, &fields)
+        } else {
+            body
+        };
         let signature = build_call(&mut module, "tuple", &local);
         module.set_binding_rhs(inputs, signature);
         module.set_binding_rhs(outputs, body);
@@ -343,7 +512,7 @@ impl Projection {
         let names: Vec<_> = names
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i != 1)
+            .filter(|(i, _)| *i != arity)
             .map(|(_, x)| x.as_str())
             .collect();
         let mode = match product {
@@ -362,10 +531,11 @@ impl Projection {
         inner.inline = true;
         let derived = match product {
             Product::Forward(seeds) => {
+                let seeds = self.spread(&mut inner.module, seeds);
                 let tangents = query
                     .wrt
                     .iter()
-                    .zip(seeds)
+                    .zip(&seeds)
                     .map(|(input, &seed)| (Key::Input(input.binding), seed))
                     .collect();
                 let result = forward_values(&mut inner, &plan, &rules, tangents)?;
@@ -386,9 +556,10 @@ impl Projection {
                     .collect::<Result<Vec<_>, Error>>()?
             }
         };
-        let actual: Vec<_> = state_time
-            .iter()
-            .copied()
+        let actual: Vec<_> = self
+            .spread(&mut inner.module, &state_time[..1])
+            .into_iter()
+            .chain([state_time[1]])
             .chain(parameters.iter().copied())
             .collect();
         let mut replacements: Vec<_> = local
@@ -420,10 +591,17 @@ impl Projection {
             .ok_or_else(refused)
         };
         let primal = rewrite(body)?;
-        let derivative = derived
+        let mut derivative = derived
             .into_iter()
             .map(rewrite)
             .collect::<Result<Vec<_>, _>>()?;
+        if matches!(product, Product::Reverse { .. }) && self.items.is_some() {
+            // One adjoint per tuple item: gather them into the carried record.
+            let items: Vec<_> = derivative.drain(..arity).collect();
+            let names = self.names(&mut inner.module);
+            let fields: Vec<_> = names.into_iter().zip(items).collect();
+            derivative.insert(0, build_record(&mut inner.module, &fields));
+        }
         inner.module.set_binding_rhs(inputs, old_input);
         inner.module.set_binding_rhs(outputs, old_output);
         let temporary: HashSet<_> = local
@@ -526,5 +704,14 @@ fn function(module: &mut Module, body: NodeId, parameters: &[NodeId]) -> NodeId 
         args: Box::new([body]),
         named: Box::new([]),
         inputs: Some(Inputs::Spec(parameters.into())),
+    }))
+}
+
+fn tuple(module: &mut Module, items: &[NodeId]) -> NodeId {
+    module.alloc(Node::Call(Call {
+        head: CallHead::Builtin(flatppl_core::BuiltinId::Tuple),
+        args: items.into(),
+        named: Box::new([]),
+        inputs: None,
     }))
 }
