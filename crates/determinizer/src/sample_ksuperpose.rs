@@ -272,7 +272,7 @@ fn component_at(m: &mut Module, mix: &Mixture, index: NodeId) -> NodeId {
         .collect();
     let (resolved, _) = resolve_ref(m, mix.component);
     let head = match *m.node(resolved) {
-        Node::Const(sym) => CallHead::Builtin(sym),
+        Node::Const(sym) => CallHead::of_symbol(m, sym),
         _ => CallHead::User(mix.component),
     };
     m.alloc(Node::Call(Call {

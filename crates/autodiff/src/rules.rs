@@ -3,7 +3,8 @@ use std::collections::{BTreeSet, HashMap};
 use egglog::ast::Literal;
 use egglog::{CommandOutput, EGraph, Term, TermDag, TermId};
 use flatppl_core::graph::{build_call, expect_builtin_call, special_functions_alias};
-use flatppl_core::{Call, CallHead, Module, Node, NodeId, Ref, RefNs};
+use flatppl_core::member::members::SpecialFunctions;
+use flatppl_core::{Call, CallHead, Module, Node, NodeId};
 
 use crate::{Emitter, Error, Step, affine_scan, contract, math, real, record, tensor};
 
@@ -349,6 +350,12 @@ impl Template {
                     .map(|id| self.emit(*id, emitter, values))
                     .collect::<Option<Vec<_>>>()?;
                 let broadcast = values.pointwise || head == "MapSpecialUnary";
+                let module = flatppl_core::StdModule::SpecialFunctions;
+                let flatppl_core::MemberId::SpecialFunctions(member) =
+                    flatppl_core::MemberId::from_names(module.name(), module.version(), member)?
+                else {
+                    return None;
+                };
                 special_call(&mut emitter.module, member, args, broadcast)
             }
             ("Fill" | "MeanFill", [bar, slot]) => {
@@ -733,16 +740,16 @@ struct Values<'a> {
 
 pub(super) fn special_call(
     module: &mut Module,
-    member: &str,
+    member: SpecialFunctions,
     mut args: Vec<NodeId>,
     broadcast: bool,
 ) -> NodeId {
     let alias = special_functions_alias(module);
-    let name = module.intern(member);
-    let callee = module.alloc(Node::Ref(Ref {
-        ns: RefNs::Module(alias),
-        name,
-    }));
+    let callee = flatppl_core::graph::member_ref(
+        module,
+        alias,
+        flatppl_core::MemberId::SpecialFunctions(member),
+    );
     if broadcast {
         args.insert(0, callee);
         return build_call(module, "broadcast", &args);

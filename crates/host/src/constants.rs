@@ -489,7 +489,7 @@ impl Constant {
             Node::Const(s) if name(*s) == "im" => Ok(Self::Complex(0.0, 1.0)),
             Node::Ref(r) if r.ns == RefNs::SelfMod => Ok(Self::Reference(name(r.name).into())),
             Node::Call(c) => {
-                let CallHead::Builtin(head) = c.head else {
+                let Some(head) = c.head.bare_name(module) else {
                     return Err("a call is not a literal".into());
                 };
                 let args = || {
@@ -504,7 +504,7 @@ impl Constant {
                         .map(|f| Ok((name(f.name).to_string(), Self::read(module, f.value)?)))
                         .collect::<Result<Vec<_>, String>>()
                 };
-                match (name(head), c.args.len(), c.named.is_empty()) {
+                match (head, c.args.len(), c.named.is_empty()) {
                     ("neg", 1, true) => match Self::read(module, c.args[0])? {
                         Self::Integer(v) => Ok(Self::Integer(-v)),
                         Self::Real(v) => Ok(Self::Real(-v)),
@@ -729,7 +729,7 @@ pub(crate) fn call(
     args: Vec<NodeId>,
     named: Vec<NamedArg>,
 ) -> NodeId {
-    let head = CallHead::Builtin(module.intern(head));
+    let head = CallHead::bare(module, head);
     module.alloc(Node::Call(Call {
         head,
         args: args.into(),

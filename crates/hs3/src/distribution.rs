@@ -861,7 +861,7 @@ pub fn emit_product(
                 }
             })
             .collect();
-        let head = b.m.intern("joint");
+        let head = flatppl_core::BuiltinId::Joint;
         Ok(b.m.alloc(Node::Call(Call {
             head: CallHead::Builtin(head),
             args: Vec::new().into(),

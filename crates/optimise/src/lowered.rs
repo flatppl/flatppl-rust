@@ -8,7 +8,9 @@
 //! it came from.
 
 use flatppl_core::graph::build_call;
-use flatppl_core::{Call, CallHead, Idx, Module, NamedArg, NamedKind, Node, NodeId, RefNs};
+use flatppl_core::{
+    BuiltinId, Call, CallHead, Idx, Module, NamedArg, NamedKind, Node, NodeId, RefNs,
+};
 
 use crate::RulePolicy;
 
@@ -122,10 +124,9 @@ fn record_call(m: &mut Module, names: &str, values: &[NodeId], op: Option<NodeId
         })
         .collect();
     let (head, args) = match op {
-        Some(op) => ("broadcast", vec![op]),
-        None => ("record", vec![]),
+        Some(op) => (BuiltinId::Broadcast, vec![op]),
+        None => (BuiltinId::Record, vec![]),
     };
-    let head = m.intern(head);
     m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: args.into(),

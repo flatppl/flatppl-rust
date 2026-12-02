@@ -2,6 +2,8 @@
 //! Exact rules run first. Ordinary FlatPDL conformance rejects this extension.
 
 use super::*;
+use flatppl_core::member::members;
+use flatppl_core::{MemberId, StdModule};
 
 pub(crate) fn stable_interval(m: &Module, measure: NodeId) -> Option<[NodeId; 3]> {
     let (measure, _) = resolve_ref(m, measure);
@@ -652,7 +654,11 @@ pub(crate) fn lower_interval_mass(
         unreachable!("kernel_and_input returns a constructor tag");
     };
     let ctor = *ctor;
-    if m.resolve(ctor) == "Normal" && options.retains("special-functions", "log_ndtr") {
+    if m.resolve(ctor) == "Normal"
+        && options.retains(MemberId::SpecialFunctions(
+            members::SpecialFunctions::LogNdtr,
+        ))
+    {
         let (mu, sigma) = (find_field(m, input, "mu"), find_field(m, input, "sigma"));
         if let (Some(mu), Some(sigma)) = (mu, sigma) {
             // Keep the distribution's parameter checks before replacing its
@@ -976,7 +982,7 @@ fn normal_log_cdf_member(m: &mut Module) -> NodeId {
     let is_special_functions = |id| {
         expect_builtin_call(m, id, "standard_module")
             .and_then(|call| call.args.first())
-            .is_some_and(|&arg| matches!(m.node(arg), Node::Lit(Scalar::Str(name)) if name.as_ref() == "special-functions"))
+            .is_some_and(|&arg| matches!(m.node(arg), Node::Lit(Scalar::Str(name)) if name.as_ref() == StdModule::SpecialFunctions.name()))
     };
     let alias = m
         .bindings()
@@ -988,8 +994,12 @@ fn normal_log_cdf_member(m: &mut Module) -> NodeId {
                 m.binding_by_name(name).is_none().then_some(name)
             })
             .unwrap();
-        let module = m.alloc(Node::Lit(Scalar::Str("special-functions".into())));
-        let version = m.alloc(Node::Lit(Scalar::Str("0.1".into())));
+        let module = m.alloc(Node::Lit(Scalar::Str(
+            StdModule::SpecialFunctions.name().into(),
+        )));
+        let version = m.alloc(Node::Lit(Scalar::Str(
+            StdModule::SpecialFunctions.version().into(),
+        )));
         let rhs = build_call(m, "standard_module", &[module, version]);
         m.add_binding(flatppl_core::Binding {
             name: alias,
@@ -1000,11 +1010,11 @@ fn normal_log_cdf_member(m: &mut Module) -> NodeId {
         });
         alias
     });
-    let name = m.intern("log_ndtr");
-    m.alloc(Node::Ref(Ref {
-        ns: RefNs::Module(alias),
-        name,
-    }))
+    flatppl_core::graph::member_ref(
+        m,
+        alias,
+        MemberId::SpecialFunctions(members::SpecialFunctions::LogNdtr),
+    )
 }
 
 /// A finite point inside the support of `base`. A CDF's derivatives can be

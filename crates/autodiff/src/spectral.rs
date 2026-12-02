@@ -5,16 +5,6 @@ use flatppl_core::{Call, CallHead, Dim, Module, Node, NodeId, Scalar};
 
 use crate::{Emitter, Step, real, record, tensor};
 
-pub(super) fn operation(member: &str) -> Option<&'static str> {
-    Some(match member {
-        "svd" => "real svd",
-        "cond" => "real condition number",
-        "pinv" => "real pseudoinverse",
-        "lstsq" => "real least squares",
-        _ => return None,
-    })
-}
-
 pub(super) fn structural(op: &str) -> bool {
     matches!(
         op,

@@ -19,7 +19,7 @@ pub fn emit_parameter_point(b: &mut Builder, pp: &ParameterPoint) {
             value: val,
         });
     }
-    let head = b.m.intern("record");
+    let head = flatppl_core::BuiltinId::Record;
     let rec = b.m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Vec::new().into(),

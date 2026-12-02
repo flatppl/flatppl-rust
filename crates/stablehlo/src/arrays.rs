@@ -558,10 +558,7 @@ fn fixed_reals(e: &mut Emitter, node: NodeId) -> Option<Vec<f64>> {
     };
     let head = match e.node(node).clone() {
         Node::Const(s) => Some((e.resolve(s).to_owned(), Vec::new())),
-        Node::Call(c) => match c.head {
-            CallHead::Builtin(h) => Some((e.resolve(h).to_owned(), c.args.to_vec())),
-            CallHead::User(_) => None,
-        },
+        Node::Call(c) => e.head_name(c.head).map(|h| (h.to_owned(), c.args.to_vec())),
         _ => None,
     };
     match head.as_ref().map(|(h, a)| (h.as_str(), &a[..])) {

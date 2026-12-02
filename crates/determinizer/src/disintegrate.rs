@@ -196,7 +196,7 @@ fn split_law_record(
     }
 
     // Build the kernel: `kernelof(record(<selected fields>), %specinputs(…))`.
-    let record_sym = m.intern("record");
+    let record_sym = flatppl_core::BuiltinId::Record;
     let kernel_body = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(record_sym),
         args: Vec::<NodeId>::new().into(),
@@ -211,7 +211,7 @@ fn split_law_record(
             .into(),
         inputs: None,
     }));
-    let kernelof_sym = m.intern("kernelof");
+    let kernelof_sym = flatppl_core::BuiltinId::Kernelof;
     let kernel = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(kernelof_sym),
         args: vec![kernel_body].into(),
@@ -235,7 +235,7 @@ fn split_law_record(
             .into(),
         inputs: None,
     }));
-    let lawof_sym = m.intern("lawof");
+    let lawof_sym = flatppl_core::BuiltinId::Lawof;
     let marginal = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(lawof_sym),
         args: vec![marginal_body].into(),
@@ -330,7 +330,7 @@ fn split_law_vector(m: &mut Module, selector: NodeId, measure: NodeId) -> Option
         .collect();
     let body =
         crate::kernel::substitute_admitted(m, body, &bound, crate::kernel::Substitute::All, true);
-    let kernelof = m.intern("kernelof");
+    let kernelof = flatppl_core::BuiltinId::Kernelof;
     let kernel = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(kernelof),
         args: Box::new([body]),
@@ -523,7 +523,7 @@ pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Option<NodeId>
     let x = match x_arg {
         XArg::Explicit(x) => x,
         XArg::Splat(fields) => {
-            let record_sym = m.intern("record");
+            let record_sym = flatppl_core::BuiltinId::Record;
             m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(record_sym),
                 args: Vec::<NodeId>::new().into(),
@@ -551,14 +551,14 @@ pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Option<NodeId>
     // 4. Build `bayesupdate(likelihoodof(kernel, x), marginal)`. `likelihoodof`
     //    scores the kernel at the observed values `x` (the original arg1 node,
     //    verbatim); `bayesupdate` reweights the marginal by that likelihood.
-    let likelihoodof_sym = m.intern("likelihoodof");
+    let likelihoodof_sym = flatppl_core::BuiltinId::Likelihoodof;
     let likelihood = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(likelihoodof_sym),
         args: vec![kernel, x].into(),
         named: Vec::<NamedArg>::new().into(),
         inputs: None,
     }));
-    let bayesupdate_sym = m.intern("bayesupdate");
+    let bayesupdate_sym = flatppl_core::BuiltinId::Bayesupdate;
     let posterior = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(bayesupdate_sym),
         args: vec![likelihood, marginal].into(),

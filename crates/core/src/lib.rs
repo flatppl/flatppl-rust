@@ -13,11 +13,13 @@
 //! spans) in [`SecondaryMap`] side-tables. See `ARCHITECTURE.md` for the
 //! rationale behind these choices.
 
+pub mod builtin;
 pub mod calling;
 pub mod depth;
 pub mod graph;
 pub mod id;
 pub mod landau;
+pub mod member;
 mod module;
 pub mod node;
 pub mod query;
@@ -26,8 +28,10 @@ pub mod ty;
 pub mod voigt;
 pub mod width_classes;
 
+pub use builtin::{BuiltinId, DistId};
 pub use depth::{DEFAULT_MAX_DEPTH, Depth, TooDeep};
-pub use id::{Arena, BindingId, Idx, Interner, NodeId, SecondaryMap, Symbol};
+pub use id::{Arena, BindingId, Idx, Interner, NodeId, SecondaryMap, Spelled, Symbol};
+pub use member::{MemberId, MemberRef, StdModule};
 pub use module::{Binding, Doc, Markup, Module, Span};
 pub use node::{
     Axis, Call, CallHead, Inputs, NamedArg, NamedKind, Node, Ref, RefNs, Scalar, Variance,

@@ -2,6 +2,7 @@ use flatppl_core::graph::build_call;
 use flatppl_core::{INTEGRATION_POINT, LOG_INTEGRAL, Module, NodeId};
 
 use crate::{Emitter, Error, Step, callbacks, real, rules::special_call, tensor};
+use flatppl_core::member::members::SpecialFunctions;
 
 pub(super) fn contribution(
     emitter: &mut Emitter,
@@ -60,7 +61,7 @@ fn scalar_contribution(
     // gammainc. Keep invalid inputs out of the helpers in both AD modes.
     let a = build_call(module, "ifelse", &[valid, a, one]);
     let x = build_call(module, "ifelse", &[valid, x, one]);
-    let psi = special_call(module, "digamma", vec![a], false);
+    let psi = special_call(module, SpecialFunctions::Digamma, vec![a], false);
     let small_limit = real(module, 1.0 / 16.0);
     let exp_coefficients = (2..=10)
         .map(|n| real(module, 1.0 / f64::from((1..=n).product::<i32>())))
@@ -187,18 +188,18 @@ fn scalar_contribution(
         |module: &mut flatppl_core::Module, name| special_call(module, name, vec![a, x], false);
     let difference = match (op, log_mass) {
         ("log_gammainc", Some(log_mass)) => {
-            let opposite = log_tail(module, "log_gammaincc");
+            let opposite = log_tail(module, SpecialFunctions::LogGammaincc);
             let difference = build_call(module, "sub", &[opposite, log_mass]);
             build_call(module, "ifelse", &[lower, zero, difference])
         }
         ("log_gammaincc", Some(log_mass)) => {
-            let opposite = log_tail(module, "log_gammainc");
+            let opposite = log_tail(module, SpecialFunctions::LogGammainc);
             let difference = build_call(module, "sub", &[opposite, log_mass]);
             build_call(module, "ifelse", &[lower, difference, zero])
         }
         _ => {
-            let log_p = log_tail(module, "log_gammainc");
-            let log_q = log_tail(module, "log_gammaincc");
+            let log_p = log_tail(module, SpecialFunctions::LogGammainc);
+            let log_q = log_tail(module, SpecialFunctions::LogGammaincc);
             build_call(module, "ifelse", &[lower, log_p, log_q])
         }
     };

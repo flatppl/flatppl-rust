@@ -3,6 +3,7 @@
 //! helper call never construct this fallback body.
 
 use super::*;
+use flatppl_core::member::members::PyhfHelpers;
 use flatppl_core::{Axis, ScalarType};
 
 /// Share only the closed reference callable, never its arguments or results.
@@ -11,15 +12,19 @@ use flatppl_core::{Axis, ScalarType};
 pub(super) fn lower_call(
     m: &mut Module,
     args: &[NodeId],
-    member: &str,
+    member_id: PyhfHelpers,
     broadcast: bool,
     functions: &mut HashMap<String, NodeId>,
 ) -> Option<NodeId> {
+    let member = member_id.name();
     // Direct collection calls bind whole arrays. Explicit broadcast binds
     // one array-valued cell per application and retains its outer axes.
-    if !matches!(member, "normsys_factor" | "histosys_shift") {
+    if !matches!(
+        member_id,
+        PyhfHelpers::NormsysFactor | PyhfHelpers::HistosysShift
+    ) {
         return if broadcast {
-            lower_member_broadcast(m, args, "pyhf-helpers", member)
+            lower_member_broadcast(m, args, MemberId::PyhfHelpers(member_id))
         } else {
             lower_function(m, args, member)
         };
@@ -44,7 +49,7 @@ pub(super) fn lower_call(
             cells.push(cell);
         }
         let body = lower_function(m, &cells, member)?;
-        let head = CallHead::Builtin(m.intern("functionof"));
+        let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
         let function = m.alloc(Node::Call(Call {
             head,
             args: vec![body].into(),

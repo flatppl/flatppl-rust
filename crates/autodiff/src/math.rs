@@ -405,7 +405,7 @@ fn multiply_callback(module: &mut Module) -> NodeId {
     });
     let args = inputs.map(|(_, reference)| module.alloc(Node::Ref(reference)));
     let body = build_call(module, "mul", &args);
-    let function = module.intern("functionof");
+    let function = flatppl_core::BuiltinId::Functionof;
     module.alloc(Node::Call(Call {
         head: CallHead::Builtin(function),
         args: Box::new([body]),

@@ -38,8 +38,8 @@ use std::fmt;
 
 use flatppl_core::graph::{build_call, expect_builtin_call};
 use flatppl_core::{
-    Binding, BindingId, CallHead, DEFAULT_MAX_DEPTH, Dim, Module, Node, NodeId, Phase, Ref, RefNs,
-    Scalar, ScalarType, Symbol, Type,
+    Binding, BindingId, CallHead, DEFAULT_MAX_DEPTH, Dim, MemberId, Module, Node, NodeId, Phase,
+    Ref, RefNs, Scalar, ScalarType, Symbol, Type,
 };
 
 use flatppl_determinizer::LoweringOptions;
@@ -122,7 +122,9 @@ pub const NUMERICAL_SOURCE_OPTIONS: LoweringOptions<'static> = LoweringOptions {
     disable_sufficient_statistics: false,
     disable_lowered_stage: false,
     share_normal_scale: false,
-    retain_standard_functions: &[("special-functions", "log_ndtr")],
+    retain_standard_functions: &[MemberId::SpecialFunctions(
+        flatppl_core::member::members::SpecialFunctions::LogNdtr,
+    )],
     compact_log_cdf_difference: false,
     preserve_rand_tuple: false,
     numerical_integrals: true,
@@ -1189,7 +1191,9 @@ impl<'a> Plan<'a> {
             return Ok(Prepared::Known(false));
         };
         let op = match call.head {
-            CallHead::Builtin(symbol) => self.module.resolve(symbol),
+            CallHead::Builtin(_) | CallHead::Unresolved(_) => {
+                call.head.bare_name(self.module).unwrap_or_default()
+            }
             CallHead::User(callee) => special_op(self.module, callee).unwrap_or("user call"),
         };
         if matches!(op, "get" | "get0")
@@ -1470,53 +1474,54 @@ enum Prepared<'a> {
 }
 
 fn special_op(module: &Module, callee: NodeId) -> Option<&'static str> {
-    let (module, member) = flatppl_determinizer::standard_function(module, callee)?;
-    if module == "ext-linear-algebra" {
-        return match member.as_str() {
-            "matexp" => Some("matrix exponential"),
-            "kron" => Some("kron"),
-            "solve_triangular" => Some("solve_triangular"),
-            "cholesky_solve" => Some("cholesky_solve"),
-            "lu_solve" => Some("lu_solve"),
-            "lu" => Some("lu"),
-            "eigh" => Some("eigh"),
-            "eigvalsh" => Some("eigvalsh"),
-            "eigmax" => Some("eigmax"),
-            "eigmin" => Some("eigmin"),
-            _ => spectral::operation(&member),
-        };
-    }
-    if module != "special-functions" {
-        return None;
-    }
-    match member.as_str() {
-        "erf" => Some("erf"),
-        "erfc" => Some("erfc"),
-        "erfcx" => Some("erfcx"),
-        "log_ndtr" => Some("log_ndtr"),
-        "gammainc" => Some("gammainc"),
-        "gammaincc" => Some("gammaincc"),
-        "log_gammainc" => Some("log_gammainc"),
-        "log_gammaincc" => Some("log_gammaincc"),
-        "betainc" => Some("betainc"),
-        "betaincc" => Some("betaincc"),
-        "log_betainc" => Some("log_betainc"),
-        "log_betaincc" => Some("log_betaincc"),
-        "beta" => Some("beta"),
-        "logbeta" => Some("logbeta"),
-        "digamma" => Some("digamma"),
-        "polygamma" => Some("polygamma"),
-        "airy" => Some("airy"),
-        "bessel_j" => Some("complex Bessel J"),
-        "bessel_i" => Some("complex Bessel I"),
-        "bessel_i_scaled" => Some("complex scaled Bessel I"),
-        "bessel_y" => Some("bessel_y"),
-        "bessel_k" => Some("bessel_k"),
-        "bessel_k_scaled" => Some("bessel_k_scaled"),
-        "log_bessel_i" => Some("log_bessel_i"),
-        "log_bessel_k" => Some("log_bessel_k"),
-        _ => None,
-    }
+    use flatppl_core::member::members::{ExtLinearAlgebra as La, SpecialFunctions as Sf};
+    Some(match flatppl_core::graph::callee_member(module, callee)? {
+        MemberId::ExtLinearAlgebra(member) => match member {
+            La::Matexp => "matrix exponential",
+            La::Kron => "kron",
+            La::SolveTriangular => "solve_triangular",
+            La::CholeskySolve => "cholesky_solve",
+            La::LuSolve => "lu_solve",
+            La::Lu => "lu",
+            La::Eigh => "eigh",
+            La::Eigvalsh => "eigvalsh",
+            La::Eigmax => "eigmax",
+            La::Eigmin => "eigmin",
+            La::Svd => "real svd",
+            La::Cond => "real condition number",
+            La::Pinv => "real pseudoinverse",
+            La::Lstsq => "real least squares",
+            La::Eigen | La::Rank => return None,
+        },
+        MemberId::SpecialFunctions(member) => match member {
+            Sf::Erf => "erf",
+            Sf::Erfc => "erfc",
+            Sf::Erfcx => "erfcx",
+            Sf::LogNdtr => "log_ndtr",
+            Sf::Gammainc => "gammainc",
+            Sf::Gammaincc => "gammaincc",
+            Sf::LogGammainc => "log_gammainc",
+            Sf::LogGammaincc => "log_gammaincc",
+            Sf::Betainc => "betainc",
+            Sf::Betaincc => "betaincc",
+            Sf::LogBetainc => "log_betainc",
+            Sf::LogBetaincc => "log_betaincc",
+            Sf::Beta => "beta",
+            Sf::Logbeta => "logbeta",
+            Sf::Digamma => "digamma",
+            Sf::Polygamma => "polygamma",
+            Sf::Airy => "airy",
+            Sf::BesselJ => "complex Bessel J",
+            Sf::BesselI => "complex Bessel I",
+            Sf::BesselIScaled => "complex scaled Bessel I",
+            Sf::BesselY => "bessel_y",
+            Sf::BesselK => "bessel_k",
+            Sf::BesselKScaled => "bessel_k_scaled",
+            Sf::LogBesselI => "log_bessel_i",
+            Sf::LogBesselK => "log_bessel_k",
+        },
+        _ => return None,
+    })
 }
 
 fn bessel_range(module: &Module, node: NodeId, lower: f64, upper: f64) -> bool {

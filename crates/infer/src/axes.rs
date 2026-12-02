@@ -108,10 +108,7 @@ fn scan(
 
         pending.push(Work::Leave(id, axes));
 
-        let head = match c.head {
-            CallHead::Builtin(h) => Some(m.resolve(h)),
-            CallHead::User(_) => None,
-        };
+        let head = c.head.bare_name(m);
         match head {
             // `aggregate(f_reduction, output_axes, expr)` /
             // `metricsum(metric, output_axes, expr)` (spec §04).

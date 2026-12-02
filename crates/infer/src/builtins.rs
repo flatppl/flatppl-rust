@@ -309,20 +309,23 @@ pub const BUILTINS: &[&str] = &[
 /// Bare names only. A `§09` member behind its alias is a `RefNs::Module` ref
 /// resolved against the module catalogue and never reaches here.
 pub fn is_base_name(name: &str) -> bool {
+    let Some(id) = flatppl_core::BuiltinId::from_name(name) else {
+        return false;
+    };
+    if id.is_intrinsic() {
+        return false;
+    }
     let cat = crate::catalogue::builtin();
     // A base row wins outright, so a name that is somehow BOTH a base row and a
     // §09 member keeps resolving. Nothing collides today
     // (`no_base_row_is_also_a_module_member` pins that), but the order makes the
     // §09 exclusion below unable to shadow a real builtin if one ever does.
-    if cat.base(name).is_some() {
-        return true;
-    }
-    // `BUILTINS` is strictly sorted (pinned by `builtins_are_sorted_and_unique`).
-    // The `is_module_member` exclusion no longer subtracts anything — grammars
-    // #37 dropped the 21 §09 members from the keyword list — but it is what
-    // makes a bare §09 member unresolvable independently of which side of the
-    // sync is stale, so it stays.
-    BUILTINS.binary_search(&name).is_ok() && !cat.is_module_member(name)
+    // `builtin_ids_match_the_base_namespace` pins the id list to `BUILTINS` and
+    // the base rows. The `is_module_member` exclusion no longer subtracts
+    // anything — grammars #37 dropped the 21 §09 members from the keyword list —
+    // but it is what makes a bare §09 member unresolvable independently of which
+    // side of the sync is stale, so it stays.
+    cat.base_of(id).is_some() || !cat.is_module_member(name)
 }
 
 /// True iff `name` is a distribution constructor — base (§08) or standard-module
@@ -520,6 +523,58 @@ mod tests {
     #[test]
     fn catalogue_only_rows_are_base_names() {
         assert!(is_base_name("in"), "`in` has a catalogue.ron row");
+    }
+
+    /// Every built-in id outside the compiler intrinsics is a keyword-list name
+    /// or a base row, and every such name has an id.
+    #[test]
+    fn builtin_ids_match_the_base_namespace() {
+        use std::collections::BTreeSet;
+        let cat = crate::catalogue::builtin();
+        let ids: BTreeSet<&str> = flatppl_core::BuiltinId::all()
+            .filter(|id| !id.is_intrinsic())
+            .map(|id| id.name())
+            .collect();
+        let names: BTreeSet<&str> = BUILTINS.iter().copied().chain(cat.base_names()).collect();
+        assert_eq!(
+            ids, names,
+            "BuiltinId must list exactly BUILTINS and the base rows"
+        );
+    }
+
+    /// `DistId` lists exactly the `Distribution` rows of `catalogue.ron`.
+    #[test]
+    fn dist_ids_match_the_distribution_rows() {
+        use std::collections::BTreeSet;
+        let cat = crate::catalogue::builtin();
+        let ids: BTreeSet<&str> = flatppl_core::DistId::ALL.iter().map(|d| d.name()).collect();
+        let rows: BTreeSet<&str> = cat
+            .base
+            .iter()
+            .filter(|row| matches!(row.sig, crate::catalogue::Sig::Distribution { .. }))
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(ids, rows);
+    }
+
+    /// `MemberId` lists exactly the bindings of the built-in standard modules.
+    #[test]
+    fn member_ids_match_the_module_catalogues() {
+        use std::collections::BTreeSet;
+        let cat = crate::catalogue::builtin();
+        let ids: BTreeSet<(&str, &str, &str)> = flatppl_core::MemberId::all()
+            .map(|m| (m.module().name(), m.module().version(), m.member()))
+            .collect();
+        let rows: BTreeSet<(&str, &str, &str)> = cat
+            .modules
+            .iter()
+            .flat_map(|m| {
+                m.bindings
+                    .iter()
+                    .map(|b| (m.name.as_str(), m.version.as_str(), b.name.as_str()))
+            })
+            .collect();
+        assert_eq!(ids, rows);
     }
 
     /// `length` was superseded by `lengthof` and its row is gone, so the name no

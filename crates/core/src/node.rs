@@ -7,6 +7,7 @@
 //! ops, distributions, `kernelof`, …) are kept. Lowering between levels is a
 //! separate, deliberate pass.
 
+use crate::BuiltinId;
 use crate::id::{NodeId, Symbol};
 
 /// A single IR expression node, addressed by [`NodeId`].
@@ -121,7 +122,11 @@ pub enum Inputs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallHead {
     /// A built-in op named bare in FlatPIR (`add`, `Normal`, `metricsum`, `draw`, …).
-    Builtin(Symbol),
+    Builtin(BuiltinId),
+    /// A bare head that names no built-in. Inference reports it as unresolvable
+    /// (spec §04 "Name resolution"). It keeps its spelling for diagnostics and
+    /// printing, and no pass produces it.
+    Unresolved(Symbol),
     /// A call to a user-defined callable — `(%call <callable> …)`. The callee
     /// is an expression node that must evaluate to a callable: a [`Node::Ref`]
     /// in the common case, or an inline callable expression such as a
@@ -145,6 +150,41 @@ pub enum NamedKind {
     Field,
     /// `%assign` — load-time substitution (`load_module` / `standard_module`).
     Assign,
+}
+
+impl CallHead {
+    /// The head for a bare name: the built-in it spells, else [`CallHead::Unresolved`].
+    pub fn bare(m: &mut crate::Module, name: &str) -> Self {
+        match BuiltinId::from_name(name) {
+            Some(id) => CallHead::Builtin(id),
+            None => CallHead::Unresolved(m.intern(name)),
+        }
+    }
+
+    /// The head for a bare name already interned in `m`, such as a `Node::Const`.
+    pub fn of_symbol(m: &crate::Module, sym: Symbol) -> Self {
+        match BuiltinId::from_name(m.resolve(sym)) {
+            Some(id) => CallHead::Builtin(id),
+            None => CallHead::Unresolved(sym),
+        }
+    }
+
+    /// The built-in this head names, if any.
+    pub fn builtin(self) -> Option<BuiltinId> {
+        match self {
+            CallHead::Builtin(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The spelling of a bare head, known or not. `None` for a user call.
+    pub fn bare_name(self, m: &crate::Module) -> Option<&str> {
+        match self {
+            CallHead::Builtin(id) => Some(id.name()),
+            CallHead::Unresolved(sym) => Some(m.resolve(sym)),
+            CallHead::User(_) => None,
+        }
+    }
 }
 
 impl Node {

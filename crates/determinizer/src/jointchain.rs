@@ -268,7 +268,7 @@ pub(crate) fn keyword_components(m: &Module, node: NodeId) -> Option<Vec<(Symbol
 /// density is the marginal of a dependency-respecting prefix.
 pub(crate) fn prefix_chain(m: &mut Module, node: NodeId, k: usize) -> Option<NodeId> {
     let call = expect_builtin_call(m, node, "jointchain")?.clone();
-    let sym = m.intern("jointchain");
+    let sym = flatppl_core::BuiltinId::Jointchain;
     Some(m.alloc(Node::Call(Call {
         head: CallHead::Builtin(sym),
         args: call.args.iter().copied().take(k).collect(),
@@ -364,7 +364,7 @@ fn resolve_step_output(m: &Module, k_arg: NodeId) -> Option<Component> {
         match m.node(body) {
             Node::Call(call) => match call.head {
                 CallHead::User(callee) => step = callee,
-                CallHead::Builtin(_) => {
+                CallHead::Builtin(_) | CallHead::Unresolved(_) => {
                     return resolve_single_draw(m, kernel.body)
                         .map(|(field, dist)| Component { field, dist });
                 }
@@ -828,7 +828,7 @@ pub(crate) fn lower_iid_jointchain_sample(
                 value: column,
             });
         }
-        let head = CallHead::Builtin(m.intern("table"));
+        let head = CallHead::Builtin(flatppl_core::BuiltinId::Table);
         m.alloc(Node::Call(Call {
             head,
             args: Box::default(),

@@ -695,9 +695,9 @@ fn build_constructor(m: &mut Module, ctor: &str, params: &[(&str, NodeId)]) -> N
             value,
         });
     }
-    let head = m.intern(ctor);
+    let head = CallHead::bare(m, ctor);
     m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(head),
+        head,
         args: Vec::<NodeId>::new().into(),
         named: named.into(),
         inputs: None,

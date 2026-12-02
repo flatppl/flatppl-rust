@@ -520,7 +520,7 @@ fn function(module: &mut Module, body: NodeId, parameters: &[NodeId]) -> NodeId 
             (reference.name, *reference)
         })
         .collect();
-    let name = module.intern("functionof");
+    let name = flatppl_core::BuiltinId::Functionof;
     module.alloc(Node::Call(Call {
         head: CallHead::Builtin(name),
         args: Box::new([body]),

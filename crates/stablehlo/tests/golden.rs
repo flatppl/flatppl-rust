@@ -998,9 +998,9 @@ fn top_level(m: &mut Module, name: &str, rhs: NodeId) {
 }
 
 fn call(m: &mut Module, head: &str, args: &[NodeId]) -> NodeId {
-    let sym = m.intern(head);
+    let head = CallHead::bare(m, head);
     m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(sym),
+        head,
         args: args.to_vec().into(),
         named: Vec::new().into(),
         inputs: None,
@@ -3576,7 +3576,7 @@ fn emit_logdensity_normal_matches_frozen_golden() {
 /// `flatppl_determinizer::density::build_record`, which this crate cannot
 /// depend on directly).
 fn record_node(m: &mut Module, fields: &[(&str, NodeId)]) -> NodeId {
-    let head = m.intern("record");
+    let head = flatppl_core::BuiltinId::Record;
     let named: Vec<flatppl_core::NamedArg> = fields
         .iter()
         .map(|&(name, value)| flatppl_core::NamedArg {

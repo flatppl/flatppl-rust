@@ -85,7 +85,9 @@ outputs = logdensityof(law, x)
     for compact_log_cdf_difference in [false, true] {
         let options = LoweringOptions {
             compact_log_cdf_difference,
-            retain_standard_functions: &[("special-functions", "log_ndtr")],
+            retain_standard_functions: &[flatppl_core::MemberId::SpecialFunctions(
+                flatppl_core::member::members::SpecialFunctions::LogNdtr,
+            )],
             ..Default::default()
         };
         let deterministic =

@@ -41,7 +41,7 @@ pub(crate) fn lower_held_measure(m: &mut Module, id: NodeId, op: Symbol) -> Opti
     };
     if rank == 0 {
         return Some(m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(op),
+            head: CallHead::of_symbol(m, op),
             args: vec![measure, values].into(),
             named: vec![].into(),
             inputs: None,
@@ -49,7 +49,7 @@ pub(crate) fn lower_held_measure(m: &mut Module, id: NodeId, op: Symbol) -> Opti
     }
     let (label, reference, point) = placeholder(m, cell);
     let query = m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(op),
+        head: CallHead::of_symbol(m, op),
         args: vec![measure, point].into(),
         named: vec![].into(),
         inputs: None,
@@ -403,7 +403,7 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
                 })
                 .or_else(|| matches!(m.node(id), Node::Call(c) if c.inputs.is_some()).then_some(id))
         });
-        let reify = CallHead::Builtin(m.intern("functionof"));
+        let reify = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
         args[0] = m.alloc(Node::Call(Call {
             head: reify,
             args: vec![body].into(),
@@ -681,7 +681,8 @@ fn bind_call(
     named: &[(Symbol, NodeId)],
 ) -> Result<BoundCall, RefuseError> {
     let ctor = match head {
-        CallHead::Builtin(op) => Some(op),
+        CallHead::Builtin(op) => Some(m.intern(op.name())),
+        CallHead::Unresolved(op) => Some(op),
         CallHead::User(node) => std_module_ctor_sym(m, node),
     };
     let names: Option<Vec<Symbol>> = match (ctor, head) {
@@ -818,7 +819,7 @@ pub(crate) fn cell_input(
                     value,
                 });
             }
-            let head = CallHead::Builtin(m.intern("record"));
+            let head = CallHead::Builtin(flatppl_core::BuiltinId::Record);
             m.alloc(Node::Call(Call {
                 head,
                 args: vec![].into(),
@@ -989,7 +990,7 @@ pub(crate) fn closed_function(
             })
             .or_else(|| matches!(m.node(id), Node::Call(c) if c.inputs.is_some()).then_some(id))
     });
-    let head = CallHead::Builtin(m.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let function = m.alloc(Node::Call(Call {
         head,
         args: vec![body].into(),

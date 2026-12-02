@@ -558,10 +558,7 @@ fn collect_sites(
     if empty.contains(&node) {
         return Ok(());
     }
-    let head = match c.head {
-        CallHead::Builtin(sym) => e.resolve(sym),
-        CallHead::User(_) => "",
-    };
+    let head = e.head_name(c.head).unwrap_or("");
     if matches!(head, "aggregate" | "metricsum") {
         return Ok(());
     }

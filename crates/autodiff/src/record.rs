@@ -164,7 +164,7 @@ pub(super) fn seed_set(emitter: &mut Emitter, primal: NodeId, fields: &Fields) -
             })
         })
         .collect::<Option<_>>()?;
-    let head = emitter.module.intern("cartprod");
+    let head = flatppl_core::BuiltinId::Cartprod;
     Some(emitter.module.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([]),
@@ -433,7 +433,7 @@ pub(super) fn project(module: &mut Module, record: NodeId, name: Symbol) -> Node
 }
 
 pub(super) fn build_named(module: &mut Module, head: &str, fields: &[(Symbol, NodeId)]) -> NodeId {
-    let head = module.intern(head);
+    let head = CallHead::bare(module, head);
     let named = fields
         .iter()
         .map(|&(name, value)| NamedArg {
@@ -443,7 +443,7 @@ pub(super) fn build_named(module: &mut Module, head: &str, fields: &[(Symbol, No
         })
         .collect();
     module.alloc(Node::Call(Call {
-        head: CallHead::Builtin(head),
+        head,
         args: Box::new([]),
         named,
         inputs: None,

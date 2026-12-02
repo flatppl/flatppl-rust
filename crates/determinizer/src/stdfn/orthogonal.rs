@@ -59,7 +59,7 @@ pub(super) fn lower(m: &mut Module, name: &str, degree: NodeId, x: NodeId) -> Op
         };
         (reference.name, *reference)
     });
-    let function = m.intern("functionof");
+    let function = flatppl_core::BuiltinId::Functionof;
     let callback = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(function),
         args: Box::new([body]),

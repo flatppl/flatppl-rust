@@ -26,7 +26,6 @@ pub(crate) struct ResolvedRef<'a> {
     path: String,
 }
 
-pub(crate) use flatppl_infer::constructors::std_module_member;
 pub(crate) fn resolve_module_ref<'a>(
     bundle: &'a ModuleBundle,
     host: &Module,
@@ -550,7 +549,8 @@ fn graft_node(
         Node::Ref(r) => Node::Ref(graft_ref(host, src, r, ctx)?),
         Node::Call(c) => {
             let head = match c.head {
-                CallHead::Builtin(s) => CallHead::Builtin(host.intern(src.resolve(s))),
+                CallHead::Builtin(id) => CallHead::Builtin(id),
+                CallHead::Unresolved(s) => CallHead::Unresolved(host.intern(src.resolve(s))),
                 CallHead::User(callee) => CallHead::User(graft_node(host, src, callee, ctx)?),
             };
             let args = c
@@ -627,7 +627,16 @@ fn graft_node(
             return Ok(result);
         }
     };
-    Ok(host.alloc(node))
+    let grafted = host.alloc(node);
+    // A bundle dependency was never inferred here, so read the member off its
+    // `standard_module` binding when the copy has no recorded entry.
+    if let Some(member) = src
+        .member_ref_of(id)
+        .or_else(|| flatppl_core::graph::standard_member_of_ref(src, id))
+    {
+        host.set_member(grafted, member);
+    }
+    Ok(grafted)
 }
 
 fn graft_inputs(

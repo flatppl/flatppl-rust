@@ -158,10 +158,10 @@ impl Module {
                     continue;
                 }
                 Node::Call(Call {
-                    head: CallHead::Builtin(op),
+                    head: head @ (CallHead::Builtin(_) | CallHead::Unresolved(_)),
                     inputs: None,
                     ..
-                }) => self.resolve(*op),
+                }) => head.bare_name(self).unwrap_or_default(),
                 _ => continue,
             };
             if !value_operation(op) {

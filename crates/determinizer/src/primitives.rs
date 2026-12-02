@@ -92,7 +92,10 @@ fn is_builtin_measure(m: &Module, tag: NodeId) -> bool {
         return false;
     };
     match call.head {
-        CallHead::Builtin(sym) => flatppl_infer::constructor_param_names(m.resolve(sym)).is_some(),
+        CallHead::Builtin(_) | CallHead::Unresolved(_) => call
+            .head
+            .bare_name(m)
+            .is_some_and(|name| flatppl_infer::constructor_param_names(name).is_some()),
         CallHead::User(callee) => crate::density::std_module_ctor_sym(m, callee).is_some(),
     }
 }

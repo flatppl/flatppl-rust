@@ -4,6 +4,7 @@ use flatppl_core::graph::build_call;
 use flatppl_core::{Module, NodeId};
 
 use crate::{Emitter, Step, callbacks, real, rules::special_call, tensor};
+use flatppl_core::member::members::SpecialFunctions;
 
 // Evaluate child expressions before borrowing the graph builder.
 macro_rules! op {
@@ -212,7 +213,7 @@ fn crystal_area(g: &mut Graph<'_>, a: NodeId, n: NodeId, slot: usize) -> NodeId 
             let root2 = real(g.module, std::f64::consts::SQRT_2);
             let factor = real(g.module, (std::f64::consts::PI / 2.0).sqrt());
             let t = op!(g, "divide", a, root2);
-            let erf = special_call(g.module, "erf", vec![t], g.pointwise);
+            let erf = special_call(g.module, SpecialFunctions::Erf, vec![t], g.pointwise);
             op!(g, "add", op!(g, "mul", factor, erf), tail)
         }
         1 => op!(

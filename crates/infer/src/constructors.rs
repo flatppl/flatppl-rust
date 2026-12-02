@@ -2,35 +2,13 @@
 
 use flatppl_core::calling::{bind_call_args, is_splattable};
 use flatppl_core::graph::resolve_ref;
-use flatppl_core::{CallHead, Module, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Symbol};
+use flatppl_core::{CallHead, Module, NamedKind, Node, NodeId, Ref, RefNs, Symbol};
 
 /// The value bound to a named constructor parameter.
 pub fn find_parameter(m: &Module, args: &[(Symbol, NodeId)], name: &str) -> Option<NodeId> {
     args.iter()
         .find(|(symbol, _)| m.resolve(*symbol) == name)
         .map(|(_, value)| *value)
-}
-
-/// Standard-module members are catalogue entries, not file-module graphs.
-pub fn std_module_member(host: &Module, id: NodeId) -> Option<(String, String)> {
-    let Node::Ref(Ref {
-        ns: RefNs::Module(alias),
-        name,
-    }) = *host.node(id)
-    else {
-        return None;
-    };
-    let bid = host.alias_target(alias)?;
-    let Node::Call(c) = host.node(host.binding(bid).rhs) else {
-        return None;
-    };
-    if !matches!(c.head, CallHead::Builtin(s) if host.resolve(s) == "standard_module") {
-        return None;
-    }
-    let Node::Lit(Scalar::Str(module)) = host.node(*c.args.first()?) else {
-        return None;
-    };
-    Some((module.to_string(), host.resolve(name).to_string()))
 }
 
 /// The bare constructor symbol of a §09 standard-module DISTRIBUTION member
@@ -43,26 +21,31 @@ pub fn std_module_member(host: &Module, id: NodeId) -> Option<(String, String)> 
 /// member, so the bare name cannot collide with a base §08 constructor: the
 /// catalogue keeps the two namespaces disjoint (`Catalogue::is_module_member`).
 pub fn std_module_ctor_sym(m: &Module, callee: NodeId) -> Option<Symbol> {
-    let ref_id = if std_module_member(m, callee).is_some() {
-        callee
-    } else {
-        let hop = resolve_ref(m, callee).0;
-        std_module_member(m, hop).map(|_| hop)?
-    };
-    let Node::Ref(Ref { name: member, .. }) = *m.node(ref_id) else {
+    let member = flatppl_core::graph::callee_member(m, callee)?;
+    let (crate::catalogue::Sig::Distribution { .. }, _) =
+        crate::catalogue::builtin().module(member.module().name(), member.member())?
+    else {
         return None;
     };
-    crate::distribution_param_names(m.resolve(member))?;
-    Some(member)
+    [callee, resolve_ref(m, callee).0]
+        .into_iter()
+        .find_map(|id| match *m.node(id) {
+            Node::Ref(Ref {
+                ns: RefNs::Module(_),
+                name,
+            }) => Some(name),
+            _ => None,
+        })
 }
 
 /// Return the builtin call head or the bare name of a standard-module distribution.
-pub fn constructor_symbol(m: &Module, node: NodeId) -> Option<Symbol> {
+pub fn constructor_symbol(m: &mut Module, node: NodeId) -> Option<Symbol> {
     let Node::Call(c) = m.node(node) else {
         return None;
     };
     match c.head {
-        CallHead::Builtin(sym) => Some(sym),
+        CallHead::Builtin(id) => Some(m.intern(id.name())),
+        CallHead::Unresolved(sym) => Some(sym),
         CallHead::User(callee) => std_module_ctor_sym(m, callee),
     }
 }
@@ -75,10 +58,10 @@ pub fn split_kernel_constructor(
     m: &mut Module,
     node: NodeId,
 ) -> Option<(Symbol, Vec<(Symbol, NodeId)>)> {
+    let sym = constructor_symbol(m, node)?;
     let Node::Call(c) = m.node(node) else {
         return None;
     };
-    let sym = constructor_symbol(m, node)?;
     // Snapshot positional args and keyword args (NodeId/Symbol are Copy) so the
     // `&Call` borrow ends before interning parameter names below needs `&mut`.
     let pos_args: Vec<NodeId> = c.args.to_vec();

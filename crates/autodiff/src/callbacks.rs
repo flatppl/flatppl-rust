@@ -7,8 +7,8 @@ use flatppl_core::graph::{
     build_call, expect_builtin_call, rebuild_with_children, resolve_ref, resolve_ref_one,
 };
 use flatppl_core::{
-    Binding, BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Dim, Idx, Inputs, Module, NamedArg,
-    NamedKind, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
+    Binding, BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Dim, Idx, Inputs, MemberId, Module,
+    NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
 };
 
 use crate::{Query, affine_scan, metric, probability_scan, recurrence, tensor};
@@ -137,8 +137,12 @@ fn retained_spline(module: &Module, node: NodeId) -> Option<(String, Vec<NodeId>
     if call.inputs.is_some() || !call.named.is_empty() {
         return None;
     }
-    let (module, member) = flatppl_determinizer::standard_function(module, callee)?;
-    (module == "splines" && !member.starts_with("thinplate_")).then(|| (member, call.args.to_vec()))
+    use flatppl_core::member::members::Splines;
+    let MemberId::Splines(member) = flatppl_core::graph::callee_member(module, callee)? else {
+        return None;
+    };
+    (!matches!(member, Splines::ThinplateBasis | Splines::ThinplatePenalty))
+        .then(|| (member.name().to_string(), call.args.to_vec()))
 }
 
 fn expand_spline(module: &mut Module, node: NodeId) -> Option<NodeId> {
@@ -1577,7 +1581,7 @@ impl Scope<'_> {
             .map(|(name, cell)| (name, cell.value))
             .collect();
         let value = if shape.is_empty() {
-            let record = m.intern("record");
+            let record = flatppl_core::BuiltinId::Record;
             let named = fields
                 .into_iter()
                 .map(|(name, value)| NamedArg {
@@ -1763,7 +1767,7 @@ fn broadcast_density(
         });
         arguments.push(argument);
     }
-    let record = module.intern("record");
+    let record = flatppl_core::BuiltinId::Record;
     let params = module.alloc(Node::Call(Call {
         head: CallHead::Builtin(record),
         args: Box::new([]),
@@ -1783,7 +1787,7 @@ fn broadcast_density(
 }
 
 pub(super) fn reify(module: &mut Module, body: NodeId, entries: Vec<(Symbol, Ref)>) -> NodeId {
-    let functionof = module.intern("functionof");
+    let functionof = flatppl_core::BuiltinId::Functionof;
     module.alloc(Node::Call(Call {
         head: CallHead::Builtin(functionof),
         args: Box::new([body]),

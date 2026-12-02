@@ -402,6 +402,8 @@ pub(crate) struct Dependency {
 pub(crate) struct CatalogueRef {
     pub(crate) module: String,
     pub(crate) member: String,
+    /// The compiled-in member id. `None` for a host-supplied external catalogue.
+    pub(crate) id: Option<flatppl_core::MemberId>,
     pub(crate) sig: crate::catalogue::Sig,
     pub(crate) degraded: Option<String>,
 }
@@ -900,6 +902,7 @@ fn resolve_standard(
         catalogue: Some(CatalogueRef {
             module: path.clone(),
             member: binding_name.to_string(),
+            id: flatppl_core::MemberId::from_names(path, known_version, binding_name),
             sig: sig.clone(),
             degraded: degraded.map(str::to_string),
         }),

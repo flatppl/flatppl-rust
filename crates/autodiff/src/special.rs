@@ -2,6 +2,7 @@ use flatppl_core::graph::build_call;
 use flatppl_core::{Module, NodeId};
 
 use crate::{real, rules::special_call, tensor};
+use flatppl_core::member::members::SpecialFunctions;
 
 // DLMF 10.15.1. For 0 <= ν <= 16 and 1/8 <= x <= 4 the first
 // omitted derivative term is bounded by 2^16 (4^32/(32!)^2)
@@ -41,7 +42,7 @@ pub(super) fn bessel_order(
     } else {
         magnitude
     };
-    let digamma = special_call(module, "digamma", vec![gamma_arg], false);
+    let digamma = special_call(module, SpecialFunctions::Digamma, vec![gamma_arg], false);
     let factor = build_call(module, "sub", &[log_half, digamma]);
     let term = build_call(module, "mul", &[coefficient, factor]);
     let function = reify(module, term, parameters);
@@ -62,7 +63,12 @@ pub(super) fn bessel_order(
     );
     let slope = build_call(module, "sum", &[terms]);
     if kind == "i-log" {
-        let value = special_call(module, "log_bessel_i", vec![order, abs_x], false);
+        let value = special_call(
+            module,
+            SpecialFunctions::LogBesselI,
+            vec![order, abs_x],
+            false,
+        );
         let value = build_call(module, "exp", &[value]);
         return build_call(module, "divide", &[slope, value]);
     }
@@ -75,11 +81,11 @@ pub(super) fn bessel_order(
         slope
     };
     let function = if kind == "j" {
-        "bessel_j"
+        SpecialFunctions::BesselJ
     } else if scaled {
-        "bessel_i_scaled"
+        SpecialFunctions::BesselIScaled
     } else {
-        "bessel_i"
+        SpecialFunctions::BesselI
     };
     let base = special_call(module, function, vec![order, abs_x], false);
     let base = build_call(module, "real", &[base]);
@@ -118,7 +124,12 @@ pub(super) fn bessel_k_order(
     let token = tensor::int(module, module.node_count() as i64);
     let u = build_call(module, INTEGRATION_POINT, &[token]);
     let log_k = if member == "log_bessel_k" {
-        Some(special_call(module, "log_bessel_k", vec![order, z], false))
+        Some(special_call(
+            module,
+            SpecialFunctions::LogBesselK,
+            vec![order, z],
+            false,
+        ))
     } else {
         None
     };
@@ -233,15 +244,30 @@ pub(super) fn airy_slope(module: &mut Module, x: NodeId) -> NodeId {
     let z = build_call(module, "mul", &[two_thirds, z]);
     let finite = build_call(module, "isfinite", &[z]);
     let z = build_call(module, "ifelse", &[finite, z, near]);
-    let left = special_call(module, "bessel_j", vec![minus_order, z], false);
-    let right = special_call(module, "bessel_j", vec![two_thirds, z], false);
+    let left = special_call(
+        module,
+        SpecialFunctions::BesselJ,
+        vec![minus_order, z],
+        false,
+    );
+    let right = special_call(
+        module,
+        SpecialFunctions::BesselJ,
+        vec![two_thirds, z],
+        false,
+    );
     let left = build_call(module, "real", &[left]);
     let right = build_call(module, "real", &[right]);
     let difference = build_call(module, "sub", &[left, right]);
     let third = real(module, 1.0 / 3.0);
     let scale = build_call(module, "mul", &[third, x]);
     let negative = build_call(module, "mul", &[scale, difference]);
-    let log_k = special_call(module, "log_bessel_k", vec![two_thirds, z], false);
+    let log_k = special_call(
+        module,
+        SpecialFunctions::LogBesselK,
+        vec![two_thirds, z],
+        false,
+    );
     let log_x = build_call(module, "log", &[abs_safe]);
     let log_scale = real(module, (std::f64::consts::PI * 3.0_f64.sqrt()).ln());
     let log_magnitude = build_call(module, "add", &[log_x, log_k]);

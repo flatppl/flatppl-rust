@@ -2399,7 +2399,8 @@ fn flatten_chain(
 fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, NodeId)>, RefuseError> {
     let (name, args) = match m.node(cur) {
         Node::Call(c) => match c.head {
-            CallHead::Builtin(sym) => (m.resolve(sym).to_string(), c.args.to_vec()),
+            CallHead::Builtin(id) => (id.name().to_string(), c.args.to_vec()),
+            CallHead::Unresolved(sym) => (m.resolve(sym).to_string(), c.args.to_vec()),
             // A user-function application is not a recognised builtin forward op.
             CallHead::User(_) => return Ok(None),
         },
@@ -3374,7 +3375,7 @@ pub(crate) fn wrap_functionof(
     ph: Symbol,
     body: NodeId,
 ) -> NodeId {
-    let functionof = m.intern("functionof");
+    let functionof = flatppl_core::BuiltinId::Functionof;
     m.alloc(Node::Call(Call {
         head: CallHead::Builtin(functionof),
         args: vec![body].into(),

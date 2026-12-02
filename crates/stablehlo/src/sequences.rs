@@ -1221,12 +1221,10 @@ impl Emitter<'_> {
                 if call.args.len() + call.named.len() > MAX_NODES {
                     return 1;
                 }
-                if let CallHead::Builtin(head) = call.head
-                    && matches!(
-                        self.m.resolve(head),
-                        "scan" | "reduce" | "builtin_sample" | "integral"
-                    )
-                {
+                if matches!(
+                    call.head.bare_name(self.m),
+                    Some("scan" | "reduce" | "builtin_sample" | "integral")
+                ) {
                     return 1;
                 }
                 allow_wide = allow_wide && self.simple_scan_call(call);

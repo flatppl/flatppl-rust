@@ -614,18 +614,16 @@ impl<'a> Project<'a> {
             let CallHead::User(fun) = c.head else {
                 return None;
             };
-            let Node::Ref(r) = m.node(fun) else {
-                return None;
-            };
-            let RefNs::Module(alias) = r.ns else {
-                return None;
-            };
-            let load = m.binding(m.binding_by_name(alias)?).rhs;
-            let load = flatppl_core::graph::expect_builtin_call(m, load, "standard_module")?;
-            if m.resolve(r.name) == "log_ndtr"
-                && matches!(load.args.as_ref(),[n,v]
-                if matches!(m.node(*n),Node::Lit(Scalar::Str(s)) if &**s=="special-functions") &&
-                    matches!(m.node(*v),Node::Lit(Scalar::Str(s)) if &**s=="0.1"))
+            if matches!(
+                m.node(fun),
+                Node::Ref(flatppl_core::Ref {
+                    ns: RefNs::Module(_),
+                    ..
+                })
+            ) && flatppl_core::graph::callee_member(m, fun)
+                == Some(flatppl_core::MemberId::SpecialFunctions(
+                    flatppl_core::member::members::SpecialFunctions::LogNdtr,
+                ))
             {
                 return Some("special-functions.log_ndtr".to_owned());
             }
@@ -987,11 +985,13 @@ impl<'a> Project<'a> {
                     match head.as_str() {
                         "special-functions.log_ndtr" => {
                             let module = flatppl_core::graph::special_functions_alias(m);
-                            let name = m.intern("log_ndtr");
-                            let fun = m.alloc(Node::Ref(flatppl_core::Ref {
-                                ns: RefNs::Module(module),
-                                name,
-                            }));
+                            let fun = flatppl_core::graph::member_ref(
+                                m,
+                                module,
+                                flatppl_core::MemberId::SpecialFunctions(
+                                    flatppl_core::member::members::SpecialFunctions::LogNdtr,
+                                ),
+                            );
                             m.alloc(Node::Call(Call {
                                 head: CallHead::User(fun),
                                 args: args.into(),
@@ -1003,15 +1003,16 @@ impl<'a> Project<'a> {
                         head if let Some(member) = head.strip_prefix("regression.") => {
                             let module = flatppl_core::graph::standard_module_alias(
                                 m,
-                                "regression",
-                                "0.1",
+                                flatppl_core::StdModule::Regression,
                                 "__regression",
                             );
-                            let name = m.intern(member);
-                            let fun = m.alloc(Node::Ref(flatppl_core::Ref {
-                                ns: RefNs::Module(module),
-                                name,
-                            }));
+                            let regression = flatppl_core::StdModule::Regression;
+                            let member = flatppl_core::MemberId::from_names(
+                                regression.name(),
+                                regression.version(),
+                                member,
+                            )?;
+                            let fun = flatppl_core::graph::member_ref(m, module, member);
                             m.alloc(Node::Call(Call {
                                 head: CallHead::User(fun),
                                 args: args.into(),
