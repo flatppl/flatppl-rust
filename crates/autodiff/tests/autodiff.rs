@@ -269,7 +269,7 @@ outputs = (pair[1] * pair[2][1], pair[2][2])
 }
 
 #[test]
-fn conditional_masks_the_cotangent_before_it_reaches_a_singular_branch() {
+fn conditional_gradient_is_the_plain_chain_rule() {
     let module = lower(
         "
 x = elementof(reals)
@@ -279,10 +279,29 @@ outputs = lp
 ",
     );
     let text = flatppl_syntax::print(&gradient(&module, &["x"]).unwrap());
-    assert!(text.contains("iszero(_ad_bar"), "{text}");
+    // As jax.grad: no cotangent test; the branch not taken may give 0 * inf.
+    assert!(!text.contains("iszero("), "{text}");
     let mut reparsed = flatppl_syntax::parse(&text).unwrap();
     assert_inferred(&mut reparsed);
     flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+}
+
+#[test]
+fn log_density_pullback_reads_an_interior_variate_outside_the_support() {
+    let module = lower(
+        "
+x = elementof(reals)
+a = elementof(posreals)
+lp = logdensityof(Gamma(shape = a, rate = 1.0), x)
+inputs = (x, a)
+outputs = lp
+",
+    );
+    let text = flatppl_syntax::print(&gradient(&module, &["a"]).unwrap());
+    // As jax.scipy.stats.gamma.logpdf: log(x) never sees x < 0, and the slope there is 0.
+    assert!(text.contains("x >= 0.0"), "{text}");
+    let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+    assert_inferred(&mut reparsed);
 }
 
 #[test]

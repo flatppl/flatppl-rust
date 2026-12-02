@@ -196,7 +196,7 @@ pub(super) fn propagate(
         } else {
             (zero, tensor::broadcast(m, "mul", &[seed, argument_slope]))
         };
-        return Some(affine_cells(m, initial, offsets, state_slope, false));
+        return Some(affine_cells(m, initial, offsets, state_slope));
     }
 
     // At q_i, the next transition uses the slope from step i + 1.
@@ -213,17 +213,15 @@ pub(super) fn propagate(
     let next_slopes = build_call(m, "cat", &next_slopes);
     let coefficients = build_call(m, "reverse", &[next_slopes]);
     let offsets = build_call(m, "reverse", &[seed]);
-    let reverse = affine_cells(m, zero, offsets, coefficients, true);
+    let reverse = affine_cells(m, zero, offsets, coefficients);
     let adjoints = build_call(m, "reverse", &[reverse]);
     if slot == 0 {
         let one = tensor::int(m, 1);
         let adjoint = build_call(m, "get", &[adjoints, one]);
         let slope = build_call(m, "get", &[state_slope, one]);
-        let contribution = build_call(m, "mul", &[adjoint, slope]);
-        Some(tensor::zero_when_masked(m, adjoint, contribution, false))
+        Some(build_call(m, "mul", &[adjoint, slope]))
     } else {
         let contribution = tensor::broadcast(m, "mul", &[adjoints, argument_slope]);
-        let contribution = tensor::zero_when_masked(m, adjoints, contribution, true);
         if slot == 1 {
             Some(contribution)
         } else {
@@ -232,13 +230,7 @@ pub(super) fn propagate(
     }
 }
 
-fn affine_cells(
-    module: &mut Module,
-    initial: NodeId,
-    offsets: NodeId,
-    slopes: NodeId,
-    reverse: bool,
-) -> NodeId {
+fn affine_cells(module: &mut Module, initial: NodeId, offsets: NodeId, slopes: NodeId) -> NodeId {
     let offset = module.intern("offset");
     let slope = module.intern("slope");
     let table = module.intern("table");
@@ -264,11 +256,6 @@ fn affine_cells(
     let coefficient = get_field(module, cell, slope);
     let offset = get_field(module, cell, offset);
     let product = build_call(module, "mul", &[state, coefficient]);
-    let product = if reverse {
-        tensor::zero_when_masked(module, state, product, false)
-    } else {
-        product
-    };
     let body = build_call(module, "add", &[product, offset]);
     let callback = function(module, body, &[sf, cf]);
     build_call(module, "scan", &[callback, initial, sequence])

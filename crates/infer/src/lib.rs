@@ -345,6 +345,12 @@ pub fn distribution_param_sets(name: &str) -> Option<Vec<ParamSet>> {
     catalogue::builtin().distribution_param_sets(name)
 }
 
+/// The fixed scalar support of distribution `name` (§08/§09), e.g. `Gamma` →
+/// `NonNegReals`. `None` for a non-scalar, structural or unknown support.
+pub fn distribution_scalar_support(name: &str) -> Option<ParamSet> {
+    catalogue::builtin().distribution_scalar_support(name)
+}
+
 /// The value set of every real result of base function `name`, when §07 states
 /// one tighter than the result type: `exp` → `PosReals`, `invlogit` →
 /// `UnitInterval`. A NaN argument still gives NaN.

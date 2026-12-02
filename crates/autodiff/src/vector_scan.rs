@@ -258,7 +258,6 @@ pub(super) fn pullback(
     step: &Step<'_>,
     bar: NodeId,
     slot: usize,
-    masked: bool,
 ) -> Option<NodeId> {
     let prepared = prepare(emitter, step)?;
     let backward = if let Some(&named) = emitter.vector_scan_bars.get(&step.node) {
@@ -293,14 +292,7 @@ pub(super) fn pullback(
             _ => return None,
         }
     };
-    if masked {
-        let m = &mut emitter.module;
-        let absolute = tensor::broadcast(m, "abs", &[bar]);
-        let magnitude = build_call(m, "maximum", &[absolute]);
-        Some(tensor::zero_when_masked(m, magnitude, result, true))
-    } else {
-        Some(result)
-    }
+    Some(result)
 }
 
 fn build_reverse(emitter: &mut Emitter, prepared: Prepared, bar: NodeId) -> NodeId {
@@ -432,6 +424,5 @@ fn field(module: &mut Module, value: NodeId, name: flatppl_core::Symbol) -> Node
 }
 
 fn divide_cotangent(module: &mut Module, bar: NodeId, scale: NodeId) -> NodeId {
-    let quotient = tensor::broadcast(module, "divide", &[bar, scale]);
-    tensor::zero_when_masked(module, bar, quotient, true)
+    tensor::broadcast(module, "divide", &[bar, scale])
 }

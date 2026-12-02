@@ -180,15 +180,88 @@ impl Template {
         emitter: &mut Emitter,
         step: &Step<'_>,
         bar: NodeId,
-        masked: bool,
     ) -> Result<NodeId, Error> {
         if matches!(self.dag.get(self.root), Term::App(head, _) if head == "GammaShape") {
             return crate::gamma_shape::contribution(emitter, step, bar);
         }
+        if let Some(guarded) = self.instantiate_in_support(emitter, step, bar)? {
+            return Ok(guarded);
+        }
+        self.instantiate_plain(emitter, step, bar)
+    }
+
+    /// A log density is constant (-inf) outside the support of its variate, so its
+    /// derivative there is 0. As jax.scipy.stats does, read the variate at an interior
+    /// stand-in outside the support and select 0: the rule never sees log(x < 0).
+    fn instantiate_in_support(
+        &self,
+        emitter: &mut Emitter,
+        step: &Step<'_>,
+        bar: NodeId,
+    ) -> Result<Option<NodeId>, Error> {
+        let Some(law) = step.op.strip_suffix(" log density") else {
+            return Ok(None);
+        };
+        let law = law.strip_prefix("iid ").unwrap_or(law);
+        let Some(support) = flatppl_infer::distribution_scalar_support(law) else {
+            return Ok(None);
+        };
+        let Some(&variate) = step.args.last() else {
+            return Ok(None);
+        };
+        let same_shape = tensor::real_shape(&emitter.module, variate)
+            .zip(tensor::real_shape(&emitter.module, step.node))
+            .is_some_and(|(x, out)| x == out);
+        if !same_shape {
+            return Ok(None);
+        }
+        let elementwise =
+            tensor::real_shape(&emitter.module, variate).is_some_and(|s| !s.is_empty());
+        let call = if elementwise {
+            tensor::broadcast
+        } else {
+            build_call
+        };
+        let x = emitter.primal(variate);
+        let m = &mut emitter.module;
+        let zero = real(m, 0.0);
+        let (inside, stand_in) = match support {
+            flatppl_infer::ParamSet::PosReals => (call(m, "gt", &[x, zero]), real(m, 1.0)),
+            flatppl_infer::ParamSet::NonNegReals => (call(m, "ge", &[x, zero]), real(m, 1.0)),
+            flatppl_infer::ParamSet::UnitInterval => {
+                let one = real(m, 1.0);
+                let low = call(m, "ge", &[x, zero]);
+                let high = call(m, "le", &[x, one]);
+                (call(m, "land", &[low, high]), real(m, 0.5))
+            }
+            _ => return Ok(None),
+        };
+        let safe = call(m, "ifelse", &[inside, x, stand_in]);
+        let mut args = step.args.clone();
+        *args.last_mut().unwrap() = safe;
+        let guarded = Step {
+            node: step.node,
+            op: step.op,
+            args,
+            targets: step.targets.clone(),
+            broadcast: step.broadcast,
+        };
+        // Every slot's contribution has the variate's cells here (same shape as the result).
+        let contribution = self.instantiate_plain(emitter, &guarded, bar)?;
+        let m = &mut emitter.module;
+        let zero = real(m, 0.0);
+        Ok(Some(call(m, "ifelse", &[inside, contribution, zero])))
+    }
+
+    fn instantiate_plain(
+        &self,
+        emitter: &mut Emitter,
+        step: &Step<'_>,
+        bar: NodeId,
+    ) -> Result<NodeId, Error> {
         let mut values = Values {
             step,
             bar,
-            masked,
             pointwise: step.pointwise(&emitter.module),
             terms: HashMap::new(),
         };
@@ -420,13 +493,7 @@ impl Template {
                 let [input] = *values.step.args.as_slice() else {
                     return None;
                 };
-                crate::cumulative::product(
-                    emitter,
-                    input,
-                    values.bar,
-                    self.int(*forward)? != 0,
-                    values.masked,
-                )?
+                crate::cumulative::product(emitter, input, values.bar, self.int(*forward)? != 0)?
             }
             ("CumulativeExtreme" | "CumulativeExtremeForward", [maximum]) => {
                 let [input] = *values.step.args.as_slice() else {
@@ -506,23 +573,16 @@ impl Template {
             ("MarkovScan", [slot, forward]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 if self.int(*forward)? == 0 {
-                    crate::vector_scan::pullback(
-                        emitter,
-                        values.step,
-                        values.bar,
-                        slot,
-                        values.masked,
-                    )?
+                    crate::vector_scan::pullback(emitter, values.step, values.bar, slot)?
                 } else {
                     crate::vector_scan::pushforward(emitter, values.step, values.bar, slot)?
                 }
             }
-            ("AffineScan", [initial, sequence, scale, guarded]) => {
+            ("AffineScan", [initial, sequence, scale]) => {
                 let initial = self.emit(*initial, emitter, values)?;
                 let sequence = self.emit(*sequence, emitter, values)?;
                 let scale = self.emit(*scale, emitter, values)?;
-                let guarded = self.int(*guarded)? != 0;
-                affine_scan::scan(&mut emitter.module, initial, sequence, scale, guarded)
+                affine_scan::scan(&mut emitter.module, initial, sequence, scale)
             }
             ("LaggedScan", [initial, states]) => {
                 let shape = tensor::real_shape(&emitter.module, values.step.node)?;
@@ -538,20 +598,12 @@ impl Template {
                 let right = self.emit(*right, emitter, values)?;
                 math::dot(&mut emitter.module, left, right)
             }
-            ("MatrixPullback", [slot, regular]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
-                if values.masked {
-                    contract::matrix_pullback(emitter, values.step, values.bar, slot)?
-                } else {
-                    self.emit(*regular, emitter, values)?
-                }
-            }
             ("IndexedProduct", [slot, forward]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 let forward = self.int(*forward)? != 0;
                 let call = expect_builtin_call(&emitter.module, values.step.node, "aggregate")?;
                 let contraction = contract::SumProduct::read(&emitter.module, &call.args)?;
-                contraction.contribution(emitter, values.bar, slot, forward, values.masked)?
+                contraction.contribution(emitter, values.bar, slot, forward)?
             }
             ("PolynomialSlope", []) => {
                 let [coefficients, x] = *values.step.args.as_slice() else {
@@ -628,13 +680,7 @@ impl Template {
             ("SpectralProduct", [slot, forward]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 let forward = self.int(*forward)? != 0;
-                let result =
-                    crate::spectral::product(emitter, values.step, values.bar, slot, forward)?;
-                if values.masked {
-                    crate::spectral::mask(emitter, values.step, slot, values.bar, result)?
-                } else {
-                    result
-                }
+                crate::spectral::product(emitter, values.step, values.bar, slot, forward)?
             }
             ("DetCofactors", []) => math::cofactors(emitter, values.step.args[0])?,
             ("TriangleHalf", [value]) => {
@@ -681,7 +727,6 @@ impl Template {
 struct Values<'a> {
     step: &'a Step<'a>,
     bar: NodeId,
-    masked: bool,
     pointwise: bool,
     terms: HashMap<TermId, NodeId>,
 }

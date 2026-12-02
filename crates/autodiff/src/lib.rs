@@ -454,7 +454,7 @@ fn run(
 }
 
 type Derived = Vec<(String, NodeId, NodeId)>;
-type Contributions = HashMap<Key, Vec<(record::Cotangent, bool)>>;
+type Contributions = HashMap<Key, Vec<record::Cotangent>>;
 
 fn reverse(
     emitter: &mut Emitter,
@@ -486,24 +486,12 @@ fn reverse_values(
     seeds: &[NodeId],
     mode: Mode,
 ) -> Result<Contributions, Error> {
-    reverse_values_with_mask(emitter, plan, rules, roots, seeds, mode, false)
-}
-
-fn reverse_values_with_mask(
-    emitter: &mut Emitter,
-    plan: &Plan<'_>,
-    rules: &rules::Rules<'_>,
-    roots: &[Key],
-    seeds: &[NodeId],
-    mode: Mode,
-    seed_masked: bool,
-) -> Result<Contributions, Error> {
     let mut contributions = Contributions::new();
     for (&root, &seed) in roots.iter().zip(seeds) {
         contributions
             .entry(root)
             .or_default()
-            .push((record::Cotangent::Whole(seed), seed_masked));
+            .push(record::Cotangent::Whole(seed));
     }
     for step in plan.steps.iter().rev() {
         let terms = contributions.remove(&Key::Node(step.node)).ok_or_else(|| {
@@ -512,10 +500,8 @@ fn reverse_values_with_mask(
                 "missing cotangent for an active expression",
             )
         })?;
-        let masked = terms.iter().any(|(_, masked)| *masked);
         if let Some(path) = step.record_access(plan.module) {
             if let Some(target) = step.targets[0].filter(|key| plan.activity[key]) {
-                let terms = terms.into_iter().map(|(value, _)| value).collect();
                 let bar = record::sum(emitter, step.node, terms)?;
                 let bar = match bar {
                     record::Cotangent::Whole(value) => {
@@ -526,7 +512,7 @@ fn reverse_values_with_mask(
                 contributions
                     .entry(target)
                     .or_default()
-                    .push((bar.through(&path), masked));
+                    .push(bar.through(&path));
             }
             continue;
         }
@@ -536,13 +522,13 @@ fn reverse_values_with_mask(
             let projection =
                 fixed_scan::Projection::read(plan.module, &plan.query.inputs, step.node)
                     .ok_or_else(|| Error::new(Some(step.node), "missing projected scan"))?;
-            let terms = projection.pullback(emitter, bar, masked)?;
+            let terms = projection.pullback(emitter, bar)?;
             for (slot, term) in [0].into_iter().chain(2..step.targets.len()).zip(terms) {
                 if let Some(target) = step.targets[slot].filter(|key| plan.activity[key]) {
                     contributions
                         .entry(target)
                         .or_default()
-                        .push((record::Cotangent::Whole(term), masked));
+                        .push(record::Cotangent::Whole(term));
                 }
             }
             continue;
@@ -553,12 +539,6 @@ fn reverse_values_with_mask(
         if scope.is_none() && aggregate.is_none() && !batched_regression {
             step.check_types(plan.module)?;
         }
-        if masked && (math::requires_unmasked(step.op) || linalg::structural(step.op)) {
-            return Err(Error::new(
-                Some(step.node),
-                format!("`{}` needs a mask-aware pullback", step.op),
-            ));
-        }
         let integral = scope
             .map(|scope| Ok::<_, Error>((scope, scope.integrand_adjoints(emitter, rules, mode)?)))
             .transpose()?;
@@ -567,49 +547,29 @@ fn reverse_values_with_mask(
                 continue;
             };
             let mut contribution = if let Some((scope, adjoints)) = &integral {
-                scope.pullback(emitter, step, slot, (bar, masked), adjoints)?
+                scope.pullback(emitter, step, slot, bar, adjoints)?
             } else if let Some(scope) = aggregate {
-                scope.pullback(emitter, rules, slot, bar, masked)?
+                scope.pullback(emitter, rules, slot, bar)?
             } else if batched_regression {
-                batched_regression::pullback(emitter, rules, step, slot, bar, masked)?
+                batched_regression::pullback(emitter, rules, step, slot, bar)?
             } else {
                 let template = step.rule(rules, mode, slot)?;
-                template.instantiate(emitter, step, bar, masked)?
+                template.instantiate(emitter, step, bar)?
             };
             if math::complex_rule_name(step.op)
                 && tensor::real_shape(plan.module, step.args[slot]).is_some()
             {
                 contribution = build_call(&mut emitter.module, "real", &[contribution]);
             }
-            if masked && math::complex_rule_name(step.op) {
-                contribution = math::zero_when_masked_complex(
-                    &mut emitter.module,
-                    bar,
-                    contribution,
-                    math::scalar_complex(plan.module, step.node),
-                    math::scalar_complex(plan.module, step.args[slot]),
-                );
-            } else if masked && math::scalar_reduction(step.op) {
-                contribution =
-                    tensor::zero_when_masked(&mut emitter.module, bar, contribution, true);
-            } else if masked
-                && scope.is_none()
-                && !batched_regression
-                && (!structural(step.op) || multivariate_density(step.op))
-            {
-                let pointwise = step.pointwise(plan.module) || multivariate_density(step.op);
-                contribution =
-                    tensor::zero_when_masked(&mut emitter.module, bar, contribution, pointwise);
-            }
             let contribution = if step.pointwise(plan.module) {
                 tensor::sum_to_shape(emitter, contribution, step.node, step.args[slot])?
             } else {
                 contribution
             };
-            contributions.entry(target).or_default().push((
-                record::Cotangent::Whole(contribution),
-                masked || step.op == "ifelse",
-            ));
+            contributions
+                .entry(target)
+                .or_default()
+                .push(record::Cotangent::Whole(contribution));
         }
     }
     Ok(contributions)
@@ -618,9 +578,8 @@ fn reverse_values_with_mask(
 fn combine_contributions(
     emitter: &mut Emitter,
     primal: NodeId,
-    terms: Vec<(record::Cotangent, bool)>,
+    terms: Vec<record::Cotangent>,
 ) -> Result<NodeId, Error> {
-    let terms = terms.into_iter().map(|(value, _)| value).collect();
     record::sum(emitter, primal, terms)?.materialize(emitter, primal)
 }
 
@@ -724,7 +683,7 @@ fn forward_values(
             })
             .map(|(slot, tangent)| {
                 let template = step.rule(rules, Mode::Jvp, slot)?;
-                let term = template.instantiate(emitter, step, tangent, false)?;
+                let term = template.instantiate(emitter, step, tangent)?;
                 if step.pointwise(plan.module) {
                     tensor::expand_like(emitter, term, step.node)
                 } else {

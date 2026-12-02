@@ -49,7 +49,7 @@ outputs = (p, gram, gram)
 }
 
 #[test]
-fn batched_normalization_reverse_masks_inactive_cells() {
+fn batched_normalization_reverse_lowers_under_a_condition() {
     let source = r#"
 x = elementof(cartpow(cartpow(reals, 3), 2))
 predicate = elementof(booleans)

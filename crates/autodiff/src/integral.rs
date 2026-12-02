@@ -137,17 +137,10 @@ impl<'a> Scope<'a> {
         emitter: &mut Emitter,
         step: &Step<'_>,
         slot: usize,
-        (cotangent, masked): (NodeId, bool),
+        cotangent: NodeId,
         adjoints: &HashMap<Key, NodeId>,
     ) -> Result<NodeId, Error> {
-        let scale = |module: &mut Module, factor| {
-            let value = build_call(module, "mul", &[cotangent, factor]);
-            if masked {
-                tensor::zero_when_masked(module, cotangent, value, true)
-            } else {
-                value
-            }
-        };
+        let scale = |module: &mut Module, factor| build_call(module, "mul", &[cotangent, factor]);
         let fixed = self.axes.len() * 2 + self.active_cuts.len();
         if slot < fixed {
             let factor = self.boundary(emitter, step.node, slot);
