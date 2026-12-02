@@ -392,7 +392,13 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
         match (fact.name, fact.args.as_slice()) {
             (name, _) if name.starts_with("conjugate-") => return true,
             (_, _) if crate::gaussian::has_candidate(fact, terms) => return true,
-            ("portable-exclusive-transposed-cell" | "concat-read" | "fixed-singleton-stack", _) => {
+            (
+                "portable-exclusive-transposed-cell"
+                | "concat-read"
+                | "fixed-singleton-stack"
+                | "restacked-matrix",
+                _,
+            ) => {
                 return true;
             }
             ("measure-alias", _) => return true,
