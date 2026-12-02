@@ -81,6 +81,22 @@ fn model_constraints(
                 }
             }
         }
+        "product_dist" => {
+            let variates = doc.variates(obj, &[])?;
+            for name in strings(obj, "factors")? {
+                let own = doc.variates(doc.dist(&name)?, &[])?;
+                if !own.is_empty()
+                    && let Some(v) = doc
+                        .variables_of(&name)?
+                        .into_iter()
+                        .find(|v| variates.contains(v) && !own.contains(v))
+                {
+                    return Err(invalid(format!(
+                        "product factor `{name}` depends on another factor's variate `{v}`"
+                    )));
+                }
+            }
+        }
         "combined_dist" => {
             let leaves = selected_leaves(doc, obj, None, 0)?;
             let vars = doc.variates(obj, &[])?;

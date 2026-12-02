@@ -97,6 +97,24 @@ fn constraint_terms_are_required_once_in_each_likelihood() {
 }
 
 #[test]
+fn dependent_product_factors_fail_preflight() {
+    let doc = serde_json::json!({
+        "metadata":{"hs3_version":"0.3"},
+        "functions":[{"name":"location","type":"sum","summands":["y",1]}],
+        "distributions":[
+            {"name":"px","type":"gaussian_dist","x":"x","mean":"location","sigma":1},
+            {"name":"py","type":"gaussian_dist","x":"y","mean":0,"sigma":1},
+            {"name":"p","type":"product_dist","factors":["px","py"]}
+        ]
+    });
+    let message = crate::check_hs3(&doc.to_string()).unwrap_err().to_string();
+    assert!(
+        message.contains("/distributions/2") && message.contains("variate `y`"),
+        "{message}"
+    );
+}
+
+#[test]
 fn combined_union_checks_components_without_observed_data() {
     let mut v = json!({"metadata":{"hs3_version":"0.3"},
             "domains":[{"name":"domain","type":"product_domain","axes":[{"name":"regions","categories":["a","b"]}]}],
