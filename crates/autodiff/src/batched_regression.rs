@@ -172,7 +172,7 @@ pub(super) fn pushforward<'a>(
                 .map(|&seed| (slot, seed))
         })
         .collect();
-    mapped(emitter, rules, step, Mode::Jvp, &seeds, false)
+    mapped(emitter, rules, step, Mode::Jvp, &seeds)
 }
 
 pub(super) fn pullback<'a>(
@@ -181,9 +181,8 @@ pub(super) fn pullback<'a>(
     step: &Step<'a>,
     slot: usize,
     bar: NodeId,
-    masked: bool,
 ) -> Result<NodeId, Error> {
-    let answer = mapped(emitter, rules, step, Mode::Vjp, &[(slot, bar)], masked)?;
+    let answer = mapped(emitter, rules, step, Mode::Vjp, &[(slot, bar)])?;
     let target = step.args[slot];
     let fail = || {
         Error::new(
@@ -307,7 +306,6 @@ fn mapped<'a>(
     step: &Step<'a>,
     mode: Mode,
     seeds: &[(usize, NodeId)],
-    masked: bool,
 ) -> Result<NodeId, Error> {
     let type_error = || Error::new(Some(step.node), "unknown broadcast operand or result type");
     // GLM rules use only their parameters and observation. Other lifted
@@ -353,14 +351,8 @@ fn mapped<'a>(
     let terms: Result<Vec<_>, Error> = refs
         .into_iter()
         .map(|(slot, seed)| {
-            let result = cell
-                .rule(rules, mode, slot)?
-                .instantiate(emitter, &cell, seed, masked)?;
-            if masked {
-                Ok(mask_cell(&mut emitter.module, seed, result, &result_type))
-            } else {
-                Ok(result)
-            }
+            cell.rule(rules, mode, slot)?
+                .instantiate(emitter, &cell, seed)
         })
         .collect();
     emitter.inline = inline;
@@ -373,18 +365,4 @@ fn mapped<'a>(
         .chain(seeds.iter().map(|&(_, seed)| seed))
         .collect();
     Ok(build_call(m, "broadcast", &operands))
-}
-
-fn mask_cell(module: &mut Module, seed: NodeId, result: NodeId, result_type: &Type) -> NodeId {
-    let count = if *result_type == crate::REAL {
-        seed
-    } else {
-        let zeros = tensor::broadcast(module, "iszero", &[seed]);
-        let nonzeros = tensor::broadcast(module, "lnot", &[zeros]);
-        let nonzeros = tensor::broadcast(module, "real", &[nonzeros]);
-        build_call(module, "sum", &[nonzeros])
-    };
-    let inactive = build_call(module, "iszero", &[count]);
-    let zero = real(module, 0.0);
-    tensor::broadcast(module, "ifelse", &[inactive, zero, result])
 }

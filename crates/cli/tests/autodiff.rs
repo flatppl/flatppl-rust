@@ -164,7 +164,7 @@ fn autodiff_accepts_an_explicit_empty_selection() {
 
 #[cfg(feature = "stablehlo")]
 #[test]
-fn probability_scan_vjp_emits_a_guarded_reverse_loop_with_the_seed_abi() {
+fn probability_scan_vjp_emits_a_reverse_loop_with_the_seed_abi() {
     let model = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/probability_scan/masked.flatppl"
@@ -203,14 +203,8 @@ fn probability_scan_vjp_emits_a_guarded_reverse_loop_with_the_seed_abi() {
         ),
         "{signature}"
     );
-    assert!(
-        hlo.split("stablehlo.while").skip(1).any(|region| {
-            let body = region.split_once("} do {").unwrap().1;
-            let body = body.split_once("stablehlo.return").unwrap().0;
-            body.contains("stablehlo.compare EQ") && body.contains("stablehlo.select")
-        }),
-        "{hlo}"
-    );
+    // The forward scan and the reverse scan of the plain chain rule; no zero-cotangent guard.
+    assert!(hlo.matches("stablehlo.while").count() >= 2, "{hlo}");
 }
 
 #[test]

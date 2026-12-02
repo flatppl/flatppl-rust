@@ -78,7 +78,7 @@ pub(super) fn square_scan(
     callbacks::annotate_equivalent(module, offsets, &expected)?;
     let offsets = callbacks::lift_broadcast(module, inputs, offsets).unwrap_or(offsets);
     let initial = build_call(module, "abs2", &[initial]);
-    let variance = scan(module, initial, offsets, scale, false);
+    let variance = scan(module, initial, offsets, scale);
     let result = tensor::broadcast(module, "sqrt", &[variance]);
     callbacks::annotate_equivalent(module, result, &expected)
 }
@@ -214,17 +214,11 @@ pub(super) fn scan(
     initial: NodeId,
     sequence: NodeId,
     scale: NodeId,
-    guarded: bool,
 ) -> NodeId {
     let formals = ["state", "offset", "scale"].map(|name| placeholder(module, name));
     let [state, offset, coefficient] =
         formals.map(|(_, reference)| module.alloc(Node::Ref(reference)));
     let weight = build_call(module, "mul", &[state, coefficient]);
-    let weight = if guarded {
-        tensor::zero_when_masked(module, state, weight, false)
-    } else {
-        weight
-    };
     let body = build_call(module, "add", &[weight, offset]);
     let step = function_of(module, body, &formals);
     build_call(module, "scan", &[step, initial, sequence, scale])
@@ -337,7 +331,7 @@ pub(super) fn residual_projection(
     let drive = tensor::broadcast(module, "add", &[location, lagged_part]);
     let offsets = build_call(module, "sub", &[items, drive]);
     let neg_weight = build_call(module, "neg", &[residual_weight]);
-    let errors = scan(module, first_residual, offsets, neg_weight, false);
+    let errors = scan(module, first_residual, offsets, neg_weight);
     let lagged_errors = self::lag(module, first_residual, errors, length);
     let residual_part = tensor::broadcast(module, "mul", &[residual_weight, lagged_errors]);
     let prediction = build_call(module, "add", &[drive, residual_part]);

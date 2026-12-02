@@ -143,36 +143,6 @@ pub(super) fn product(
     })
 }
 
-pub(super) fn mask(
-    emitter: &mut Emitter,
-    step: &Step<'_>,
-    slot: usize,
-    bar: NodeId,
-    derivative: NodeId,
-) -> Option<NodeId> {
-    let array = !tensor::real_shape(&emitter.module, step.args[slot])?.is_empty();
-    let m = &mut emitter.module;
-    let inactive = if step.op == "real condition number" {
-        build_call(m, "iszero", &[bar])
-    } else if step.op == "real svd" {
-        let mut zero = m.alloc(Node::Lit(Scalar::Bool(true)));
-        for name in ["U", "S", "V"] {
-            let symbol = m.intern(name);
-            let component = record::project(m, bar, symbol);
-            let component = tensor::broadcast(m, "iszero", &[component]);
-            let component = build_call(m, "lall", &[component]);
-            zero = build_call(m, "land", &[zero, component]);
-        }
-        zero
-    } else {
-        let zero = tensor::broadcast(m, "iszero", &[bar]);
-        build_call(m, "lall", &[zero])
-    };
-    let zero = real(m, 0.0);
-    let call = if array { tensor::broadcast } else { build_call };
-    Some(call(m, "ifelse", &[inactive, zero, derivative]))
-}
-
 struct Graph<'a> {
     module: &'a mut Module,
     namespace: flatppl_core::RefNs,

@@ -3,7 +3,7 @@
 use flatppl_core::graph::{build_call, expect_builtin_call};
 use flatppl_core::{Call, CallHead, Dim, Inputs, Ref, RefNs};
 
-use crate::contract::{aggregate, axis_name, checked_axes, cotangent_product, indexed};
+use crate::contract::{aggregate, axis_name, checked_axes, indexed};
 use crate::{
     Emitter, Error, HashMap, HashSet, Key, Module, Node, NodeId, Plan, Step, Symbol,
     forward_values, real, rules::Rules, tensor,
@@ -132,7 +132,6 @@ impl<'a> Scope<'a> {
         rules: &Rules<'a>,
         slot: usize,
         bar: NodeId,
-        masked: bool,
     ) -> Result<NodeId, Error> {
         let site = &self.sites[slot];
         let local = self.plan.query.key(self.plan.module, site.local)?;
@@ -144,7 +143,7 @@ impl<'a> Scope<'a> {
         let partial = self.weighted(emitter, partial);
         let m = &mut emitter.module;
         let bar = indexed(m, bar, &self.output_axes);
-        let derivative = cotangent_product(m, bar, partial, masked);
+        let derivative = build_call(m, "mul", &[bar, partial]);
         let anchor = self.anchor_axes(emitter, derivative)?;
         let m = &mut emitter.module;
         let sum = m.intern("sum");

@@ -1007,6 +1007,26 @@ impl Catalogue {
         }
     }
 
+    /// The fixed scalar support of a distribution, including standard modules:
+    /// `Gamma` → `NonNegReals`, `Beta` → `UnitInterval`. `None` for a vector,
+    /// matrix, structural or unknown support and for a name that is no distribution.
+    pub fn distribution_scalar_support(&self, name: &str) -> Option<ParamSet> {
+        let Some(Sig::Distribution { support, .. }) = self.distribution(name) else {
+            return None;
+        };
+        Some(match support {
+            SupportTag::Reals => ParamSet::Reals,
+            SupportTag::PosReals => ParamSet::PosReals,
+            SupportTag::NonNegReals => ParamSet::NonNegReals,
+            SupportTag::UnitInterval => ParamSet::UnitInterval,
+            SupportTag::Integers => ParamSet::Integers,
+            SupportTag::PosIntegers => ParamSet::PosIntegers,
+            SupportTag::NonNegIntegers => ParamSet::NonNegIntegers,
+            SupportTag::Booleans => ParamSet::Booleans,
+            _ => return None,
+        })
+    }
+
     /// The value set of every real result of base function `name`, when its row
     /// states one tighter than the result type: `exp` → `PosReals`. `None` for a
     /// natural or complex result set and for a name that is no base function.

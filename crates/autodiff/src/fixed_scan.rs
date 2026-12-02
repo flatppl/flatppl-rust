@@ -9,7 +9,7 @@ use flatppl_core::{
 
 use crate::{
     Emitter, Error, Key, Mode, Plan, Query, REAL, Step, callbacks, combine_contributions,
-    forward_values, recurrence, reverse_values_with_mask, rules, tensor,
+    forward_values, recurrence, reverse_values, rules, tensor,
 };
 
 pub(super) const OP: &str = "fixed record scan projection";
@@ -105,7 +105,6 @@ impl Projection {
         &self,
         emitter: &mut Emitter,
         bar: NodeId,
-        masked: bool,
     ) -> Result<Vec<NodeId>, Error> {
         let state_zero = emitter.zero_like(self.initial)?;
         let primal_scan = emitter.primal(self.scan);
@@ -164,10 +163,7 @@ impl Projection {
             &[state, time],
             &args,
             &[carry, tick, context],
-            Product::Reverse {
-                seed: incoming,
-                masked,
-            },
+            Product::Reverse { seed: incoming },
         )?;
         let m = &mut emitter.module;
         let mut params = Vec::new();
@@ -378,16 +374,8 @@ impl Projection {
                     None => inner.zero_like(body)?,
                 }]
             }
-            Product::Reverse { seed, masked } => {
-                let mut result = reverse_values_with_mask(
-                    &mut inner,
-                    &plan,
-                    &rules,
-                    &[root],
-                    &[seed],
-                    mode,
-                    masked,
-                )?;
+            Product::Reverse { seed } => {
+                let mut result = reverse_values(&mut inner, &plan, &rules, &[root], &[seed], mode)?;
                 query
                     .wrt
                     .iter()
@@ -458,7 +446,7 @@ impl Projection {
 
 enum Product<'a> {
     Forward(&'a [NodeId]),
-    Reverse { seed: NodeId, masked: bool },
+    Reverse { seed: NodeId },
 }
 
 struct Fields {

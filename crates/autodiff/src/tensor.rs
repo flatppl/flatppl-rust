@@ -131,19 +131,6 @@ pub(super) fn boolean_shape(module: &Module, node: NodeId) -> bool {
     }
 }
 
-pub(super) fn zero_when_masked(
-    module: &mut Module,
-    bar: NodeId,
-    contribution: NodeId,
-    pointwise: bool,
-) -> NodeId {
-    // Select the result so an inactive lane cannot turn 0 * NaN into NaN.
-    let zero = real(module, 0.0);
-    let call = if pointwise { broadcast } else { build_call };
-    let inactive = call(module, "iszero", &[bar]);
-    call(module, "ifelse", &[inactive, zero, contribution])
-}
-
 /// Read the shaped cotangent in the original flat traversal order.
 pub(super) fn array_pullback(
     emitter: &mut Emitter,
@@ -956,7 +943,6 @@ pub(super) fn logsumexp(
     let total = build_call(m, "sum", &[weights]);
     let weights = broadcast(m, "divide", &[weights, total]);
     let term = broadcast(m, "mul", &[weights, bar]);
-    let term = zero_when_masked(m, bar, term, true);
     Some(if forward {
         build_call(m, "sum", &[term])
     } else {

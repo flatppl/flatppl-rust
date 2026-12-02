@@ -308,64 +308,6 @@ pub(super) fn complex_pushforward(op: &str) -> bool {
         )
 }
 
-// The output and operand can have different scalar kinds and therefore
-// different kinds of cotangent. Select real components before rejoining.
-pub(super) fn zero_when_masked_complex(
-    module: &mut Module,
-    bar: NodeId,
-    contribution: NodeId,
-    complex_bar: bool,
-    complex_operand: bool,
-) -> NodeId {
-    let inactive = if complex_bar {
-        let re = build_call(module, "real", &[bar]);
-        let im = build_call(module, "imag", &[bar]);
-        let re_zero = build_call(module, "iszero", &[re]);
-        let im_zero = build_call(module, "iszero", &[im]);
-        build_call(module, "land", &[re_zero, im_zero])
-    } else {
-        build_call(module, "iszero", &[bar])
-    };
-    let zero = real(module, 0.0);
-    if complex_operand {
-        let re = build_call(module, "real", &[contribution]);
-        let im = build_call(module, "imag", &[contribution]);
-        let re = build_call(module, "ifelse", &[inactive, zero, re]);
-        let im = build_call(module, "ifelse", &[inactive, zero, im]);
-        build_call(module, "complex", &[re, im])
-    } else {
-        build_call(module, "ifelse", &[inactive, zero, contribution])
-    }
-}
-
-pub(super) fn requires_unmasked(op: &str) -> bool {
-    matches!(
-        op,
-        "inv" | "logabsdet" | "linsolve" | "lower_cholesky" | "matrix exponential"
-    )
-}
-
-pub(super) fn scalar_reduction(op: &str) -> bool {
-    matches!(
-        op,
-        "polynomial"
-            | "quantile"
-            | "median"
-            | "bernstein"
-            | "stepwise"
-            | "l2norm"
-            | "l1norm"
-            | "linfnorm"
-            | "prod"
-            | "var"
-            | "std"
-            | "maximum"
-            | "minimum"
-            | "trace"
-            | "det"
-    )
-}
-
 fn coefficient_count(emitter: &Emitter, coefficients: NodeId, x: NodeId) -> Option<i64> {
     match tensor::numeric_shape(&emitter.module, coefficients)? {
         [Dim::Static(n)] if tensor::real_shape(&emitter.module, x) == Some(&[]) => {

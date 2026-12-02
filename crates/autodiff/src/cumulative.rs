@@ -8,7 +8,6 @@ pub(super) fn product(
     input: NodeId,
     seed: NodeId,
     forward: bool,
-    masked: bool,
 ) -> Option<NodeId> {
     let &[Dim::Static(length)] = tensor::real_shape(&emitter.module, input)? else {
         return None;
@@ -41,14 +40,6 @@ pub(super) fn product(
         let m = &mut emitter.module;
         let direct = tensor::broadcast(m, "mul", &[derivative, shifted]);
         let indirect = tensor::broadcast(m, "mul", &[derivative, primal]);
-        let (direct, indirect) = if masked {
-            (
-                tensor::zero_when_masked(m, derivative, direct, true),
-                tensor::zero_when_masked(m, derivative, indirect, true),
-            )
-        } else {
-            (direct, indirect)
-        };
         // Transpose the left-padding shift by discarding the leading seed
         // cells and appending zeros at the high end.
         let indirect = shift(m, indirect, length, stride, 0.0, true);
