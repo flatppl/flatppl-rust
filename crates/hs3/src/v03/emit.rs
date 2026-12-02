@@ -599,6 +599,9 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
         lower.b.bind(&flat_name(n), val);
     }
     for (n, axes) in &doc.domains {
+        if axes.is_empty() {
+            continue;
+        }
         let vals = axes
             .iter()
             .map(|(n, axis)| (flat_name(n), domain_set(&mut lower.b, Some(axis))))
@@ -608,6 +611,9 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
         lower.b.bind(&flat_name(n), dom);
     }
     for (n, point) in &doc.points {
+        if point.is_empty() {
+            continue;
+        }
         let mut vals = Vec::new();
         for (k, (v, c)) in point {
             let val = lower.literal(v)?;
@@ -646,24 +652,24 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
                 first = false;
             }
             let analysis = if let Some(prior) = a["prior"].as_str() {
+                let free: Axes = doc
+                    .parameters(l)?
+                    .into_iter()
+                    .filter(|n| !ctx.fixed.contains_key(n))
+                    .map(|n| {
+                        let axis = ctx.axes.get(&n).cloned().unwrap_or(Axis::Continuous {
+                            lo: None,
+                            hi: None,
+                            bins: None,
+                            edges: vec![],
+                        });
+                        (n, axis)
+                    })
+                    .collect();
+                let p = view.public_law(doc.dist(prior)?, &free)?;
                 if l["data"].is_null() {
-                    scored
+                    view.b.call("tuple", &[scored, p])
                 } else {
-                    let free: Axes = doc
-                        .parameters(l)?
-                        .into_iter()
-                        .filter(|n| !ctx.fixed.contains_key(n))
-                        .map(|n| {
-                            let axis = ctx.axes.get(&n).cloned().unwrap_or(Axis::Continuous {
-                                lo: None,
-                                hi: None,
-                                bins: None,
-                                edges: vec![],
-                            });
-                            (n, axis)
-                        })
-                        .collect();
-                    let p = view.public_law(doc.dist(prior)?, &free)?;
                     view.b.call("bayesupdate", &[scored, p])
                 }
             } else {

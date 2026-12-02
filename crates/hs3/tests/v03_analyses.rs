@@ -2,6 +2,24 @@ use flatppl_hs3::{Hs3Mode, check_hs3, read_hs3_with};
 use flatppl_syntax::{Syntax, print_with};
 use serde_json::{Value, json};
 
+#[test]
+fn empty_selections_do_not_create_empty_flatppl_constructors() {
+    let doc = json!({
+        "metadata":{"hs3_version":"0.3"},
+        "domains":[{"name":"no_params","type":"product_domain","axes":[]}],
+        "parameter_points":[{"name":"empty_point","parameters":[]}],
+        "distributions":[{"name":"g","type":"gaussian_dist","x":"x","mean":0,"sigma":1}],
+        "likelihoods":[{"name":"L","distributions":["g"],"data":[0]}],
+        "analyses":[{"name":"A","likelihood":"L","domains":["no_params"],"init":"empty_point"}]
+    });
+    let m = read_hs3_with(&doc.to_string(), Hs3Mode::Strict)
+        .unwrap()
+        .module;
+    let text = print_with(&m, Syntax::Minimal);
+    assert!(text.contains("likelihoodof("));
+    assert!(!text.contains("cartprod()") && !text.contains("record()"));
+}
+
 fn two_analyses() -> Value {
     json!({
         "metadata": {"hs3_version":"0.3"},

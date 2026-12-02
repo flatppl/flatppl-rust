@@ -18,6 +18,8 @@ The likelihood retains its HS3 name. Evaluate it at a record of free parameters,
 
 A likelihood with `data: null` groups the model measures and auxiliary scores for later use. An analysis with an explicit prior and observed data also exposes its posterior. When several analyses select one likelihood, each analysis exposes its own view. The likelihood name denotes the first listed analysis's likelihood. Conflicting analysis names receive a numeric suffix.
 
+A pure-model analysis with a prior exposes the pair `(model, prior)`. Empty domains and parameter points declare no parameters and generate no preset binding.
+
 HistFactory predictions use the modifier parameters in the document. Constraint densities enter exactly where the likelihood lists them. Weighted event datasets retain their exponents. An extended event dataset contributes one total-count term, including for a present empty dataset.
 
 Categorical axes support selection keys and histogram bins. A free parameter over string labels requires a finite categorical set in FlatPPL and produces a conversion error. Provisional data uncertainties also produce a conversion error because HS3 leaves their likelihood undefined. Numerical normalization of a general density requires an executor with integration support.

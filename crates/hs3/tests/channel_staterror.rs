@@ -13,6 +13,7 @@
 fn document(modifier_constraint: &str, channel_block: &str) -> String {
     format!(
         r#"{{
+  "metadata": {{"hs3_version":"0.2"}},
   "distributions": [
     {{ "name": "ch_model", "type": "histfactory_dist",
       "axes": [{{ "name": "obs", "edges": [0.0, 1.0, 2.0] }}],
