@@ -398,6 +398,9 @@ pub(crate) enum MassTag {
 pub(crate) enum ParamSig {
     Scalar(ScalarTag),
     Vector(ScalarTag),
+    /// An array of any rank of this element kind: §07's "real arrays". A table also
+    /// fits: a reduction over a table reduces each column.
+    Array(ScalarTag),
     VectorOrMatrix,
     Matrix,
     Callable,
@@ -590,6 +593,7 @@ pub(crate) enum ParamShape {
     Vector,
     Matrix,
     VectorOrMatrix,
+    Array,
 }
 
 impl ParamShape {
@@ -599,6 +603,7 @@ impl ParamShape {
             ParamShape::Vector => "a vector",
             ParamShape::Matrix => "a matrix",
             ParamShape::VectorOrMatrix => "a vector or matrix",
+            ParamShape::Array => "an array",
         }
     }
 }
@@ -622,6 +627,7 @@ pub(crate) fn sig_param_shapes(sig: &Sig, count: usize) -> Vec<Option<ParamShape
         match p {
             ParamSig::Scalar(_) => Some(ParamShape::Scalar),
             ParamSig::Vector(_) => Some(ParamShape::Vector),
+            ParamSig::Array(_) => Some(ParamShape::Array),
             ParamSig::Matrix => Some(ParamShape::Matrix),
             ParamSig::VectorOrMatrix => Some(ParamShape::VectorOrMatrix),
             ParamSig::Optional(inner) | ParamSig::Variadic(inner) => of(inner),
@@ -711,7 +717,9 @@ pub(crate) fn sig_param_integral(sig: &Sig, count: usize) -> Vec<Option<ScalarTa
 pub(crate) fn sig_param_excludes_complex(sig: &Sig, index: usize) -> bool {
     fn real(p: &ParamSig) -> bool {
         match p {
-            ParamSig::Scalar(ScalarTag::Real) | ParamSig::Vector(ScalarTag::Real) => true,
+            ParamSig::Scalar(ScalarTag::Real)
+            | ParamSig::Vector(ScalarTag::Real)
+            | ParamSig::Array(ScalarTag::Real) => true,
             ParamSig::Optional(inner) | ParamSig::Variadic(inner) => real(inner),
             _ => false,
         }

@@ -10187,6 +10187,9 @@ fn shape_mismatch(shape: ParamShape, ty: &Type) -> Option<String> {
         Type::Deferred | Type::Any | Type::Var(_) | Type::Failed(_) => return None,
         Type::Scalar(_) if shape == ParamShape::Scalar => return None,
         Type::Scalar(_) => "a scalar",
+        Type::Array { elem, .. } if shape == ParamShape::Array && numeric(elem) => return None,
+        // A reduction over a table reduces each column (a record of per-column results).
+        Type::Table { .. } if shape == ParamShape::Array => return None,
         Type::Array { shape: dims, elem } => match (dims.len(), numeric(elem)) {
             (1, true) if matches!(shape, ParamShape::Vector | ParamShape::VectorOrMatrix) => {
                 return None;
@@ -10203,8 +10206,10 @@ fn shape_mismatch(shape: ParamShape, ty: &Type) -> Option<String> {
         // §03 "Arrays": "The term vector will represent both non-transposed vectors
         // (one-dimensional arrays) and transposed vectors".
         Type::TVector { elem, .. }
-            if matches!(shape, ParamShape::Vector | ParamShape::VectorOrMatrix)
-                && numeric(elem) =>
+            if matches!(
+                shape,
+                ParamShape::Vector | ParamShape::VectorOrMatrix | ParamShape::Array
+            ) && numeric(elem) =>
         {
             return None;
         }
