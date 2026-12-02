@@ -28,6 +28,13 @@ impl StdModule {
 }
 
 impl MemberId {
+    /// The distribution member spelled `name`. Distribution names are unique
+    /// across the modules (the build script checks it), so a bare kernel tag such
+    /// as `ContinuedPoisson` names one member.
+    pub fn distribution_named(name: &str) -> Option<Self> {
+        MemberId::all().find(|m| m.is_distribution() && m.member() == name)
+    }
+
     /// The member `member` of module `module` at `version`, if the catalogue has it.
     pub fn from_names(module: &str, version: &str, member: &str) -> Option<Self> {
         let module = StdModule::from_names(module, version)?;

@@ -192,7 +192,7 @@ impl Emitter<'_> {
                     let [yields, row, all] = self.call_args(cell, "get")? else {
                         return None;
                     };
-                    if !matches!(self.node(*all), Node::Const(sym) if self.resolve(*sym) == "all") {
+                    if self.const_ref(*all) != Some(ConstRef::Builtin(BuiltinId::All)) {
                         return None;
                     }
                     let yields = self.resolve_ref_one(*yields);

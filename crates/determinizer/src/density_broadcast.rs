@@ -8,8 +8,15 @@ pub(crate) fn query_head(m: &Module, id: NodeId) -> Option<Symbol> {
     let call = expect_builtin_call(m, id, "broadcast")?;
     let (head, _) = resolve_ref_chain(m, *call.args.first()?);
     match m.node(head) {
-        Node::Const(head) if matches!(m.resolve(*head), "logdensityof" | "densityof") => {
-            Some(*head)
+        Node::Const(name)
+            if matches!(
+                m.const_ref(head),
+                Some(ConstRef::Builtin(
+                    BuiltinId::Logdensityof | BuiltinId::Densityof
+                ))
+            ) =>
+        {
+            Some(*name)
         }
         _ => None,
     }
@@ -682,6 +689,7 @@ fn bind_call(
 ) -> Result<BoundCall, RefuseError> {
     let ctor = match head {
         CallHead::Builtin(op) => Some(m.intern(op.name())),
+        CallHead::Member(member) => Some(m.intern(member.member())),
         CallHead::Unresolved(op) => Some(op),
         CallHead::User(node) => std_module_ctor_sym(m, node),
     };

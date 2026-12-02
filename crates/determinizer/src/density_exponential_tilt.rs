@@ -706,18 +706,22 @@ fn unit_reference(m: &Module, reference: NodeId, base: NodeId, family: &str, vec
         };
         let [set, n] = *power.args else { return false };
         let set = resolve_ref_chain(m, set).0;
-        let expected = if discrete { "nonnegintegers" } else { "reals" };
-        return matches!(m.node(set), Node::Const(sym) if m.resolve(*sym) == expected)
+        let expected = if discrete {
+            BuiltinId::Nonnegintegers
+        } else {
+            BuiltinId::Reals
+        };
+        return m.const_ref(set) == Some(ConstRef::Builtin(expected))
             && static_real(m, n).map(|n| n as usize) == iid_static_size(m, base);
     }
-    let Node::Const(set) = m.node(support) else {
+    let Some(ConstRef::Builtin(set)) = m.const_ref(support) else {
         return false;
     };
-    match m.resolve(*set) {
-        "reals" => !discrete,
-        "nonnegreals" => matches!(family, "Gamma" | "Exponential" | "ChiSquared"),
-        "integers" | "nonnegintegers" => discrete,
-        "booleans" => family == "Bernoulli",
+    match set {
+        BuiltinId::Reals => !discrete,
+        BuiltinId::Nonnegreals => matches!(family, "Gamma" | "Exponential" | "ChiSquared"),
+        BuiltinId::Integers | BuiltinId::Nonnegintegers => discrete,
+        BuiltinId::Booleans => family == "Bernoulli",
         _ => false,
     }
 }
@@ -862,7 +866,7 @@ fn vector_coefficient(m: &Module, node: NodeId, input: Ref) -> Option<NodeId> {
     let [op, left, right] = *product.args else {
         return None;
     };
-    if !matches!(m.node(op), Node::Const(sym) if m.resolve(*sym) == "mul") {
+    if m.const_ref(op) != Some(ConstRef::Builtin(BuiltinId::Mul)) {
         return None;
     }
     if is_input(left) && !depends(m, right, input, &mut Vec::new()) {

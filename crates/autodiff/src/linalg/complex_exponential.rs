@@ -50,7 +50,7 @@ pub(crate) fn matexp_projection(
         let [head, re, im] = *call.args.as_ref() else {
             return None;
         };
-        if !matches!(m.node(head), Node::Const(name) if m.resolve(*name) == "complex") {
+        if m.const_ref(head) != Some(ConstRef::Builtin(BuiltinId::Complex)) {
             return None;
         }
         [re, im]

@@ -594,6 +594,7 @@ impl Module {
                     }
                     match (x.head, y.head) {
                         (CallHead::Builtin(p), CallHead::Builtin(q)) if p == q => {}
+                        (CallHead::Member(p), CallHead::Member(q)) if p == q => {}
                         (CallHead::Unresolved(p), CallHead::Unresolved(q)) if p == q => {}
                         (CallHead::User(p), CallHead::User(q)) => pending.push((p, q)),
                         _ => return false,
@@ -676,6 +677,20 @@ impl Module {
     }
     pub fn set_auto_inputs(&mut self, id: NodeId, entries: Box<[(Symbol, Ref)]>) {
         self.auto_inputs.insert(id, entries);
+    }
+
+    /// What the bare value name `name` of a `Node::Const` denotes.
+    pub fn const_of(&self, name: Symbol) -> Option<crate::ConstRef> {
+        crate::ConstRef::from_name(self.resolve(name))
+    }
+
+    /// What the bare value name at `id` denotes. `None` for a node that is not a
+    /// `Node::Const`, or for a name that resolves to nothing (inference reports it).
+    pub fn const_ref(&self, id: NodeId) -> Option<crate::ConstRef> {
+        match self.node(id) {
+            Node::Const(name) => crate::ConstRef::from_name(self.resolve(*name)),
+            _ => None,
+        }
     }
 
     /// The compiled-in standard-module member the reference `id` resolves to.

@@ -28,6 +28,7 @@
 use std::{cmp::Ordering, collections::HashSet};
 
 use flatppl_core::query::promoted_input_names;
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Dim, Node, NodeId, Phase, RefNs, Scalar, ScalarType, Symbol, Type,
 };
@@ -705,7 +706,9 @@ impl Filter<'_, '_, '_> {
         match self.inf.module.node(node) {
             Node::Lit(Scalar::Int(n)) => exact_filter_int(*n),
             Node::Lit(Scalar::Real(x)) => Some(FixedValue::Real(*x)),
-            Node::Const(name) if self.inf.module.resolve(*name) == "inf" => {
+            Node::Const(name)
+                if self.inf.module.const_of(*name) == Some(ConstRef::Builtin(BuiltinId::Inf)) =>
+            {
                 Some(FixedValue::Real(f64::INFINITY))
             }
 

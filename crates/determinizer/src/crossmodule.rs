@@ -550,6 +550,7 @@ fn graft_node(
         Node::Call(c) => {
             let head = match c.head {
                 CallHead::Builtin(id) => CallHead::Builtin(id),
+                CallHead::Member(member) => CallHead::Member(member),
                 CallHead::Unresolved(s) => CallHead::Unresolved(host.intern(src.resolve(s))),
                 CallHead::User(callee) => CallHead::User(graft_node(host, src, callee, ctx)?),
             };

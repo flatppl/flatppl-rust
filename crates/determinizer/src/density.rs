@@ -143,6 +143,7 @@ pub(crate) use flatppl_core::graph::{
     resolve_ref, resolve_ref_one,
 };
 use flatppl_core::ty::{VariateKind, variate_kind};
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 pub(crate) use flatppl_infer::constructors::{split_kernel_constructor, std_module_ctor_sym};
 
 use crate::crossmodule::GraftState;
@@ -3139,9 +3140,9 @@ fn split_support_gate(
     let [cond, inside, outside] = c.args[..] else {
         return (None, density, v);
     };
-    let is_neg_inf = expect_builtin_call(m, outside, "neg").is_some_and(|n| {
-        matches!(n.args[..], [x] if matches!(m.node(x), Node::Const(s) if m.resolve(*s) == "inf"))
-    });
+    let is_neg_inf = expect_builtin_call(m, outside, "neg").is_some_and(
+        |n| matches!(n.args[..], [x] if m.const_ref(x) == Some(ConstRef::Builtin(BuiltinId::Inf))),
+    );
     if !is_neg_inf {
         return (None, density, v);
     }
@@ -4586,7 +4587,7 @@ fn references_ref(m: &Module, node: NodeId, target: Ref) -> bool {
 
 /// True iff `node` is the `Normal` kernel constant (a lowered `builtin_logdensityof`'s arg 0).
 fn is_normal_const(m: &Module, node: NodeId) -> bool {
-    matches!(m.node(node), Node::Const(sym) if m.resolve(*sym) == "Normal")
+    m.const_ref(node) == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::Normal)))
 }
 
 /// The value of the `name` keyword argument in a constructor's kwargs, if present.
@@ -4796,7 +4797,9 @@ const ATOMLESS_REAL_LEAVES: &[&str] = &[
 fn is_atomless_scalar_leaf(m: &Module, node: NodeId) -> bool {
     let name = match m.node(node) {
         Node::Call(c) => match c.head {
-            CallHead::Builtin(_) | CallHead::Unresolved(_) => c.head.bare_name(m),
+            CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_) => {
+                c.head.bare_name(m)
+            }
             CallHead::User(callee) => std_module_ctor_sym(m, callee).map(|sym| m.resolve(sym)),
         },
         _ => None,
@@ -4838,7 +4841,7 @@ fn kernel_and_input(m: &mut Module, ctor: NodeId) -> Result<(NodeId, NodeId), Re
 // The standard Student-t CDF is exact at its centre and at infinite endpoints
 // for every valid degree of freedom.
 fn student_t_endpoint_cdf(m: &Module, kernel: NodeId, input: NodeId, x: NodeId) -> Option<f64> {
-    if !matches!(m.node(kernel), Node::Const(sym) if m.resolve(*sym) == "StudentT")
+    if m.const_ref(kernel) != Some(ConstRef::Builtin(BuiltinId::Dist(DistId::StudentT)))
         || static_real(m, find_field(m, input, "nu")?).is_some_and(|nu| nu <= 0.0 || nu.is_nan())
     {
         return None;
@@ -5930,9 +5933,9 @@ fn recognize_get_projection(m: &Module, f: NodeId) -> Option<GetProjection> {
             subset: false,
         }),
         // The `all` / `only` axis keywords (§07 `get`) parse to a `%const`.
-        Node::Const(s) => match m.resolve(*s) {
-            "all" => unsupported("the `all` axis keyword"),
-            "only" => unsupported("the `only` axis keyword"),
+        Node::Const(_) => match m.const_ref(sel) {
+            Some(ConstRef::Builtin(BuiltinId::All)) => unsupported("the `all` axis keyword"),
+            Some(ConstRef::Builtin(BuiltinId::Only)) => unsupported("the `only` axis keyword"),
             _ => unsupported("a non-literal selector"),
         },
         // A `vector(...)` that is neither all-strings nor all-integers (mixed
@@ -7581,8 +7584,7 @@ fn bin_mass(
     // The bin's overlap with an `interval(a, b)`, or the whole bin over `reals`.
     let overlap = |m: &mut Module, set: NodeId| -> Option<(NodeId, Option<(NodeId, NodeId)>)> {
         let (set, _) = resolve_ref_chain(m, set);
-        let (lo, hi, bounds) = if matches!(m.node(set), Node::Const(s) if m.resolve(*s) == "reals")
-        {
+        let (lo, hi, bounds) = if m.const_ref(set) == Some(ConstRef::Builtin(BuiltinId::Reals)) {
             (lo, hi, None)
         } else {
             let c = expect_builtin_call(m, set, "interval").filter(|c| c.args.len() == 2)?;
@@ -7713,7 +7715,7 @@ fn normalized_bin_mass(
         };
         let support = named_or_positional(m, call, "support")?;
         let support = resolve_ref_chain(m, support).0;
-        if !matches!(m.node(support), Node::Const(s) if m.resolve(*s) == "reals") {
+        if m.const_ref(support) != Some(ConstRef::Builtin(BuiltinId::Reals)) {
             let interval = expect_builtin_call(m, support, "interval")?;
             let [a, b] = *interval.args else { return None };
             if builtin_name(m, base) == Some("Uniform") {
@@ -8068,7 +8070,8 @@ fn recognize_polynomial_over_interval(
         let support = named_or_positional(m, c, "support")?;
         let (support, _) = resolve_ref_chain(m, support);
         match m.node(support) {
-            Node::Const(sym) if m.resolve(*sym) == "reals" => {}
+            Node::Const(_) if m.const_ref(support) == Some(ConstRef::Builtin(BuiltinId::Reals)) => {
+            }
             _ => {
                 let interval = expect_builtin_call(m, support, "interval")?;
                 let [lo, hi] = *interval.args else {
@@ -8137,7 +8140,9 @@ pub(crate) fn static_real(m: &Module, id: NodeId) -> Option<f64> {
             }
             Node::Lit(Scalar::Real(x)) => return Some(sign * x),
             Node::Lit(Scalar::Int(i)) => return Some(sign * *i as f64),
-            Node::Const(sym) if m.resolve(*sym) == "inf" => return Some(sign * f64::INFINITY),
+            Node::Const(_) if m.const_ref(node) == Some(ConstRef::Builtin(BuiltinId::Inf)) => {
+                return Some(sign * f64::INFINITY);
+            }
             Node::Call(c)
                 if matches!(c.head, CallHead::Builtin(sym) if m.resolve(sym) == "neg")
                     && c.args.len() == 1 =>

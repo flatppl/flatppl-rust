@@ -34,10 +34,10 @@ use flatppl_core::{
 use crate::Dtype;
 use crate::mlir::{ElemKind, Lowered, MlirTy, Value};
 use crate::refuse::EmitError;
-use flatppl_core::MemberId;
 use flatppl_core::member::members::{
     ExtLinearAlgebra as La, PyhfHelpers, SpecialFunctions as Sf, Splines,
 };
+use flatppl_core::{BuiltinId, ConstRef, DistId, MemberId};
 
 #[path = "affine_scan.rs"]
 mod affine_scan;
@@ -4869,6 +4869,11 @@ impl<'m> Emitter<'m> {
         self.m.node(id)
     }
 
+    /// What the bare value name at `id` denotes (see [`Module::const_ref`]).
+    pub(crate) fn const_ref(&self, id: NodeId) -> Option<flatppl_core::ConstRef> {
+        self.m.const_ref(id)
+    }
+
     /// The compiled-in standard-module member a callee names (see
     /// [`flatppl_core::graph::callee_member`]).
     pub(crate) fn member(&self, callee: NodeId) -> Option<MemberId> {
@@ -5175,9 +5180,16 @@ impl<'m> Emitter<'m> {
         if matches!(fname.as_str(), "get" | "get0") && rest.len() >= 2 {
             // Index each collection cell, including a vector held in a singleton
             // wrapper. `all` and `only` are multi-axis selector markers.
-            let operands: Vec<_> = rest.iter().copied().filter(|&node| {
-                !matches!(self.m.node(node), Node::Const(s) if matches!(self.m.resolve(*s), "all" | "only"))
-            }).collect();
+            let operands: Vec<_> = rest
+                .iter()
+                .copied()
+                .filter(|&node| {
+                    !matches!(
+                        self.m.const_ref(node),
+                        Some(ConstRef::Builtin(BuiltinId::All | BuiltinId::Only))
+                    )
+                })
+                .collect();
             self.lower_broadcast_cells(id, &operands, |e, _| {
                 crate::ops::lower_builtin(e, id, &fname, rest)
             })
@@ -5443,7 +5455,7 @@ impl<'m> Emitter<'m> {
             Node::Hole => Err(EmitError::at(id, "bare hole has no tensor form")),
             Node::Axis(_) => Err(EmitError::at(id, "axis label has no tensor form")),
             Node::Call(call) => match call.head {
-                head @ (CallHead::Builtin(_) | CallHead::Unresolved(_)) => {
+                head @ (CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)) => {
                     let name = head.bare_name(m).unwrap_or_default().to_string();
                     // The registry gate: `builtin_logdensityof`/`builtin_sample`
                     // dispatch to the distribution registry (`crate::registry`),

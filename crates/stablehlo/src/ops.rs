@@ -53,6 +53,7 @@
 //! primitives, still unimplemented until a later task adds a matching
 //! registry gate for it).
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, Dim, Node, NodeId, Scalar, Symbol, Type};
 
 use crate::emitter::{Axes, Emitter, IntegralKind, elem_rank};
@@ -3034,8 +3035,10 @@ fn lower_get(e: &mut Emitter, id: NodeId, args: &[NodeId], base: i64) -> Result<
     if let Ok(selector) = literal_index(e, id, index) {
         return lower_get_literal(e, id, container, selector, base);
     }
-    let axis_keyword =
-        matches!(e.node(index), Node::Const(name) if matches!(e.resolve(*name), "all" | "only"));
+    let axis_keyword = matches!(
+        e.const_ref(index),
+        Some(ConstRef::Builtin(BuiltinId::All | BuiltinId::Only))
+    );
     if matches!(e.type_of(container), Some(Type::Array { shape, .. }) if shape.len() > 1 || axis_keyword)
     {
         return crate::indexing::lower_multi_axis(e, id, args, base);
@@ -3693,15 +3696,15 @@ fn classify_elem_set(e: &Emitter, id: NodeId, set_id: NodeId) -> Result<ElemSet,
         )
     };
     match e.node(set_id) {
-        Node::Const(sym) => match e.resolve(*sym) {
-            "reals" => Ok(ElemSet::Reals),
-            "complexes" => Ok(ElemSet::Complexes),
-            "posreals" => Ok(ElemSet::PosReals),
-            "nonnegreals" => Ok(ElemSet::NonNegReals),
-            "unitinterval" => Ok(ElemSet::UnitInterval),
-            "integers" => Ok(ElemSet::Integers),
-            "posintegers" => Ok(ElemSet::PosIntegers),
-            "nonnegintegers" => Ok(ElemSet::NonNegIntegers),
+        Node::Const(_) => match e.const_ref(set_id) {
+            Some(ConstRef::Builtin(BuiltinId::Reals)) => Ok(ElemSet::Reals),
+            Some(ConstRef::Builtin(BuiltinId::Complexes)) => Ok(ElemSet::Complexes),
+            Some(ConstRef::Builtin(BuiltinId::Posreals)) => Ok(ElemSet::PosReals),
+            Some(ConstRef::Builtin(BuiltinId::Nonnegreals)) => Ok(ElemSet::NonNegReals),
+            Some(ConstRef::Builtin(BuiltinId::Unitinterval)) => Ok(ElemSet::UnitInterval),
+            Some(ConstRef::Builtin(BuiltinId::Integers)) => Ok(ElemSet::Integers),
+            Some(ConstRef::Builtin(BuiltinId::Posintegers)) => Ok(ElemSet::PosIntegers),
+            Some(ConstRef::Builtin(BuiltinId::Nonnegintegers)) => Ok(ElemSet::NonNegIntegers),
             _ => Err(refuse()),
         },
         Node::Call(c) => match c.head {

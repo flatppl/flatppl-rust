@@ -108,6 +108,7 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
     };
     let head = match call.head {
         CallHead::Builtin(head) => head.name(),
+        CallHead::Member(member) => member.member(),
         CallHead::Unresolved(head) => module.resolve(head),
         // An applied kernel or callable yields the measure its body builds.
         CallHead::User(callee) => {

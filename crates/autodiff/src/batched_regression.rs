@@ -1,6 +1,7 @@
 //! Lift derivative templates over outer broadcast frames.
 
 use flatppl_core::graph::{build_call, expect_builtin_call, fold_add};
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{Dim, Module, Node, NodeId, Type};
 
 use crate::{Emitter, Error, Key, Mode, Query, Step, callbacks, contract, real, rules, tensor};
@@ -27,8 +28,8 @@ pub(super) fn rule(name: &str) -> Option<(&'static str, &'static [&'static str])
     })
 }
 
-fn is_const(module: &Module, id: NodeId, name: &str) -> bool {
-    matches!(module.node(id), Node::Const(symbol) if module.resolve(*symbol) == name)
+fn is_const(module: &Module, id: NodeId, op: BuiltinId) -> bool {
+    module.const_ref(id) == Some(ConstRef::Builtin(op))
 }
 
 pub(super) fn operands(
@@ -47,7 +48,7 @@ pub(super) fn operands(
         let [head, tag, params, observation] = *call.args else {
             return None;
         };
-        if !call.named.is_empty() || !is_const(module, head, "builtin_logdensityof") {
+        if !call.named.is_empty() || !is_const(module, head, BuiltinId::BuiltinLogdensityof) {
             return None;
         }
         let Key::Node(params) = query.key(module, params).ok()? else {
@@ -57,7 +58,7 @@ pub(super) fn operands(
         let [record] = *params.args else {
             return None;
         };
-        if !is_const(module, record, "record") {
+        if !is_const(module, record, BuiltinId::Record) {
             return None;
         }
         (

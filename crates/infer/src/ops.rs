@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Dim, Idx, Inputs, Mass, Node, NodeId, Phase, Ref, RefNs, Scalar, ScalarType,
     Symbol, Type, ValueSet, Variance,
@@ -3745,8 +3746,14 @@ fn get_array_type(
     let mut retained = Vec::new();
     for (dim, (node, ty, _)) in shape.iter().zip(selectors) {
         match inf.module.node(*node) {
-            Node::Const(name) if inf.module.resolve(*name) == "all" => retained.push(*dim),
-            Node::Const(name) if inf.module.resolve(*name) == "only" && *dim == Dim::Static(1) => {}
+            Node::Const(name)
+                if inf.module.const_of(*name) == Some(ConstRef::Builtin(BuiltinId::All)) =>
+            {
+                retained.push(*dim)
+            }
+            Node::Const(name)
+                if inf.module.const_of(*name) == Some(ConstRef::Builtin(BuiltinId::Only))
+                    && *dim == Dim::Static(1) => {}
             Node::Axis(_) | Node::Lit(Scalar::Int(_)) => {}
             _ => match ty {
                 Type::Scalar(ScalarType::Integer) => {}
@@ -3949,13 +3956,18 @@ fn set_element_type_at(
     *budget -= 1;
     let module = &*inf.module;
     match module.node(node) {
-        Node::Const(sym) => match module.resolve(*sym) {
-            "reals" | "posreals" | "nonnegreals" | "unitinterval" => Type::Scalar(ScalarType::Real),
-            "integers" | "posintegers" | "nonnegintegers" => Type::Scalar(ScalarType::Integer),
-            "booleans" => Type::Scalar(ScalarType::Boolean),
-            "complexes" => Type::Scalar(ScalarType::Complex),
-            "rngstates" => Type::RngState,
-            "anything" => Type::Any,
+        Node::Const(sym) => match module.const_of(*sym) {
+            Some(ConstRef::Builtin(BuiltinId::Reals | BuiltinId::Posreals))
+            | Some(ConstRef::Builtin(BuiltinId::Nonnegreals | BuiltinId::Unitinterval)) => {
+                Type::Scalar(ScalarType::Real)
+            }
+            Some(ConstRef::Builtin(
+                BuiltinId::Integers | BuiltinId::Posintegers | BuiltinId::Nonnegintegers,
+            )) => Type::Scalar(ScalarType::Integer),
+            Some(ConstRef::Builtin(BuiltinId::Booleans)) => Type::Scalar(ScalarType::Boolean),
+            Some(ConstRef::Builtin(BuiltinId::Complexes)) => Type::Scalar(ScalarType::Complex),
+            Some(ConstRef::Builtin(BuiltinId::Rngstates)) => Type::RngState,
+            Some(ConstRef::Builtin(BuiltinId::Anything)) => Type::Any,
             _ => Type::Deferred,
         },
         Node::Call(c) => match c.head {
@@ -9570,9 +9582,9 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
             Node::Lit(Scalar::Int(n)) => Some(*n as f64),
             Node::Lit(Scalar::Real(x)) => Some(*x),
             Node::Lit(Scalar::Bool(b)) => Some(f64::from(*b)),
-            Node::Const(c) => match inf.module.resolve(*c) {
-                "pi" => Some(std::f64::consts::PI),
-                "inf" => Some(f64::INFINITY),
+            Node::Const(c) => match inf.module.const_of(*c) {
+                Some(ConstRef::Builtin(BuiltinId::Pi)) => Some(std::f64::consts::PI),
+                Some(ConstRef::Builtin(BuiltinId::Inf)) => Some(f64::INFINITY),
                 _ => return None,
             },
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
@@ -11471,7 +11483,11 @@ fn set_call_valueset_at(
             let bound = |n: Option<&NodeId>| match n.map(|&n| inf.module.node(n).clone()) {
                 Some(Node::Lit(Scalar::Real(r))) => Some(r),
                 Some(Node::Lit(Scalar::Int(i))) => Some(i as f64),
-                Some(Node::Const(sym)) if inf.module.resolve(sym) == "inf" => Some(f64::INFINITY),
+                Some(Node::Const(sym))
+                    if inf.module.const_of(sym) == Some(ConstRef::Builtin(BuiltinId::Inf)) =>
+                {
+                    Some(f64::INFINITY)
+                }
                 Some(Node::Call(neg))
                     if matches!(neg.head, CallHead::Builtin(op)
                         if inf.module.resolve(op) == "neg") =>
@@ -11570,18 +11586,18 @@ fn set_expr_valueset_at(
     }
     *budget -= 1;
     match inf.module.node(node).clone() {
-        Node::Const(sym) => match inf.module.resolve(sym) {
-            "reals" => ValueSet::Reals,
-            "posreals" => ValueSet::PosReals,
-            "nonnegreals" => ValueSet::NonNegReals,
-            "unitinterval" => ValueSet::UnitInterval,
-            "integers" => ValueSet::Integers,
-            "posintegers" => ValueSet::PosIntegers,
-            "nonnegintegers" => ValueSet::NonNegIntegers,
-            "booleans" => ValueSet::Booleans,
-            "complexes" => ValueSet::Complexes,
-            "rngstates" => ValueSet::RngStates,
-            "anything" => ValueSet::Anything,
+        Node::Const(sym) => match inf.module.const_of(sym) {
+            Some(ConstRef::Builtin(BuiltinId::Reals)) => ValueSet::Reals,
+            Some(ConstRef::Builtin(BuiltinId::Posreals)) => ValueSet::PosReals,
+            Some(ConstRef::Builtin(BuiltinId::Nonnegreals)) => ValueSet::NonNegReals,
+            Some(ConstRef::Builtin(BuiltinId::Unitinterval)) => ValueSet::UnitInterval,
+            Some(ConstRef::Builtin(BuiltinId::Integers)) => ValueSet::Integers,
+            Some(ConstRef::Builtin(BuiltinId::Posintegers)) => ValueSet::PosIntegers,
+            Some(ConstRef::Builtin(BuiltinId::Nonnegintegers)) => ValueSet::NonNegIntegers,
+            Some(ConstRef::Builtin(BuiltinId::Booleans)) => ValueSet::Booleans,
+            Some(ConstRef::Builtin(BuiltinId::Complexes)) => ValueSet::Complexes,
+            Some(ConstRef::Builtin(BuiltinId::Rngstates)) => ValueSet::RngStates,
+            Some(ConstRef::Builtin(BuiltinId::Anything)) => ValueSet::Anything,
             _ => ValueSet::Unknown,
         },
         Node::Call(c) => set_call_valueset_at(inf, &c, budget, depth),
@@ -11608,7 +11624,11 @@ fn bound_of(inf: &Inferencer<'_, '_>, node: Option<NodeId>) -> Option<f64> {
     match node.map(|n| inf.module.node(n)) {
         Some(Node::Lit(Scalar::Real(r))) => Some(*r),
         Some(Node::Lit(Scalar::Int(i))) => Some(*i as f64),
-        Some(Node::Const(sym)) if inf.module.resolve(*sym) == "inf" => Some(f64::INFINITY),
+        Some(Node::Const(sym))
+            if inf.module.const_of(*sym) == Some(ConstRef::Builtin(BuiltinId::Inf)) =>
+        {
+            Some(f64::INFINITY)
+        }
         _ => None,
     }
 }

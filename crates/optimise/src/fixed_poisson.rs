@@ -1,6 +1,7 @@
 //! Partition a fixed indexed Poisson score into compact site scores.
 
 use flatppl_core::graph::{build_call, expect_builtin_call};
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 use flatppl_core::{
     Call, CallHead, Dim, Module, NamedArg, NamedKind, Node, NodeId, Phase, Scalar, ScalarType, Type,
 };
@@ -54,8 +55,8 @@ fn args<'a>(m: &'a Module, id: NodeId, head: &str) -> Option<&'a [NodeId]> {
     call.named.is_empty().then_some(&call.args)
 }
 
-fn constant(m: &Module, id: NodeId, name: &str) -> bool {
-    matches!(m.node(id), Node::Const(value) if m.resolve(*value) == name)
+fn constant(m: &Module, id: NodeId, op: BuiltinId) -> bool {
+    m.const_ref(id) == Some(ConstRef::Builtin(op))
 }
 
 fn fixed_vector(
@@ -124,8 +125,8 @@ impl Partition {
         let &[head, kernel, record, observed] = args(m, lanes, "broadcast")? else {
             return None;
         };
-        if !constant(m, resolve(head)?, "builtin_logdensityof")
-            || !constant(m, resolve(kernel)?, "Poisson")
+        if !constant(m, resolve(head)?, BuiltinId::BuiltinLogdensityof)
+            || !constant(m, resolve(kernel)?, BuiltinId::Dist(DistId::Poisson))
         {
             return None;
         }
@@ -134,7 +135,7 @@ impl Partition {
         let ([record_head], [rate]) = (record.args.as_ref(), record.named.as_ref()) else {
             return None;
         };
-        if !constant(m, resolve(*record_head)?, "record")
+        if !constant(m, resolve(*record_head)?, BuiltinId::Record)
             || rate.kind != NamedKind::Kwarg
             || m.resolve(rate.name) != "rate"
         {
@@ -144,7 +145,7 @@ impl Partition {
         let &[exp, selected] = args(m, rate, "broadcast")? else {
             return None;
         };
-        if !constant(m, resolve(exp)?, "exp") {
+        if !constant(m, resolve(exp)?, BuiltinId::Exp) {
             return None;
         }
         let selected = resolve(selected)?;

@@ -481,6 +481,7 @@ fn copy(
             }
             let head = match call.head {
                 CallHead::Builtin(id) => CallHead::Builtin(id),
+                CallHead::Member(member) => CallHead::Member(member),
                 CallHead::Unresolved(name) => CallHead::Unresolved(b.sym(source.resolve(name))),
                 CallHead::User(head) => CallHead::User(copy(b, source, head, dimension, bindings)?),
             };

@@ -364,7 +364,7 @@ fn resolve_step_output(m: &Module, k_arg: NodeId) -> Option<Component> {
         match m.node(body) {
             Node::Call(call) => match call.head {
                 CallHead::User(callee) => step = callee,
-                CallHead::Builtin(_) | CallHead::Unresolved(_) => {
+                CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_) => {
                     return resolve_single_draw(m, kernel.body)
                         .map(|(field, dist)| Component { field, dist });
                 }

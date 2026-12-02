@@ -158,7 +158,8 @@ impl Module {
                     continue;
                 }
                 Node::Call(Call {
-                    head: head @ (CallHead::Builtin(_) | CallHead::Unresolved(_)),
+                    head:
+                        head @ (CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)),
                     inputs: None,
                     ..
                 }) => head.bare_name(self).unwrap_or_default(),

@@ -148,6 +148,7 @@ use crate::density::{
     build_call, expect_builtin_call, fold_add, name_construct, refuse, resolve_ref, static_real,
 };
 use crate::refuse::RefuseError;
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Dim, Inputs, Module, NamedArg, Node, NodeId, Ref, RefNs, Scalar, Symbol, Type,
     ValueSet,
@@ -764,9 +765,9 @@ fn same_shape_broadcast_as_plain(
     if !call.named.is_empty() {
         return node;
     }
-    let op = ["add", "sub"]
+    let op = [BuiltinId::Add, BuiltinId::Sub]
         .into_iter()
-        .find(|op| is_const_named(m, head, op));
+        .find(|&op| is_const_named(m, head, op));
     let shift = match (refs_placeholder(m, a, ph), refs_placeholder(m, b, ph)) {
         (true, false) => b,
         (false, true) => a,
@@ -774,7 +775,7 @@ fn same_shape_broadcast_as_plain(
     };
     match (op, m.type_of(shift)) {
         (Some(op), Some(Type::Array { shape: s, .. })) if s.as_ref() == shape => {
-            build_call(m, op, &[a, b])
+            build_call(m, op.name(), &[a, b])
         }
         _ => node,
     }
@@ -787,7 +788,7 @@ fn broadcast_affine_operands(
     body: NodeId,
     ph: Symbol,
 ) -> Option<(Option<NodeId>, Option<NodeId>)> {
-    fn operands(m: &Module, node: NodeId, op: &str) -> Option<(NodeId, NodeId)> {
+    fn operands(m: &Module, node: NodeId, op: BuiltinId) -> Option<(NodeId, NodeId)> {
         let call = expect_builtin_call(m, node, "broadcast")?;
         let [head, a, b] = *call.args else {
             return None;
@@ -802,7 +803,7 @@ fn broadcast_affine_operands(
         if is_placeholder_ref(m, node, ph) {
             return Some(None);
         }
-        let (a, b) = operands(m, node, "mul")?;
+        let (a, b) = operands(m, node, BuiltinId::Mul)?;
         [(a, b), (b, a)]
             .into_iter()
             .find(|&(input, scale)| {
@@ -810,7 +811,7 @@ fn broadcast_affine_operands(
             })
             .map(|(_, scale)| Some(scale))
     };
-    let terms = match operands(m, body, "add") {
+    let terms = match operands(m, body, BuiltinId::Add) {
         Some((a, b)) => vec![(a, Some(b)), (b, Some(a))],
         None => vec![(body, None)],
     };
@@ -2400,6 +2401,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
     let (name, args) = match m.node(cur) {
         Node::Call(c) => match c.head {
             CallHead::Builtin(id) => (id.name().to_string(), c.args.to_vec()),
+            CallHead::Member(member) => (member.member().to_string(), c.args.to_vec()),
             CallHead::Unresolved(sym) => (m.resolve(sym).to_string(), c.args.to_vec()),
             // A user-function application is not a recognised builtin forward op.
             CallHead::User(_) => return Ok(None),
@@ -3033,7 +3035,7 @@ fn derive_elementwise(
     // `x .^ [1, 3]` is a per-cell exponent: a different power in each cell, which
     // no single cell map describes.
     if let [g, data, k] = operands[..]
-        && is_const_named(m, g, "pow")
+        && is_const_named(m, g, BuiltinId::Pow)
         && is_placeholder_ref(m, data, ph)
         && matches!(m.type_of(k), Some(Type::Array { .. }))
     {
@@ -3081,7 +3083,7 @@ fn elementwise_cell(m: &mut Module, body: NodeId, ph: Symbol) -> Option<NodeId> 
     match args[..] {
         [g, data] => is_placeholder_ref(m, data, ph).then_some(g),
         [g, data, k]
-            if is_const_named(m, g, "pow")
+            if is_const_named(m, g, BuiltinId::Pow)
                 && is_placeholder_ref(m, data, ph)
                 && !refs_placeholder(m, k, ph) =>
         {
@@ -3126,7 +3128,7 @@ fn affine_add_operands(m: &Module, body: NodeId) -> Option<(NodeId, NodeId)> {
     };
     match m.resolve(sym) {
         "add" if c.args.len() == 2 => Some((c.args[0], c.args[1])),
-        "broadcast" if c.args.len() == 3 && is_const_named(m, c.args[0], "add") => {
+        "broadcast" if c.args.len() == 3 && is_const_named(m, c.args[0], BuiltinId::Add) => {
             Some((c.args[1], c.args[2]))
         }
         _ => None,
@@ -3151,8 +3153,8 @@ fn matrix_times_ph(m: &Module, id: NodeId, ph: Symbol) -> Option<NodeId> {
 
 /// Is `id` the bare builtin-operator constant `(%const <name>)` (e.g. the `add`
 /// operator passed as `broadcast`'s first argument)?
-fn is_const_named(m: &Module, id: NodeId, name: &str) -> bool {
-    matches!(m.node(id), Node::Const(sym) if m.resolve(*sym) == name)
+fn is_const_named(m: &Module, id: NodeId, op: BuiltinId) -> bool {
+    m.const_ref(id) == Some(ConstRef::Builtin(op))
 }
 
 /// Does the subtree at `id` reference the input placeholder `(%ref %local ph)`

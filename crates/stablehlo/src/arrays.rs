@@ -8,6 +8,7 @@
 //! of vectors are not interpreted as matrices") lowers to the same tensor as a
 //! matrix, so its nesting is read from the inferred type.
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, Node, NodeId, Scalar, Type};
 
 use crate::emitter::{Axes, Emitter};
@@ -595,14 +596,19 @@ fn region_bounds(
     };
     let resolved = e.resolve_ref_one(region);
     match e.node(resolved).clone() {
-        Node::Const(s) => match e.resolve(s) {
-            "reals" => Ok((f64::NEG_INFINITY, false, f64::INFINITY)),
-            "posreals" => Ok((0.0, true, f64::INFINITY)),
-            "nonnegreals" => Ok((0.0, false, f64::INFINITY)),
-            "unitinterval" => Ok((0.0, false, 1.0)),
-            other => Err(EmitError::at(
+        Node::Const(s) => match e.const_ref(resolved) {
+            Some(ConstRef::Builtin(BuiltinId::Reals)) => {
+                Ok((f64::NEG_INFINITY, false, f64::INFINITY))
+            }
+            Some(ConstRef::Builtin(BuiltinId::Posreals)) => Ok((0.0, true, f64::INFINITY)),
+            Some(ConstRef::Builtin(BuiltinId::Nonnegreals)) => Ok((0.0, false, f64::INFINITY)),
+            Some(ConstRef::Builtin(BuiltinId::Unitinterval)) => Ok((0.0, false, 1.0)),
+            _ => Err(EmitError::at(
                 id,
-                format!("selectbins: region `{other}` is not an interval of reals"),
+                format!(
+                    "selectbins: region `{}` is not an interval of reals",
+                    e.resolve(s)
+                ),
             )),
         },
         Node::Call(c)

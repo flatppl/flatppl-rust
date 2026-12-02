@@ -2,6 +2,7 @@
 
 use flatppl_core::graph::{build_call, resolve_ref};
 use flatppl_core::member::members::ExtLinearAlgebra;
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{Call, CallHead, Dim, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar, Type};
 
 use crate::{Emitter, Error, Step, math, real, record, tensor};
