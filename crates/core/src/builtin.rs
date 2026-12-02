@@ -382,6 +382,12 @@ impl BuiltinId {
     }
 }
 
+impl std::fmt::Display for BuiltinId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 impl From<DistId> for BuiltinId {
     fn from(d: DistId) -> Self {
         BuiltinId::Dist(d)

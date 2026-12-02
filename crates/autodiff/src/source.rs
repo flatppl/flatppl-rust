@@ -1,5 +1,6 @@
 //! Compact shared callable dataflow for source output.
 
+use flatppl_core::BuiltinId;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use flatppl_core::graph::rebuild_with_children;
@@ -50,7 +51,7 @@ fn rewrite(module: &mut Module, node: NodeId, memo: &mut HashMap<NodeId, NodeId>
         .map(|&child| rewrite(module, child, memo))
         .collect();
     let result = if let Node::Call(call) = module.node(node)
-        && matches!(call.head, CallHead::Builtin(name) if module.resolve(name) == "functionof")
+        && matches!(call.head, CallHead::Builtin(BuiltinId::Functionof))
         && let Some(Inputs::Spec(formals)) = &call.inputs
         && formals.iter().all(|(_, formal)| formal.ns == RefNs::Local)
         && let [body] = *values.as_slice()
@@ -157,8 +158,10 @@ fn visit(
         free_axis |= child_axis;
     }
     // The aggregate owns the frame of every axis mentioned in its body.
-    if matches!(call.head, CallHead::Builtin(op) if matches!(module.resolve(op), "aggregate" | "metricsum"))
-    {
+    if matches!(
+        call.head,
+        CallHead::Builtin(BuiltinId::Aggregate | BuiltinId::Metricsum)
+    ) {
         free_axis = false;
     }
     costs.insert(node, (size, free_axis));
@@ -256,7 +259,7 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flatppl_core::graph::{build_call, expect_builtin_call};
+    use flatppl_core::{BuiltinId, graph};
     use flatppl_infer::Severity;
 
     #[test]
@@ -268,17 +271,20 @@ mod tests {
         let name = module.intern("f");
         let binding = module.binding_by_name(name).unwrap();
         let function = module.binding(binding).rhs;
-        let body = expect_builtin_call(&module, function, "functionof")
+        let body = graph::expect_call(&module, function, BuiltinId::Functionof)
             .unwrap()
             .args[0];
-        let [mut left, mut right] = *expect_builtin_call(&module, body, "add").unwrap().args else {
+        let [mut left, mut right] = *graph::expect_call(&module, body, BuiltinId::Add)
+            .unwrap()
+            .args
+        else {
             unreachable!()
         };
         for _ in 0..16 {
-            left = build_call(&mut module, "add", &[left, left]);
-            right = build_call(&mut module, "add", &[right, right]);
+            left = graph::call(&mut module, BuiltinId::Add, &[left, left]);
+            right = graph::call(&mut module, BuiltinId::Add, &[right, right]);
         }
-        let body = build_call(&mut module, "add", &[left, right]);
+        let body = graph::call(&mut module, BuiltinId::Add, &[left, right]);
         let function = rebuild_with_children(&mut module, function, &[body]);
         module.set_binding_rhs(binding, function);
 

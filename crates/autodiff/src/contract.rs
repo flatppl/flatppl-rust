@@ -1,6 +1,8 @@
 //! Sum aggregates whose body is the product of two fully indexed real arrays.
 
-use flatppl_core::graph::{build_call, expect_builtin_call};
+use flatppl_core::BuiltinId;
+use flatppl_core::ConstRef;
+use flatppl_core::graph;
 use flatppl_core::{Axis, Module, Node, NodeId, Symbol};
 
 use crate::{Emitter, real, tensor};
@@ -21,15 +23,12 @@ impl SumProduct {
         let [sum, axes, body] = *args else {
             return None;
         };
-        let Node::Const(name) = module.node(sum) else {
-            return None;
-        };
-        if module.resolve(*name) != "sum" {
+        if module.const_ref(sum) != Some(ConstRef::Builtin(BuiltinId::Sum)) {
             return None;
         }
-        let output_axes = positional(module, axes, "vector")?;
+        let output_axes = positional(module, axes, BuiltinId::Vector)?;
         checked_axes(module, output_axes)?;
-        let [left, right] = *positional(module, body, "mul")? else {
+        let [left, right] = *positional(module, body, BuiltinId::Mul)? else {
             return None;
         };
         let operands = [Indexed::read(module, left)?, Indexed::read(module, right)?];
@@ -58,12 +57,12 @@ impl SumProduct {
         if forward {
             let module = &mut emitter.module;
             let seed_cell = indexed(module, seed, &active.axes);
-            let term = build_call(module, "mul", &[seed_cell, other_cell]);
+            let term = graph::call(module, BuiltinId::Mul, &[seed_cell, other_cell]);
             return Some(aggregate(module, self.sum, &self.output_axes, term));
         }
         let module = &mut emitter.module;
         let seed_cell = indexed(module, seed, &self.output_axes);
-        let mut term = build_call(module, "mul", &[seed_cell, other_cell]);
+        let mut term = graph::call(module, BuiltinId::Mul, &[seed_cell, other_cell]);
         if !active.axes.iter().all(|&target| {
             let name = axis_name(module, target);
             self.output_axes
@@ -77,7 +76,7 @@ impl SumProduct {
             let ones = tensor::fill_like(emitter, one, active.container)?;
             let module = &mut emitter.module;
             let one_cell = indexed(module, ones, &active.axes);
-            term = build_call(module, "mul", &[term, one_cell]);
+            term = graph::call(module, BuiltinId::Mul, &[term, one_cell]);
         }
         Some(aggregate(&mut emitter.module, self.sum, &active.axes, term))
     }
@@ -85,7 +84,8 @@ impl SumProduct {
 
 impl Indexed {
     fn read(module: &Module, node: NodeId) -> Option<Self> {
-        let args = positional(module, node, "get").or_else(|| positional(module, node, "get0"))?;
+        let args = positional(module, node, BuiltinId::Get)
+            .or_else(|| positional(module, node, BuiltinId::Get0))?;
         let (&container, axes) = args.split_first()?;
         if axes.is_empty() || tensor::real_shape(module, container)?.len() != axes.len() {
             return None;
@@ -98,8 +98,8 @@ impl Indexed {
     }
 }
 
-fn positional<'a>(module: &'a Module, node: NodeId, op: &str) -> Option<&'a [NodeId]> {
-    let call = expect_builtin_call(module, node, op)?;
+fn positional(module: &Module, node: NodeId, op: BuiltinId) -> Option<&[NodeId]> {
+    let call = graph::expect_call(module, node, op)?;
     call.named.is_empty().then_some(&call.args)
 }
 
@@ -125,7 +125,7 @@ pub(super) fn indexed(module: &mut Module, array: NodeId, axes: &[NodeId]) -> No
         return array;
     }
     let args: Vec<_> = std::iter::once(array).chain(axes.iter().copied()).collect();
-    build_call(module, "get", &args)
+    graph::call(module, BuiltinId::Get, &args)
 }
 
 pub(super) fn aggregate(
@@ -134,8 +134,8 @@ pub(super) fn aggregate(
     output_axes: &[NodeId],
     body: NodeId,
 ) -> NodeId {
-    let axes = build_call(module, "vector", output_axes);
-    build_call(module, "aggregate", &[sum, axes, body])
+    let axes = graph::call(module, BuiltinId::Vector, output_axes);
+    graph::call(module, BuiltinId::Aggregate, &[sum, axes, body])
 }
 
 pub(super) fn axis(module: &mut Module, name: &str) -> NodeId {

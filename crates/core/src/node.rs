@@ -177,6 +177,14 @@ impl CallHead {
         Self::named(m.resolve(sym)).unwrap_or(CallHead::Unresolved(sym))
     }
 
+    /// The head that calls the catalogue row `id` by its bare spelling.
+    pub fn of_catalogue(id: crate::CatalogueId) -> Self {
+        match id {
+            crate::CatalogueId::Base(op) => CallHead::Builtin(op),
+            crate::CatalogueId::Member(member) => CallHead::Member(member),
+        }
+    }
+
     /// The built-in this head names, if any.
     pub fn builtin(self) -> Option<BuiltinId> {
         match self {

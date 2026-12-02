@@ -6,6 +6,7 @@
 //! Explicit boundaries are ordered; inferred boundaries are keyword-only. Call
 //! binding selects the argument shape before simultaneous, scoped substitution.
 
+use flatppl_core::BuiltinId;
 use std::collections::HashMap;
 
 use crate::density::{draw_argument, resolve_ref, resolve_ref_chain};
@@ -61,7 +62,7 @@ pub(crate) fn resolve_kernel(m: &Module, k_arg: NodeId) -> Option<Kernel> {
     let CallHead::Builtin(sym) = c.head else {
         return None;
     };
-    if m.resolve(sym) != "kernelof" || c.args.len() != 1 {
+    if sym != BuiltinId::Kernelof || c.args.len() != 1 {
         return None;
     }
     let body = c.args[0];
@@ -409,8 +410,7 @@ fn substitute_dependencies(
         }
     } else if !absorbed
         && (draw_argument(m, root).is_some()
-            || matches!(m.node(root), Node::Call(c) if matches!(c.head,
-            CallHead::Builtin(head) if m.resolve(head) == "builtin_sample")))
+            || matches!(m.node(root), Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::BuiltinSample))))
     {
         // A captured draw denotes the enclosing graph's one realization,
         // even when an input occurs in its law (§04 Captured draws).
@@ -418,7 +418,7 @@ fn substitute_dependencies(
     } else {
         let absorbed = absorbed
             || matches!(m.node(root), Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(head) if matches!(m.resolve(head), "lawof" | "kernelof")));
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Lawof | BuiltinId::Kernelof)));
         let active: Vec<_> = scopes[scope]
             .iter()
             .copied()

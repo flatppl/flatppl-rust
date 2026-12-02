@@ -4,9 +4,11 @@
 //! under the internal field names `item1`, `item2`, …, and leaves it as a tuple:
 //! §03 keeps a tuple out of a record.
 
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use flatppl_core::graph::{build_call, build_record, expect_builtin_call};
+use flatppl_core::graph::build_record;
 use flatppl_core::{
     BindingId, Call, CallHead, Dim, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar, Symbol, Type,
 };
@@ -38,13 +40,13 @@ pub(super) struct Projection {
 
 impl Projection {
     pub(super) fn read(module: &Module, inputs: &HashSet<BindingId>, node: NodeId) -> Option<Self> {
-        let projection = expect_builtin_call(module, node, "get")?;
+        let projection = graph::expect_call(module, node, BuiltinId::Get)?;
         let [scan, key] = *projection.args.as_ref() else {
             return None;
         };
         let key = module.node(key).clone();
         let scan = callbacks::resolve_unpromoted(module, inputs, scan)?;
-        let call = expect_builtin_call(module, scan, "scan")?;
+        let call = graph::expect_call(module, scan, BuiltinId::Scan)?;
         if !projection.named.is_empty() || !call.named.is_empty() {
             return None;
         }
@@ -119,7 +121,7 @@ impl Projection {
             return None;
         }
         let tuple = callbacks::resolve_unpromoted(module, inputs, params)
-            .and_then(|node| expect_builtin_call(module, node, "tuple"));
+            .and_then(|node| graph::expect_call(module, node, BuiltinId::Tuple));
         let parameters = tuple.map_or_else(|| vec![params], |call| call.args.to_vec());
         if parameters.is_empty()
             || parameters
@@ -185,9 +187,9 @@ impl Projection {
         let carry_state = field(m, carry, symbols.state);
         let carry_params = field(m, carry, symbols.params);
         let one = tensor::int(m, 1);
-        let previous = build_call(m, "sub", &[tick, one]);
-        let safe = build_call(m, "max", &[previous, one]);
-        let first = build_call(m, "equal", &[tick, one]);
+        let previous = graph::call(m, BuiltinId::Sub, &[tick, one]);
+        let safe = graph::call(m, BuiltinId::Max, &[previous, one]);
+        let first = graph::call(m, BuiltinId::Equal, &[tick, one]);
 
         let mut previous_fields = Vec::new();
         let mut incoming_fields = Vec::new();
@@ -196,12 +198,12 @@ impl Projection {
             let series = field(m, context_tape, name);
             let old = at(m, series, safe);
             let initial = field(m, context_initial, name);
-            let value = build_call(m, "ifelse", &[first, initial, old]);
+            let value = graph::call(m, BuiltinId::Ifelse, &[first, initial, old]);
             previous_fields.push((name, value));
             let accumulated = field(m, carry_state, name);
             let incoming = if i == self.projected {
                 let incoming = at(m, context_bar, tick);
-                build_call(m, "add", &[accumulated, incoming])
+                graph::call(m, BuiltinId::Add, &[accumulated, incoming])
             } else {
                 accumulated
             };
@@ -222,7 +224,10 @@ impl Projection {
         let mut params = Vec::new();
         for (&name, &adjoint) in symbols.parameters.iter().zip(&gradients[1..]) {
             let accumulated = field(m, carry_params, name);
-            params.push((name, build_call(m, "add", &[accumulated, adjoint])));
+            params.push((
+                name,
+                graph::call(m, BuiltinId::Add, &[accumulated, adjoint]),
+            ));
         }
         let params = build_record(m, &params);
         let body = build_record(
@@ -241,9 +246,9 @@ impl Projection {
             m,
             &[(symbols.state, state_zero), (symbols.params, params_zero)],
         );
-        let indices = build_call(m, "indicesof", &[self.sequence]);
-        let reversed = build_call(m, "reverse", &[indices]);
-        let scan = build_call(m, "scan", &[step, start, reversed, context_value]);
+        let indices = graph::call(m, BuiltinId::Indicesof, &[self.sequence]);
+        let reversed = graph::call(m, BuiltinId::Reverse, &[indices]);
+        let scan = graph::call(m, BuiltinId::Scan, &[step, start, reversed, context_value]);
         let scan = emitter.primal(scan);
         let m = &mut emitter.module;
         let last = tensor::int(m, i64::from(self.length));
@@ -313,7 +318,11 @@ impl Projection {
                 (symbols.tangent, starting_tangent),
             ],
         );
-        let scan = build_call(m, "scan", &[function, start, self.sequence, context_value]);
+        let scan = graph::call(
+            m,
+            BuiltinId::Scan,
+            &[function, start, self.sequence, context_value],
+        );
         let tangents = field(m, scan, symbols.tangent);
         let projected = self.names(m)[self.projected];
         Ok(field(m, tangents, projected))
@@ -343,7 +352,7 @@ impl Projection {
     /// Member `i` (named `name`) of a state or of a scan's history.
     fn member(&self, module: &mut Module, value: NodeId, i: usize, name: Symbol) -> NodeId {
         if let Node::Call(call) = module.node(value)
-            && call.head == CallHead::Builtin(flatppl_core::BuiltinId::Tuple)
+            && call.head == CallHead::Builtin(BuiltinId::Tuple)
             && let Some(&item) = call.args.get(i)
             && self.items.is_some()
         {
@@ -453,7 +462,7 @@ impl Projection {
         let mut local = Vec::new();
         let mut names = Vec::new();
         for (i, arg) in base.into_iter().enumerate() {
-            let boundary = build_call(&mut module, "identity", &[arg]);
+            let boundary = graph::call(&mut module, BuiltinId::Identity, &[arg]);
             module.set_type(boundary, state_types.get(i).cloned().unwrap_or(REAL));
             let value = recurrence::bind_value(&mut module, boundary, "_ad_scan_argument")
                 .ok_or_else(refused)?;
@@ -464,7 +473,7 @@ impl Projection {
             local.push(value);
         }
         let capture = if self.tuple_parameters {
-            build_call(&mut module, "tuple", &local[arity + 1..])
+            graph::call(&mut module, BuiltinId::Tuple, &local[arity + 1..])
         } else {
             local[arity + 1]
         };
@@ -500,7 +509,7 @@ impl Projection {
         } else {
             body
         };
-        let signature = build_call(&mut module, "tuple", &local);
+        let signature = graph::call(&mut module, BuiltinId::Tuple, &local);
         module.set_binding_rhs(inputs, signature);
         module.set_binding_rhs(outputs, body);
         if let Some(diag) = flatppl_infer::infer(&mut module)
@@ -677,7 +686,7 @@ fn field(module: &mut Module, record: NodeId, name: Symbol) -> NodeId {
 }
 
 fn at(module: &mut Module, container: NodeId, selector: NodeId) -> NodeId {
-    build_call(module, "get", &[container, selector])
+    graph::call(module, BuiltinId::Get, &[container, selector])
 }
 
 fn local(module: &mut Module, name: &str) -> NodeId {
@@ -708,10 +717,5 @@ fn function(module: &mut Module, body: NodeId, parameters: &[NodeId]) -> NodeId 
 }
 
 fn tuple(module: &mut Module, items: &[NodeId]) -> NodeId {
-    module.alloc(Node::Call(Call {
-        head: CallHead::Builtin(flatppl_core::BuiltinId::Tuple),
-        args: items.into(),
-        named: Box::new([]),
-        inputs: None,
-    }))
+    graph::call(module, BuiltinId::Tuple, items)
 }

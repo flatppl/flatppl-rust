@@ -32,11 +32,14 @@ mod transforms;
 mod tuple;
 mod vector_scan;
 
+use flatppl_core::CatalogueId;
+use flatppl_core::DistId;
+use flatppl_core::graph;
+use flatppl_core::member::members::ParticlePhysics;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use flatppl_core::graph::{build_call, expect_builtin_call};
 use flatppl_core::{
     Binding, BindingId, CallHead, DEFAULT_MAX_DEPTH, Dim, MemberId, Module, Node, NodeId, Phase,
     Ref, RefNs, Scalar, ScalarType, Symbol, Type,
@@ -562,7 +565,7 @@ fn reverse_values(
             if math::complex_rule_name(step.op)
                 && tensor::real_shape(plan.module, step.args[slot]).is_some()
             {
-                contribution = build_call(&mut emitter.module, "real", &[contribution]);
+                contribution = graph::call(&mut emitter.module, BuiltinId::Real, &[contribution]);
             }
             let contribution = if step.pointwise(plan.module) {
                 tensor::sum_to_shape(emitter, contribution, step.node, step.args[slot])?
@@ -664,13 +667,15 @@ fn forward_values(
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
-        if matches!(step.op, "record" | "table") {
+        if matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table)) {
+            let head = step.operator.ok_or_else(|| {
+                Error::new(Some(step.node), "missing record or table constructor")
+            })?;
             let fields = step
                 .targets
                 .iter()
                 .map(|target| target.and_then(|key| tangents.get(&key)).copied());
-            let tangent =
-                record::construct_tangent(emitter, step.node, &step.args, fields, step.op)?;
+            let tangent = record::construct_tangent(emitter, step.node, &step.args, fields, head)?;
             let tangent = emitter.name_adjoint("_ad_tangent", tangent);
             tangents.insert(Key::Node(step.node), tangent);
             continue;
@@ -851,7 +856,7 @@ impl<'a> Query<'a> {
                 }
                 let count = items.len();
                 let constructor = match self.key(module, node)? {
-                    Key::Node(key) => expect_builtin_call(module, key, "tuple"),
+                    Key::Node(key) => graph::expect_call(module, key, BuiltinId::Tuple),
                     Key::Input(_) => None,
                 };
                 let items = if let Some(call) = constructor {
@@ -916,9 +921,9 @@ impl<'a> Query<'a> {
         node: NodeId,
         depth: usize,
     ) -> Result<Option<NodeId>, Error> {
-        let (base, call) = if let Some(call) = expect_builtin_call(module, node, "get") {
+        let (base, call) = if let Some(call) = graph::expect_call(module, node, BuiltinId::Get) {
             (1, call)
-        } else if let Some(call) = expect_builtin_call(module, node, "get0") {
+        } else if let Some(call) = graph::expect_call(module, node, BuiltinId::Get0) {
             (0, call)
         } else {
             return Ok(None);
@@ -941,20 +946,22 @@ impl<'a> Query<'a> {
                 return Ok(None);
             };
             let replacement = match module.node(selector) {
-                Node::Lit(Scalar::Str(name)) => expect_builtin_call(module, container, "record")
-                    .or_else(|| expect_builtin_call(module, container, "table"))
-                    .and_then(|record| {
-                        record
-                            .named
-                            .iter()
-                            .find(|field| module.resolve(field.name) == &**name)
-                    })
-                    .map(|field| field.value),
+                Node::Lit(Scalar::Str(name)) => {
+                    graph::expect_call(module, container, BuiltinId::Record)
+                        .or_else(|| graph::expect_call(module, container, BuiltinId::Table))
+                        .and_then(|record| {
+                            record
+                                .named
+                                .iter()
+                                .find(|field| module.resolve(field.name) == &**name)
+                        })
+                        .map(|field| field.value)
+                }
                 Node::Lit(Scalar::Int(index)) => index
                     .checked_sub(base)
                     .and_then(|index| usize::try_from(index).ok())
                     .and_then(|index| {
-                        expect_builtin_call(module, container, "tuple")?
+                        graph::expect_call(module, container, BuiltinId::Tuple)?
                             .args
                             .get(index)
                     })
@@ -976,7 +983,7 @@ impl<'a> Query<'a> {
 fn build_abi(module: &mut Module, values: &[NodeId]) -> NodeId {
     match values {
         [value] => *value,
-        _ => build_call(module, "tuple", values),
+        _ => graph::call(module, BuiltinId::Tuple, values),
     }
 }
 
@@ -990,7 +997,7 @@ fn group_tangents(
             .iter()
             .map(|ty| group_tangents(module, ty, tangents))
             .collect();
-        build_call(module, "tuple", &values)
+        graph::call(module, BuiltinId::Tuple, &values)
     } else {
         tangents
             .next()
@@ -1000,7 +1007,8 @@ fn group_tangents(
 
 fn abi_terms(module: &Module, binding: BindingId) -> &[NodeId] {
     let rhs = &module.binding(binding).rhs;
-    expect_builtin_call(module, *rhs, "tuple").map_or(std::slice::from_ref(rhs), |call| &call.args)
+    graph::expect_call(module, *rhs, BuiltinId::Tuple)
+        .map_or(std::slice::from_ref(rhs), |call| &call.args)
 }
 
 fn binding_target(module: &Module, id: NodeId, name: Symbol) -> Result<BindingId, Error> {
@@ -1064,7 +1072,9 @@ impl<'a> Plan<'a> {
                 scope.plan.collect_rules(Mode::Jvp, requests);
                 continue;
             }
-            if (mode == Mode::Jvp && matches!(step.op, "record" | "table" | "blockdiag literal"))
+            if (mode == Mode::Jvp
+                && (matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table))
+                    || step.op == "blockdiag literal"))
                 || (mode != Mode::Jvp && step.record_access(self.module).is_some())
             {
                 continue;
@@ -1165,7 +1175,7 @@ impl<'a> Plan<'a> {
         let Key::Node(row) = self.query.key(self.module, left)? else {
             return Ok(None);
         };
-        let Some(transpose) = expect_builtin_call(self.module, row, "transpose") else {
+        let Some(transpose) = graph::expect_call(self.module, row, BuiltinId::Transpose) else {
             return Ok(None);
         };
         let [vector] = *transpose.args else {
@@ -1181,6 +1191,8 @@ impl<'a> Plan<'a> {
             let target = self.query.key(self.module, expanded)?;
             return Ok(Prepared::Step(Step {
                 node,
+                operator: None,
+                law: None,
                 op: "identity",
                 args: vec![expanded],
                 targets: vec![Some(target)],
@@ -1197,7 +1209,8 @@ impl<'a> Plan<'a> {
             }
             CallHead::User(callee) => special_op(self.module, callee).unwrap_or("user call"),
         };
-        if matches!(op, "get" | "get0")
+        let head = call.head.builtin();
+        if matches!(head, Some(BuiltinId::Get | BuiltinId::Get0))
             && self.module.type_of(node).is_some_and(record::is_passive)
             && call.args.first().is_some_and(|&input| {
                 matches!(
@@ -1208,17 +1221,20 @@ impl<'a> Plan<'a> {
         {
             return Ok(Prepared::Known(false));
         }
-        if matches!(op, flatppl_core::LOG_INTEGRAL | flatppl_core::MASS_INTEGRAL) {
-            return integral::visit(self, node, op, &call.args, depth).map(Prepared::Known);
+        if let Some(integral @ (BuiltinId::LogIntegral | BuiltinId::MassIntegral)) = head {
+            return integral::visit(self, node, integral, &call.args, depth).map(Prepared::Known);
         }
-        if op == "aggregate"
+        if head == Some(BuiltinId::Aggregate)
             && call.named.is_empty()
             && contract::SumProduct::read(self.module, &call.args).is_none()
             && let Some(active) = aggregate::visit(self, node, &call.args, depth)?
         {
             return Ok(Prepared::Known(active));
         }
-        if matches!(op, "elementof" | "external" | "load_data") {
+        if matches!(
+            head,
+            Some(BuiltinId::Elementof | BuiltinId::External | BuiltinId::LoadData)
+        ) {
             return Err(Error::new(
                 Some(node),
                 "a runtime value must be declared in `inputs`",
@@ -1232,12 +1248,19 @@ impl<'a> Plan<'a> {
             return Ok(Prepared::Known(false));
         }
         // The content of a fixed-shape input has no influence on its shape.
-        if op == "bincounts" {
+        if head == Some(BuiltinId::Bincounts) {
             // Counts are locally constant while each observation stays in its bin.
             return Ok(Prepared::Known(false));
         }
-        if matches!(op, "lengthof" | "sizeof" | "indicesof" | "indicesof0")
-            && let [input] = call.args.as_ref()
+        if matches!(
+            head,
+            Some(
+                BuiltinId::Lengthof
+                    | BuiltinId::Sizeof
+                    | BuiltinId::Indicesof
+                    | BuiltinId::Indicesof0
+            )
+        ) && let [input] = call.args.as_ref()
             && (tensor::numeric_shape(self.module, *input).is_some()
                 || tensor::nested_vector(self.module, *input).is_some()
                 || matches!(
@@ -1250,22 +1273,31 @@ impl<'a> Plan<'a> {
         {
             return Ok(Prepared::Known(false));
         }
-        let positional_broadcast = if op == "broadcast" && call.named.is_empty() {
+        let positional_broadcast = if head == Some(BuiltinId::Broadcast) && call.named.is_empty() {
             call.args.split_first().and_then(|(&head, args)| {
-                let op = match self.module.node(head) {
-                    Node::Const(head) => self.module.resolve(*head),
-                    _ => special_op(self.module, head)?,
+                let (op, id) = match self.module.node(head) {
+                    Node::Const(name) => (
+                        self.module.resolve(*name),
+                        match self.module.const_ref(head) {
+                            Some(ConstRef::Builtin(id)) => Some(id),
+                            _ => None,
+                        },
+                    ),
+                    _ => (special_op(self.module, head)?, None),
                 };
-                Some((op, args))
+                Some((op, id, args))
             })
         } else {
             None
         };
-        let (op, args, broadcast) = if op == "checked"
+        let broadcast_operands = positional_broadcast.map(|(_, id, args)| (id, args));
+        let head_op = op;
+        let mut law = None;
+        let (op, args, broadcast) = if head == Some(BuiltinId::Checked)
             && let [value, _] = call.args.as_ref()
         {
             ("identity", vec![*value], false)
-        } else if op == "fixed"
+        } else if head == Some(BuiltinId::Fixed)
             && let [value] = call.args.as_ref()
         {
             ("identity", vec![*value], false)
@@ -1275,47 +1307,50 @@ impl<'a> Plan<'a> {
             self.batched_regressions.insert(node);
             (rule, args, false)
         } else if let Some((rule, args)) =
-            linalg::eigen_projection(self.module, self.query, positional_broadcast).or_else(|| {
-                linalg::matexp_projection(self.module, self.query, positional_broadcast)
-            })
+            linalg::eigen_projection(self.module, self.query, broadcast_operands)
+                .or_else(|| linalg::matexp_projection(self.module, self.query, broadcast_operands))
         {
             (rule, args, false)
-        } else if let Some((rule, args)) = density_args(self.module, self.query, node)
-            .or_else(|| transforms::args(self.module, self.query, call, op))
+        } else if let Some((rule, args, density_law)) = density_args(self.module, self.query, node)
+            .or_else(|| {
+                transforms::args(self.module, self.query, call, head)
+                    .map(|(rule, args)| (rule, args, None))
+            })
         {
-            (rule, args, op == "broadcast")
+            law = density_law;
+            (rule, args, head == Some(BuiltinId::Broadcast))
         } else if let Some((rule, args)) =
-            array_transforms::operands(self.module, self.query, op, &call.args, node)
+            array_transforms::operands(self.module, self.query, head, &call.args, node)
         {
             (rule, args, false)
         } else if let Some((rule, arg)) =
-            self.real_rounding(node, op, call, positional_broadcast)?
+            self.real_rounding(node, head, call, broadcast_operands)?
         {
-            (rule, vec![arg], op == "broadcast")
-        } else if op == "get"
+            (rule, vec![arg], head == Some(BuiltinId::Broadcast))
+        } else if head == Some(BuiltinId::Get)
             && let Some(projection) =
                 fixed_scan::Projection::read(self.module, &self.query.inputs, node)
         {
             (fixed_scan::OP, projection.args(), false)
-        } else if op == "aggregate"
+        } else if head == Some(BuiltinId::Aggregate)
             && call.named.is_empty()
             && let Some(matrix) = aggregate::row_maximum(self.module, &call.args)
         {
             ("row maximum", vec![matrix], false)
-        } else if op == "aggregate"
+        } else if head == Some(BuiltinId::Aggregate)
             && call.named.is_empty()
             && let Some(contraction) = contract::SumProduct::read(self.module, &call.args)
         {
             ("indexed sum product", contraction.args().to_vec(), false)
-        } else if op == "get"
+        } else if head == Some(BuiltinId::Get)
             && let Some(args) = vector_scan::operands(self.module, &self.query.inputs, node)
         {
             (vector_scan::OP, args.to_vec(), false)
-        } else if op == "scan"
+        } else if head == Some(BuiltinId::Scan)
             && let Some(args) = probability_scan::args(self.module, &self.query.inputs, &call.args)
         {
             ("probability scan", args.to_vec(), false)
-        } else if op == "scan"
+        } else if head == Some(BuiltinId::Scan)
             && let Some(args) = affine_scan::args(self.module, &self.query.inputs, &call.args)
         {
             ("affine scan", args.to_vec(), false)
@@ -1323,43 +1358,54 @@ impl<'a> Plan<'a> {
             ("pack matrix rows", vec![matrix], false)
         } else if let Some(args) = callbacks::packed_vectors(self.module, node) {
             ("pack vector cells", args.to_vec(), false)
-        } else if let Some((head, args)) =
-            positional_broadcast.filter(|(head, _)| !structural(head))
+        } else if let Some((head, args)) = positional_broadcast
+            .filter(|(key, _, _)| !structural(key))
+            .map(|(key, _, args)| (key, args))
         {
             (head, args.to_vec(), true)
-        } else if let Some((head, args)) =
-            positional_broadcast.filter(|(head, _)| linalg::structural(head))
+        } else if let Some((head, args)) = positional_broadcast
+            .filter(|(key, _, _)| linalg::structural(key))
+            .map(|(key, _, args)| (key, args))
         {
             (head, args.to_vec(), true)
         } else if op == "solve_triangular" && call.args.len() >= 2 {
             (op, call.args[..2].to_vec(), false)
         } else if matches!(call.head, CallHead::User(_)) && op != "user call" {
             (op, call.args.to_vec(), false)
-        } else if matches!(op, "rowstack" | "colstack")
+        } else if matches!(head, Some(BuiltinId::Rowstack | BuiltinId::Colstack))
             && let [container] = call.args.as_ref()
             && let Key::Node(container) = self.query.key(self.module, *container)?
-            && let Some(vector) = expect_builtin_call(self.module, container, "vector")
+            && let Some(vector) = graph::expect_call(self.module, container, BuiltinId::Vector)
             && vector.named.is_empty()
         {
-            let rule = if op == "rowstack" {
+            let rule = if head == Some(BuiltinId::Rowstack) {
                 "stack rows"
             } else {
                 "stack columns"
             };
             (rule, vector.args.to_vec(), false)
-        } else if op == "record" && !call.args.is_empty() && call.named.is_empty() {
+        } else if head == Some(BuiltinId::Record) && !call.args.is_empty() && call.named.is_empty()
+        {
             ("record from table", call.args.to_vec(), false)
-        } else if op == "table" && !call.args.is_empty() && call.named.is_empty() {
+        } else if head == Some(BuiltinId::Table) && !call.args.is_empty() && call.named.is_empty() {
             ("table from record", call.args.to_vec(), false)
-        } else if op == "mul"
+        } else if head == Some(BuiltinId::Mul)
             && let Some(args) = self.vector_inner_product(&call.args)?
         {
             ("inner product", args.to_vec(), false)
-        } else if op == "mul" && tensor::matmul(self.module, &call.args) {
+        } else if head == Some(BuiltinId::Mul) && tensor::matmul(self.module, &call.args) {
             ("matrix product", call.args.to_vec(), false)
         } else {
             (op, self.module.node(node).children(), false)
         };
+        let operator = if broadcast {
+            positional_broadcast.and_then(|(key, id, _)| if key == op { id } else { None })
+        } else if op == head_op {
+            head
+        } else {
+            None
+        };
+        let chosen = op;
         let op = match (op, args.as_slice()) {
             ("complex Bessel J" | "complex Bessel I" | "complex scaled Bessel I", [v, z])
                 if bessel_range(self.module, *v, 0.0, 16.0)
@@ -1397,12 +1443,13 @@ impl<'a> Plan<'a> {
             _ => op,
         };
         let op = math::complex_rule(self.module, node, &args, op).unwrap_or(op);
+        let operator = if op == chosen { operator } else { None };
         let mut targets = Vec::with_capacity(args.len());
         for (slot, &arg) in args.iter().enumerate() {
-            if (op == "ifelse" && slot == 0)
+            if (operator == Some(BuiltinId::Ifelse) && slot == 0)
                 || (linalg::is_eigen_projection(op) && slot == 1)
                 || (linalg::is_matexp_projection(op) && slot == 2)
-                || (matches!(op, "record" | "table")
+                || (matches!(operator, Some(BuiltinId::Record | BuiltinId::Table))
                     && self.module.type_of(arg).is_some_and(record::is_passive))
             {
                 targets.push(None);
@@ -1413,6 +1460,8 @@ impl<'a> Plan<'a> {
         }
         Ok(Prepared::Step(Step {
             node,
+            operator,
+            law,
             op,
             args,
             targets,
@@ -1424,13 +1473,13 @@ impl<'a> Plan<'a> {
     fn real_rounding(
         &self,
         node: NodeId,
-        op: &str,
+        op: Option<BuiltinId>,
         call: &flatppl_core::Call,
-        broadcast: Option<(&str, &[NodeId])>,
+        broadcast: Option<(Option<BuiltinId>, &[NodeId])>,
     ) -> Result<Option<(&'static str, NodeId)>, Error> {
         let rounded = match (op, call.args.as_ref(), broadcast) {
-            ("real", [rounded], _) if call.named.is_empty() => *rounded,
-            (_, _, Some(("real", [rounded]))) => *rounded,
+            (Some(BuiltinId::Real), [rounded], _) if call.named.is_empty() => *rounded,
+            (_, _, Some((Some(BuiltinId::Real), [rounded]))) => *rounded,
             _ => return Ok(None),
         };
         let Key::Node(rounded) = self.query.key(self.module, rounded)? else {
@@ -1442,19 +1491,19 @@ impl<'a> Plan<'a> {
         let (CallHead::Builtin(head), true) = (inner.head, inner.named.is_empty()) else {
             return Ok(None);
         };
-        let (op, arg) = match (self.module.resolve(head), inner.args.as_ref()) {
-            ("broadcast", [head, arg]) => {
-                let Node::Const(head) = self.module.node(*head) else {
+        let (op, arg) = match (head, inner.args.as_ref()) {
+            (BuiltinId::Broadcast, [head, arg]) => {
+                let Some(ConstRef::Builtin(head)) = self.module.const_ref(*head) else {
                     return Ok(None);
                 };
-                (self.module.resolve(*head), *arg)
+                (head, *arg)
             }
             (op, [arg]) => (op, *arg),
             _ => return Ok(None),
         };
         let rule = match op {
-            "floor" | "ceil" => "real floor or ceil",
-            "round" => "real round",
+            BuiltinId::Floor | BuiltinId::Ceil => "real floor or ceil",
+            BuiltinId::Round => "real round",
             _ => return Ok(None),
         };
         let Some(shape) = tensor::real_shape(self.module, arg) else {
@@ -1538,18 +1587,18 @@ fn density_args(
     module: &Module,
     query: &Query<'_>,
     node: NodeId,
-) -> Option<(&'static str, Vec<NodeId>)> {
+) -> Option<(&'static str, Vec<NodeId>, Option<CatalogueId>)> {
     let named = |id, op: BuiltinId| module.const_ref(id) == Some(ConstRef::Builtin(op));
     let mapped = callbacks::density_operands(module, node);
     let (tag, params, observation, batched) = if let Some(operands) = mapped.as_ref() {
         (operands.tag, None, operands.observation, true)
-    } else if let Some(call) = expect_builtin_call(module, node, "builtin_logdensityof") {
+    } else if let Some(call) = graph::expect_call(module, node, BuiltinId::BuiltinLogdensityof) {
         let &[tag, params, observation] = call.args.as_ref() else {
             return None;
         };
         (tag, Some(params), observation, false)
     } else {
-        let call = expect_builtin_call(module, node, "broadcast")?;
+        let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
         let &[head, tag, params, observation] = call.args.as_ref() else {
             return None;
         };
@@ -1558,63 +1607,144 @@ fn density_args(
         }
         (tag, Some(params), observation, true)
     };
-    let Node::Const(tag) = module.node(tag) else {
-        return None;
-    };
-    let (rule, fields): (&str, &[&str]) = match module.resolve(*tag) {
-        "Normal" => ("Normal log density", &["mu", "sigma"]),
-        "GeneralizedNormal" => ("GeneralizedNormal log density", &["mean", "alpha", "beta"]),
-        "VonMises" => ("VonMises log density", &["mu", "kappa"]),
-        "ChiSquared" => ("ChiSquared log density", &["k"]),
-        "Pareto" => ("Pareto log density", &["shape", "scale"]),
-        "Rayleigh" => ("Rayleigh log density", &["scale"]),
-        "Weibull" => ("Weibull log density", &["shape", "scale"]),
-        "Geometric" => ("Geometric log density", &["p"]),
-        "Voigtian" => ("Voigtian log density", &["mean", "width", "sigma"]),
-        "Landau" => ("Landau log density", &["loc", "scale"]),
-        "Argus" => ("Argus log density", &["resonance", "slope", "power"]),
-        "CrystalBall" => ("CrystalBall log density", &["m0", "sigma", "alpha", "n"]),
-        "DoubleSidedCrystalBall" => (
-            "DoubleSidedCrystalBall log density",
-            &["m0", "sigmaL", "sigmaR", "alphaL", "alphaR", "nL", "nR"],
-        ),
-        "RelativisticBreitWigner" => ("RelativisticBreitWigner log density", &["mean", "width"]),
-        "BifurcatedNormal" => (
+    let tag = CatalogueId::of_const(module.const_ref(tag)?)?;
+    let (rule, fields): (&str, &[&str]) = match tag {
+        CatalogueId::Base(BuiltinId::Dist(DistId::Normal)) => {
+            ("Normal log density", &["mu", "sigma"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::GeneralizedNormal)) => {
+            ("GeneralizedNormal log density", &["mean", "alpha", "beta"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::VonMises)) => {
+            ("VonMises log density", &["mu", "kappa"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::ChiSquared)) => {
+            ("ChiSquared log density", &["k"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Pareto)) => {
+            ("Pareto log density", &["shape", "scale"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Rayleigh)) => {
+            ("Rayleigh log density", &["scale"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Weibull)) => {
+            ("Weibull log density", &["shape", "scale"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Geometric)) => ("Geometric log density", &["p"]),
+        CatalogueId::Member(MemberId::ParticlePhysics(ParticlePhysics::Voigtian)) => {
+            ("Voigtian log density", &["mean", "width", "sigma"])
+        }
+        CatalogueId::Member(MemberId::ParticlePhysics(ParticlePhysics::Landau)) => {
+            ("Landau log density", &["loc", "scale"])
+        }
+        CatalogueId::Member(MemberId::ParticlePhysics(ParticlePhysics::Argus)) => {
+            ("Argus log density", &["resonance", "slope", "power"])
+        }
+        CatalogueId::Member(MemberId::ParticlePhysics(ParticlePhysics::CrystalBall)) => {
+            ("CrystalBall log density", &["m0", "sigma", "alpha", "n"])
+        }
+        CatalogueId::Member(MemberId::ParticlePhysics(ParticlePhysics::DoubleSidedCrystalBall)) => {
+            (
+                "DoubleSidedCrystalBall log density",
+                &["m0", "sigmaL", "sigmaR", "alphaL", "alphaR", "nL", "nR"],
+            )
+        }
+        CatalogueId::Member(MemberId::ParticlePhysics(
+            ParticlePhysics::RelativisticBreitWigner,
+        )) => ("RelativisticBreitWigner log density", &["mean", "width"]),
+        CatalogueId::Member(MemberId::ParticlePhysics(ParticlePhysics::BifurcatedNormal)) => (
             "BifurcatedNormal log density",
             &["mean", "sigmaL", "sigmaR"],
         ),
-        "ContinuedPoisson" | "hep-physics::ContinuedPoisson" => {
+        CatalogueId::Member(MemberId::ParticlePhysics(ParticlePhysics::ContinuedPoisson)) => {
             ("ContinuedPoisson log density", &["rate"])
         }
-        "Categorical" if batched => ("iid Categorical log density", &["p"]),
-        "Categorical0" if batched => ("iid Categorical0 log density", &["p"]),
-        "Categorical" => ("Categorical log density", &["p"]),
-        "Categorical0" => ("Categorical0 log density", &["p"]),
-        "Cauchy" => ("Cauchy log density", &["location", "scale"]),
-        "LogNormal" => ("LogNormal log density", &["mu", "sigma"]),
-        "Exponential" => ("Exponential log density", &["rate"]),
-        "Beta" => ("Beta log density", &["alpha", "beta"]),
-        "StudentT" => ("StudentT log density", &["nu"]),
-        "Logistic" => ("Logistic log density", &["mu", "s"]),
-        "Laplace" => ("Laplace log density", &["location", "scale"]),
-        "Gamma" => ("Gamma log density", &["shape", "rate"]),
-        "InverseGamma" => ("InverseGamma log density", &["shape", "scale"]),
-        "Bernoulli" => ("Bernoulli log density", &["p"]),
-        "Binomial" => ("Binomial log density", &["n", "p"]),
-        "NegativeBinomial" => ("NegativeBinomial log density", &["alpha", "beta"]),
-        "NegativeBinomial2" => ("NegativeBinomial2 log density", &["mu", "psi"]),
-        "Poisson" => ("Poisson log density", &["rate"]),
-        "Dirichlet" if batched => ("iid Dirichlet log density", &["alpha"]),
-        "Dirichlet" => ("Dirichlet log density", &["alpha"]),
-        "MvNormal" if !batched => ("MvNormal log density", &["mu", "cov"]),
-        "Wishart" if !batched => ("Wishart log density", &["nu", "scale"]),
-        "LKJ" if !batched => ("LKJ log density", &["n", "eta"]),
-        "LKJCholesky" if !batched => ("LKJCholesky log density", &["n", "eta"]),
-        "InverseWishart" if !batched => ("InverseWishart log density", &["nu", "scale"]),
-        "Multinomial" if !batched => ("Multinomial log density", &["n", "p"]),
-        "Uniform" => ("Uniform log density", &["support"]),
+        CatalogueId::Base(BuiltinId::Dist(DistId::Categorical)) if batched => {
+            ("iid Categorical log density", &["p"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Categorical0)) if batched => {
+            ("iid Categorical0 log density", &["p"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Categorical)) => {
+            ("Categorical log density", &["p"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Categorical0)) => {
+            ("Categorical0 log density", &["p"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Cauchy)) => {
+            ("Cauchy log density", &["location", "scale"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::LogNormal)) => {
+            ("LogNormal log density", &["mu", "sigma"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Exponential)) => {
+            ("Exponential log density", &["rate"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Beta)) => {
+            ("Beta log density", &["alpha", "beta"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::StudentT)) => ("StudentT log density", &["nu"]),
+        CatalogueId::Base(BuiltinId::Dist(DistId::Logistic)) => {
+            ("Logistic log density", &["mu", "s"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Laplace)) => {
+            ("Laplace log density", &["location", "scale"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Gamma)) => {
+            ("Gamma log density", &["shape", "rate"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::InverseGamma)) => {
+            ("InverseGamma log density", &["shape", "scale"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Bernoulli)) => ("Bernoulli log density", &["p"]),
+        CatalogueId::Base(BuiltinId::Dist(DistId::Binomial)) => {
+            ("Binomial log density", &["n", "p"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::NegativeBinomial)) => {
+            ("NegativeBinomial log density", &["alpha", "beta"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::NegativeBinomial2)) => {
+            ("NegativeBinomial2 log density", &["mu", "psi"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Poisson)) => ("Poisson log density", &["rate"]),
+        CatalogueId::Base(BuiltinId::Dist(DistId::Dirichlet)) if batched => {
+            ("iid Dirichlet log density", &["alpha"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Dirichlet)) => {
+            ("Dirichlet log density", &["alpha"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::MvNormal)) if !batched => {
+            ("MvNormal log density", &["mu", "cov"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Wishart)) if !batched => {
+            ("Wishart log density", &["nu", "scale"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::LKJ)) if !batched => {
+            ("LKJ log density", &["n", "eta"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::LKJCholesky)) if !batched => {
+            ("LKJCholesky log density", &["n", "eta"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::InverseWishart)) if !batched => {
+            ("InverseWishart log density", &["nu", "scale"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Multinomial)) if !batched => {
+            ("Multinomial log density", &["n", "p"])
+        }
+        CatalogueId::Base(BuiltinId::Dist(DistId::Uniform)) => {
+            ("Uniform log density", &["support"])
+        }
         tag if !batched => batched_regression::rule(tag)?,
         _ => return None,
+    };
+    // The tag's own rule reads its support; a rewritten or regression rule does not.
+    let own = (
+        rule,
+        (!matches!(tag, CatalogueId::Member(MemberId::Regression(_)))).then_some(tag),
+    );
+    let with_law = |(found, args): (&'static str, Vec<NodeId>)| {
+        let law = if found == own.0 { own.1 } else { None };
+        (found, args, law)
     };
     if let Some(operands) = mapped {
         let mut args = fields
@@ -1627,19 +1757,19 @@ fn density_args(
             })
             .collect::<Option<Vec<_>>>()?;
         if let Some(stable) = bernoulli_logit_args(module, query, rule, &args, observation) {
-            return Some(stable);
+            return Some(with_law(stable));
         }
         if rule == "iid Dirichlet log density" {
-            return iid_dirichlet_args(module, query, node, args[0], observation);
+            return iid_dirichlet_args(module, query, node, args[0], observation).map(with_law);
         }
         args.push(observation);
-        return Some((rule, args));
+        return Some(with_law((rule, args)));
     }
     let Key::Node(params) = query.key(module, params?).ok()? else {
         return None;
     };
     let record = if batched {
-        let call = expect_builtin_call(module, params, "broadcast")?;
+        let call = graph::expect_call(module, params, BuiltinId::Broadcast)?;
         let [head] = call.args.as_ref() else {
             return None;
         };
@@ -1648,7 +1778,7 @@ fn density_args(
         }
         call
     } else {
-        expect_builtin_call(module, params, "record")?
+        graph::expect_call(module, params, BuiltinId::Record)?
     };
     let field = |name| {
         record
@@ -1662,15 +1792,18 @@ fn density_args(
         .map(|&name| field(name))
         .collect::<Option<Vec<_>>>()?;
     if let Some(stable) = bernoulli_logit_args(module, query, rule, &args, observation) {
-        return Some(stable);
+        return Some(with_law(stable));
     }
     if rule == "iid Dirichlet log density" {
-        return iid_dirichlet_args(module, query, node, args[0], observation);
+        return iid_dirichlet_args(module, query, node, args[0], observation).map(with_law);
     }
     if rule == "Uniform log density"
         && let Some([lo, hi]) = uniform_interval(module, query, args[0], batched)
     {
-        return Some(("Uniform interval log density", vec![lo, hi, observation]));
+        return Some(with_law((
+            "Uniform interval log density",
+            vec![lo, hi, observation],
+        )));
     }
     // A singleton wrapper around a probability vector shares it across all observations.
     // The inverse pass scatters the observation cotangents into that one vector.
@@ -1682,7 +1815,7 @@ fn density_args(
             return None;
         }
         if let Ok(Key::Node(wrapped)) = query.key(module, args[0])
-            && let Some(call) = expect_builtin_call(module, wrapped, "vector")
+            && let Some(call) = graph::expect_call(module, wrapped, BuiltinId::Vector)
             && let &[probabilities] = call.args.as_ref()
             && matches!(tensor::real_shape(module, probabilities), Some([_]))
         {
@@ -1696,13 +1829,13 @@ fn density_args(
                 "rowwise Categorical0 log density"
             };
             args.push(observation);
-            return Some((rule, args));
+            return Some(with_law((rule, args)));
         } else {
             return None;
         }
     }
     args.push(observation);
-    Some((rule, args))
+    Some(with_law((rule, args)))
 }
 
 fn bernoulli_logit_args(
@@ -1729,9 +1862,9 @@ fn bernoulli_logit_args(
     let CallHead::Builtin(op) = call.head else {
         return None;
     };
-    let logit = match (module.resolve(op), call.args.as_ref()) {
-        ("invlogit", [logit]) => *logit,
-        ("broadcast", [head, logit])
+    let logit = match (op, call.args.as_ref()) {
+        (BuiltinId::Invlogit, [logit]) => *logit,
+        (BuiltinId::Broadcast, [head, logit])
             if module.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Invlogit)) =>
         {
             *logit
@@ -1751,7 +1884,7 @@ fn iid_dirichlet_args(
     let Key::Node(wrapper) = query.key(module, boxed_alpha).ok()? else {
         return None;
     };
-    let wrapper = expect_builtin_call(module, wrapper, "vector")?;
+    let wrapper = graph::expect_call(module, wrapper, BuiltinId::Vector)?;
     let &[alpha] = wrapper.args.as_ref() else {
         return None;
     };
@@ -1779,7 +1912,10 @@ fn uniform_interval(
         return None;
     };
     let set = if batched {
-        let &[set] = expect_builtin_call(module, set, "vector")?.args.as_ref() else {
+        let &[set] = graph::expect_call(module, set, BuiltinId::Vector)?
+            .args
+            .as_ref()
+        else {
             return None;
         };
         let Key::Node(set) = query.key(module, set).ok()? else {
@@ -1789,7 +1925,7 @@ fn uniform_interval(
     } else {
         set
     };
-    expect_builtin_call(module, set, "interval")?
+    graph::expect_call(module, set, BuiltinId::Interval)?
         .args
         .as_ref()
         .try_into()
@@ -1799,6 +1935,11 @@ fn uniform_interval(
 struct Step<'a> {
     node: NodeId,
     op: &'a str,
+    /// The built-in whose own rule `op` applies: the call's head, or the operator of
+    /// a positional broadcast. `None` for a composite rule.
+    operator: Option<BuiltinId>,
+    /// The distribution whose own log density `op` is, if it is one.
+    law: Option<CatalogueId>,
     args: Vec<NodeId>,
     targets: Vec<Option<Key>>,
     broadcast: bool,
@@ -1932,7 +2073,7 @@ impl<'a> Step<'a> {
     }
 
     fn record_access(&self, module: &Module) -> Option<Vec<Symbol>> {
-        if matches!(self.op, "get" | "get0") {
+        if matches!(self.operator, Some(BuiltinId::Get | BuiltinId::Get0)) {
             record::access_path(module, &self.args)
         } else {
             None
@@ -1944,7 +2085,7 @@ impl<'a> Step<'a> {
             return Ok(());
         }
 
-        if self.op == "vector"
+        if self.operator == Some(BuiltinId::Vector)
             && module
                 .type_of(self.node)
                 .is_some_and(|ty| tensor::vector_of_arrays(ty).is_some())
@@ -1980,17 +2121,20 @@ impl<'a> Step<'a> {
             && self.args.iter().all(|&arg| {
                 module.type_of(arg).is_some_and(|ty| {
                     record::is_differentiable(ty)
-                        || (matches!(self.op, "record" | "table") && record::is_passive(ty))
+                        || (matches!(self.operator, Some(BuiltinId::Record | BuiltinId::Table))
+                            && record::is_passive(ty))
                 })
             })
         {
             return Ok(());
         }
-        if matches!(self.op, "get" | "get0") && tensor::full_array_cell_access(module, &self.args) {
+        if matches!(self.operator, Some(BuiltinId::Get | BuiltinId::Get0))
+            && tensor::full_array_cell_access(module, &self.args)
+        {
             return Ok(());
         }
         let nested_vector = |node| tensor::nested_vector(module, node).is_some();
-        if matches!(self.op, "get" | "get0")
+        if matches!(self.operator, Some(BuiltinId::Get | BuiltinId::Get0))
             && let [input, selector] = *self.args.as_slice()
             && module
                 .type_of(input)
@@ -2000,9 +2144,13 @@ impl<'a> Step<'a> {
             return Ok(());
         }
         let product_access = self.record_access(module).is_some()
-            || (matches!(self.op, "get" | "get0")
+            || (matches!(self.operator, Some(BuiltinId::Get | BuiltinId::Get0))
                 && (record::is_access(module, &self.args)
-                    || tuple::access(module, &self.args, i64::from(self.op == "get"))));
+                    || tuple::access(
+                        module,
+                        &self.args,
+                        i64::from(self.operator == Some(BuiltinId::Get)),
+                    )));
         if math::complex_rule_name(self.op) {
             if math::scalar_arithmetic(module, self.node)
                 && self
@@ -2030,9 +2178,11 @@ impl<'a> Step<'a> {
                 if product_access {
                     return true;
                 }
-                if self.op == "ifelse" && slot == 0 {
+                if self.operator == Some(BuiltinId::Ifelse) && slot == 0 {
                     tensor::boolean_shape(module, arg)
-                } else if matches!(self.op, "get" | "get0") && slot > 0 {
+                } else if matches!(self.operator, Some(BuiltinId::Get | BuiltinId::Get0))
+                    && slot > 0
+                {
                     let axes = tensor::index_axes(module, arg);
                     if nested_vector(self.args[0]) {
                         self.args.len() == 2 && axes.is_some_and(|rank| rank <= 1)
@@ -2052,7 +2202,7 @@ impl<'a> Step<'a> {
                         ) && slot == 0
                             && nested_vector(arg)
                         || self.op == "iid Dirichlet log density" && slot == 1 && nested_vector(arg)
-                        || self.op == "cat" && nested_vector(arg)
+                        || self.operator == Some(BuiltinId::Cat) && nested_vector(arg)
                         || self.op == "Uniform log density" && slot == 0
                         || matches!(
                             (self.op, slot),
@@ -2082,21 +2232,26 @@ impl<'a> Step<'a> {
                 "stack pullback requires equal-length vectors",
             ));
         }
-        if matches!(self.op, "cumsum" | "cummax" | "cummin" | "reverse")
-            && !matches!(tensor::real_shape(module, self.node), Some([_]))
+        if matches!(
+            self.operator,
+            Some(BuiltinId::Cumsum | BuiltinId::Cummax | BuiltinId::Cummin | BuiltinId::Reverse)
+        ) && !matches!(tensor::real_shape(module, self.node), Some([_]))
         {
             return Err(Error::new(
                 Some(self.node),
                 "cumulative and reverse pullbacks require a fixed-length real vector",
             ));
         }
-        if self.op == "prod" && !matches!(tensor::real_shape(module, self.args[0]), Some([_])) {
+        if self.operator == Some(BuiltinId::Prod)
+            && !matches!(tensor::real_shape(module, self.args[0]), Some([_]))
+        {
             return Err(Error::new(
                 Some(self.node),
                 "product pullback requires a real vector",
             ));
         }
-        if matches!(self.op, "var" | "std") && math::sample_degrees(module, self.args[0]).is_none()
+        if matches!(self.operator, Some(BuiltinId::Var | BuiltinId::Std))
+            && math::sample_degrees(module, self.args[0]).is_none()
         {
             return Err(Error::new(
                 Some(self.node),
@@ -2110,13 +2265,15 @@ impl<'a> Step<'a> {
                 "matrix exponential differentiation requires a fixed real square matrix with supported block dimensions",
             ));
         }
-        if self.op == "diag" && !matches!(tensor::real_shape(module, self.args[0]), Some([_, _])) {
+        if self.operator == Some(BuiltinId::Diag)
+            && !matches!(tensor::real_shape(module, self.args[0]), Some([_, _]))
+        {
             return Err(Error::new(
                 Some(self.node),
                 "diagonal pullback requires a real matrix",
             ));
         }
-        if self.op == "det" && !math::cofactor_shape(module, self.args[0]) {
+        if self.operator == Some(BuiltinId::Det) && !math::cofactor_shape(module, self.args[0]) {
             return Err(Error::new(
                 Some(self.node),
                 format!(
@@ -2125,14 +2282,15 @@ impl<'a> Step<'a> {
                 ),
             ));
         }
-        if self.op == "transpose" && !matches!(tensor::real_shape(module, self.node), Some([_, _]))
+        if self.operator == Some(BuiltinId::Transpose)
+            && !matches!(tensor::real_shape(module, self.node), Some([_, _]))
         {
             return Err(Error::new(
                 Some(self.node),
                 "transpose pullback requires a matrix",
             ));
         }
-        if self.op == "mul"
+        if self.operator == Some(BuiltinId::Mul)
             && !self.broadcast
             && self
                 .args

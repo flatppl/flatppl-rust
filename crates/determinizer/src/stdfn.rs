@@ -29,6 +29,7 @@
 //! A member this pass does implement, but whose call shape it cannot read (invalid
 //! arguments, wrong arity, or a shape outside the portable profile), is likewise left alone.
 
+use flatppl_core::graph;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::graph::callee_member;
@@ -36,7 +37,7 @@ use flatppl_core::{
     BuiltinId, Call, CallHead, Inputs, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar, Type,
 };
 
-use crate::density::{build_call, resolve_ref};
+use crate::density::resolve_ref;
 use crate::refuse::RefuseError;
 
 mod distances;
@@ -174,8 +175,7 @@ fn normalize_member_call(m: &mut Module, id: NodeId, member: MemberId) -> Option
     let names = flatppl_infer::builtin_catalogue().module_param_names(module, member)?;
     let arity = flatppl_infer::builtin_catalogue().module_arity(module, member)?;
     let names: Vec<_> = names.iter().map(|name| m.intern(name)).collect();
-    let offset =
-        usize::from(matches!(call.head, CallHead::Builtin(s) if m.resolve(s) == "broadcast"));
+    let offset = usize::from(matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast)));
     let bound = crate::kernel::bind_optional_call_args(
         m,
         &names,
@@ -209,13 +209,13 @@ fn lower_member_call(
     };
     if let MemberId::PyhfHelpers(member) = member_id {
         let args = pyhf::ordered_args(m, &c, member.name())?;
-        let broadcast = matches!(c.head, CallHead::Builtin(s) if m.resolve(s) == "broadcast");
+        let broadcast = matches!(c.head, CallHead::Builtin(BuiltinId::Broadcast));
         return pyhf::lower_call(m, &args, member, broadcast, pyhf_functions);
     }
     if !c.named.is_empty() {
         return None;
     }
-    if matches!(c.head, CallHead::Builtin(s) if m.resolve(s) == "broadcast") {
+    if matches!(c.head, CallHead::Builtin(BuiltinId::Broadcast)) {
         return lower_member_broadcast(m, &c.args[1..], member_id);
     }
     lower_member_function(m, &c.args, member_id)
@@ -265,7 +265,7 @@ fn lower_member_broadcast(m: &mut Module, args: &[NodeId], member: MemberId) -> 
     let mut mapped_args = Vec::with_capacity(args.len() + 1);
     mapped_args.push(function);
     mapped_args.extend_from_slice(args);
-    Some(build_call(m, "broadcast", &mapped_args))
+    Some(graph::call(m, BuiltinId::Broadcast, &mapped_args))
 }
 
 /// Whether [`lower_member_function`] expands `module.member` into base ops. Such a
@@ -357,20 +357,20 @@ fn lower_member_function(m: &mut Module, args: &[NodeId], member_id: MemberId) -
         }
         ("distances", "euclidean") => arity::<2>(args).map(|[u, v]| {
             let d = sub(m, u, v);
-            build_call(m, "l2norm", &[d])
+            graph::call(m, BuiltinId::L2norm, &[d])
         }),
         ("distances", "squared_euclidean") => arity::<2>(args).map(|[u, v]| {
             let d = sub(m, u, v);
-            let dt = build_call(m, "transpose", &[d]);
+            let dt = graph::call(m, BuiltinId::Transpose, &[d]);
             mul(m, dt, d)
         }),
         ("distances", "manhattan") => arity::<2>(args).map(|[u, v]| {
             let d = sub(m, u, v);
-            build_call(m, "l1norm", &[d])
+            graph::call(m, BuiltinId::L1norm, &[d])
         }),
         ("distances", "chebyshev") => arity::<2>(args).map(|[u, v]| {
             let d = sub(m, u, v);
-            build_call(m, "linfnorm", &[d])
+            graph::call(m, BuiltinId::Linfnorm, &[d])
         }),
         ("distances", "cosine") => arity::<2>(args).map(|[u, v]| cosine(m, u, v)),
         _ => None,
@@ -390,7 +390,7 @@ fn literal_int(m: &Module, id: NodeId) -> Option<i64> {
     match m.node(node) {
         Node::Lit(Scalar::Int(n)) => Some(*n),
         Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(s) if m.resolve(s) == "neg")
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Neg))
                 && c.args.len() == 1
                 && c.named.is_empty() =>
         {
@@ -417,28 +417,28 @@ fn lit(m: &mut Module, v: f64) -> NodeId {
     m.alloc(Node::Lit(Scalar::Real(v)))
 }
 fn add(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
-    build_call(m, "add", &[a, b])
+    graph::call(m, BuiltinId::Add, &[a, b])
 }
 fn sub(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
-    build_call(m, "sub", &[a, b])
+    graph::call(m, BuiltinId::Sub, &[a, b])
 }
 fn mul(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
-    build_call(m, "mul", &[a, b])
+    graph::call(m, BuiltinId::Mul, &[a, b])
 }
 fn divide(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
-    build_call(m, "divide", &[a, b])
+    graph::call(m, BuiltinId::Divide, &[a, b])
 }
 fn neg(m: &mut Module, a: NodeId) -> NodeId {
-    build_call(m, "neg", &[a])
+    graph::call(m, BuiltinId::Neg, &[a])
 }
 fn exp(m: &mut Module, a: NodeId) -> NodeId {
-    build_call(m, "exp", &[a])
+    graph::call(m, BuiltinId::Exp, &[a])
 }
 fn log(m: &mut Module, a: NodeId) -> NodeId {
-    build_call(m, "log", &[a])
+    graph::call(m, BuiltinId::Log, &[a])
 }
 fn sqrt(m: &mut Module, a: NodeId) -> NodeId {
-    build_call(m, "sqrt", &[a])
+    graph::call(m, BuiltinId::Sqrt, &[a])
 }
 
 /// `x * scale` with `scale` a compile-time constant.
@@ -452,10 +452,10 @@ fn scale(m: &mut Module, x: NodeId, k: f64) -> NodeId {
 fn split_at_unit(m: &mut Module, alpha: NodeId, up: NodeId, dn: NodeId, mid: NodeId) -> NodeId {
     let one = lit(m, 1.0);
     let minus_one = lit(m, -1.0);
-    let above = build_call(m, "gt", &[alpha, one]);
-    let below = build_call(m, "lt", &[alpha, minus_one]);
-    let inner = build_call(m, "ifelse", &[below, dn, mid]);
-    build_call(m, "ifelse", &[above, up, inner])
+    let above = graph::call(m, BuiltinId::Gt, &[alpha, one]);
+    let below = graph::call(m, BuiltinId::Lt, &[alpha, minus_one]);
+    let inner = graph::call(m, BuiltinId::Ifelse, &[below, dn, mid]);
+    graph::call(m, BuiltinId::Ifelse, &[above, up, inner])
 }
 
 // -- particle-physics: three-point interpolation ---------------------------
@@ -470,8 +470,8 @@ fn interp_pwlin(m: &mut Module, [left, center, right, alpha]: [NodeId; 4]) -> No
     let up = add(m, center, up_step);
     let dn = add(m, center, dn_step);
     let zero = lit(m, 0.0);
-    let nonneg = build_call(m, "ge", &[alpha, zero]);
-    build_call(m, "ifelse", &[nonneg, up, dn])
+    let nonneg = graph::call(m, BuiltinId::Ge, &[alpha, zero]);
+    graph::call(m, BuiltinId::Ifelse, &[nonneg, up, dn])
 }
 
 /// §09 `interp_pwexp`: `exp(interp_pwlin(log left, log center, log right, alpha))`.
@@ -639,8 +639,8 @@ fn interp_poly6_exp(m: &mut Module, [left, center, right, alpha]: [NodeId; 4]) -
     // Choose by sign before exp, including inside the polynomial region, so
     // an inactive reciprocal of a tiny anchor cannot poison the derivative.
     let zero = lit(m, 0.0);
-    let above = build_call(m, "gt", &[alpha, zero]);
-    let tail_arg = build_call(m, "ifelse", &[above, up_arg, dn_arg]);
+    let above = graph::call(m, BuiltinId::Gt, &[alpha, zero]);
+    let tail_arg = graph::call(m, BuiltinId::Ifelse, &[above, up_arg, dn_arg]);
     let tail_factor = exp(m, tail_arg);
     let tail = mul(m, center, tail_factor);
 
@@ -711,9 +711,9 @@ fn blatt_weisskopf(m: &mut Module, [l, p, d]: [NodeId; 3]) -> Option<NodeId> {
         let mut ratio = lit(m, f64::NAN);
         for (ell, coefficients) in BARRIER_CHI.iter().enumerate().rev() {
             let label = m.alloc(Node::Lit(Scalar::Int(ell as i64)));
-            let matches = build_call(m, "equal", &[l, label]);
+            let matches = graph::call(m, BuiltinId::Equal, &[l, label]);
             let selected = barrier_ratio(m, ell, z, coefficients);
-            ratio = build_call(m, "ifelse", &[matches, selected, ratio]);
+            ratio = graph::call(m, BuiltinId::Ifelse, &[matches, selected, ratio]);
         }
         ratio
     };
@@ -765,7 +765,7 @@ fn resonance_breitwigner(
     let re = sub(m, mass2, sigma);
     let im = mul(m, mass, running);
     let im = neg(m, im);
-    let denominator = build_call(m, "complex", &[re, im]);
+    let denominator = graph::call(m, BuiltinId::Complex, &[re, im]);
     let one = lit(m, 1.0);
     Some(divide(m, one, denominator))
 }
@@ -869,7 +869,7 @@ fn wigner_big_d(
     let g = scale(m, gamma, doubled[2]? as f64 / 2.0);
     let angle = add(m, a, g);
     let angle = neg(m, angle);
-    let phase = build_call(m, "cis", &[angle]);
+    let phase = graph::call(m, BuiltinId::Cis, &[angle]);
     Some(mul(m, phase, small))
 }
 
@@ -879,10 +879,10 @@ fn wigner_big_d(
 /// product is `transpose(u) * v` — §07 lists transposed-vector–vector as a `mul`
 /// domain, and `mul` on two plain vectors is not elementwise.
 fn cosine(m: &mut Module, u: NodeId, v: NodeId) -> NodeId {
-    let ut = build_call(m, "transpose", &[u]);
+    let ut = graph::call(m, BuiltinId::Transpose, &[u]);
     let dot = mul(m, ut, v);
-    let nu = build_call(m, "l2norm", &[u]);
-    let nv = build_call(m, "l2norm", &[v]);
+    let nu = graph::call(m, BuiltinId::L2norm, &[u]);
+    let nv = graph::call(m, BuiltinId::L2norm, &[v]);
     let denom = mul(m, nu, nv);
     let ratio = divide(m, dot, denom);
     let one = lit(m, 1.0);

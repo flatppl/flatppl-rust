@@ -1062,6 +1062,27 @@ impl Catalogue {
         })
     }
 
+    /// [`Self::distribution_scalar_support`] for the row `id`.
+    pub fn distribution_scalar_support_of(
+        &self,
+        id: flatppl_core::CatalogueId,
+    ) -> Option<ParamSet> {
+        let Some(Sig::Distribution { support, .. }) = self.distribution_sig_of(id) else {
+            return None;
+        };
+        Some(match support {
+            SupportTag::Reals => ParamSet::Reals,
+            SupportTag::PosReals => ParamSet::PosReals,
+            SupportTag::NonNegReals => ParamSet::NonNegReals,
+            SupportTag::UnitInterval => ParamSet::UnitInterval,
+            SupportTag::Integers => ParamSet::Integers,
+            SupportTag::PosIntegers => ParamSet::PosIntegers,
+            SupportTag::NonNegIntegers => ParamSet::NonNegIntegers,
+            SupportTag::Booleans => ParamSet::Booleans,
+            _ => return None,
+        })
+    }
+
     /// The value set of every real result of base function `name`, when its row
     /// states one tighter than the result type: `exp` → `PosReals`. `None` for a
     /// natural or complex result set and for a name that is no base function.
@@ -1100,6 +1121,58 @@ impl Catalogue {
     /// [`Self::distribution_param_names`]. A row that states no set reports
     /// [`ParamSet::Unconstrained`]. `None` under the same conditions as
     /// `distribution_param_names`.
+    /// The signature of the distribution row `id`.
+    fn distribution_sig_of(&self, id: flatppl_core::CatalogueId) -> Option<&Sig> {
+        let sig = match id {
+            flatppl_core::CatalogueId::Base(op) => self.base_of(op),
+            flatppl_core::CatalogueId::Member(member) => self
+                .module(member.module().name(), member.member())
+                .map(|(sig, _)| sig),
+        }?;
+        matches!(sig, Sig::Distribution { .. }).then_some(sig)
+    }
+
+    /// [`Self::distribution_param_names`] for the row `id`.
+    pub fn distribution_param_names_of(
+        &self,
+        id: flatppl_core::CatalogueId,
+    ) -> Option<Vec<String>> {
+        match self.distribution_sig_of(id)? {
+            Sig::Distribution { params, .. } => Some(params.clone()),
+            _ => None,
+        }
+    }
+
+    /// [`Self::distribution_param_sets`] for the row `id`.
+    pub fn distribution_param_sets_of(
+        &self,
+        id: flatppl_core::CatalogueId,
+    ) -> Option<Vec<ParamSet>> {
+        match self.distribution_sig_of(id)? {
+            Sig::Distribution {
+                params, param_sets, ..
+            } => Some(
+                (0..params.len())
+                    .map(|i| param_sets.get(i).copied().unwrap_or_default())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// [`Self::distribution_param_ranks`] for the row `id`.
+    pub fn distribution_param_ranks_of(&self, id: flatppl_core::CatalogueId) -> Option<Vec<usize>> {
+        match self.distribution_sig_of(id)? {
+            Sig::Distribution {
+                params,
+                param_ranks,
+                ..
+            } if param_ranks.is_empty() => Some(vec![0; params.len()]),
+            Sig::Distribution { param_ranks, .. } => Some(param_ranks.clone()),
+            _ => None,
+        }
+    }
+
     pub fn distribution_param_sets(&self, name: &str) -> Option<Vec<ParamSet>> {
         let sets = |sig: &Sig| match sig {
             Sig::Distribution {

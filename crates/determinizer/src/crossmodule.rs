@@ -6,6 +6,7 @@
 //! bindings therefore belong to an instance and a source binding, not to a
 //! file/name pair. Host names are allocated independently of that identity.
 
+use flatppl_core::BuiltinId;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -50,9 +51,7 @@ fn resolve_member<'a>(
 ) -> Option<ResolvedRef<'a>> {
     let load = src.alias_target(alias)?;
     let call = match src.node(src.binding(load).rhs) {
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(s) if src.resolve(s) == "load_module") => {
-            c
-        }
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::LoadModule)) => c,
         _ => return None,
     };
     let literal = flatppl_infer::module_source(src, call)?;
@@ -512,7 +511,7 @@ fn collect_draw_measure_module_refs(host: &Module) -> Vec<NodeId> {
         }
         let under_draw = under_draw
             || matches!(host.node(id), Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(s) if host.resolve(s) == "draw"));
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Draw)));
         if under_draw
             && matches!(
                 host.node(id),
@@ -681,8 +680,8 @@ fn graft_ref(
         }
         RefNs::Module(alias) => {
             if let Some(bid) = src.alias_target(alias)
-                && crate::density::builtin_name(src, src.binding(bid).rhs)
-                    == Some("standard_module")
+                && crate::density::builtin_op(src, src.binding(bid).rhs)
+                    == Some(BuiltinId::StandardModule)
             {
                 let alias = graft_binding(host, src, bid, ctx)?;
                 return Ok(Ref {

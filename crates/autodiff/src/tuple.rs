@@ -1,6 +1,7 @@
 //! Positional projections and cotangents for promoted tuples.
 
-use flatppl_core::graph::{build_call, expect_builtin_call};
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{Module, Node, NodeId, Scalar, Type};
 
 use crate::{Emitter, record, tensor};
@@ -22,13 +23,13 @@ fn index(module: &Module, selector: NodeId, base: i64) -> Option<usize> {
 }
 
 pub(super) fn project(module: &mut Module, tuple: NodeId, index: usize) -> NodeId {
-    if let Some(constructor) = expect_builtin_call(module, tuple, "tuple")
+    if let Some(constructor) = graph::expect_call(module, tuple, BuiltinId::Tuple)
         && let Some(&item) = constructor.args.get(index)
     {
         return item;
     }
     let selector = tensor::int(module, index as i64 + 1);
-    let get = build_call(module, "get", &[tuple, selector]);
+    let get = graph::call(module, BuiltinId::Get, &[tuple, selector]);
     if let Some(Type::Tuple(items)) = module.type_of(tuple) {
         module.set_type(get, items[index].clone());
     }
@@ -55,7 +56,7 @@ pub(super) fn fill(
             tensor::fill_typed(emitter, value, child, ty)
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(build_call(&mut emitter.module, "tuple", &values))
+    Some(graph::call(&mut emitter.module, BuiltinId::Tuple, &values))
 }
 
 pub(super) fn add(emitter: &mut Emitter, items: &[Type], terms: &[NodeId]) -> NodeId {
@@ -70,7 +71,7 @@ pub(super) fn add(emitter: &mut Emitter, items: &[Type], terms: &[NodeId]) -> No
             tensor::add_typed(emitter, ty, &children)
         })
         .collect();
-    build_call(&mut emitter.module, "tuple", &values)
+    graph::call(&mut emitter.module, BuiltinId::Tuple, &values)
 }
 
 pub(super) fn scatter(

@@ -5,6 +5,7 @@
 //! empty axes. This handles one collection input. General multi-input maps
 //! need a shape join before a computation can move outside their cell scope.
 
+use flatppl_core::BuiltinId;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{Call, CallHead, Inputs, Module, Node, NodeId, Ref, RefNs, Symbol, Type};
@@ -21,7 +22,7 @@ pub(super) fn lift_broadcast(m: &mut Module, id: NodeId) -> Option<NodeId> {
     let Node::Call(call) = m.node(id) else {
         return None;
     };
-    if !matches!(call.head, CallHead::Builtin(op) if m.resolve(op) == "broadcast")
+    if !matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast))
         || call.args.len() != 2
         || !call.named.is_empty()
     {

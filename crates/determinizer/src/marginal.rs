@@ -65,18 +65,22 @@
 //! continuous distribution are **not** enumerable → refused.
 
 use crate::density::{
-    build_call, build_record, draw_argument, expect_builtin_call, lower_measure_density, refuse,
-    resolve_ref, split_kernel_constructor,
+    build_record, draw_argument, lower_measure_density, refuse, resolve_ref,
+    split_kernel_constructor,
 };
 use crate::kernel::{Kernel, resolve_reified};
 use crate::refuse::RefuseError;
 use flatppl_convert::exponentially_modified_normal_logpdf;
+use flatppl_core::BuiltinId;
+use flatppl_core::CatalogueId;
+use flatppl_core::DistId;
+use flatppl_core::graph;
 use flatppl_core::graph::is_input_ref;
 use flatppl_core::{
     Call, CallHead, Dim, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar,
     Symbol, Type, ValueSet,
 };
-use flatppl_infer::constructors::{constructor_symbol, find_parameter as find_kwarg};
+use flatppl_infer::constructors::find_parameter as find_kwarg;
 use flatppl_model_analysis::record_marginals::{CountObservation, SharedRecordLaw};
 use flatppl_model_analysis::{
     ConjugateMatch, ConjugateRowId, measure_stochastic_ancestors, sole_named_ancestor,
@@ -100,7 +104,7 @@ pub(crate) fn lower_kchain_marginal(
 ) -> Result<NodeId, RefuseError> {
     // --- 1. Match the kchain node: exactly one base measure + one kernel. ---
     let (m_arg, k_arg) = {
-        let c = expect_builtin_call(m, node, "kchain")
+        let c = graph::expect_call(m, node, BuiltinId::Kchain)
             .ok_or_else(|| refuse(node, m, "expected kchain"))?;
         // A multi-step chain `kchain(M, K1, K2, …)` marginalizes several
         // intermediate latents; only the single-step case is in scope here.
@@ -203,7 +207,7 @@ fn resolve_latent(m: &Module, m_arg: NodeId) -> Option<Latent> {
     let (resolved, _) = resolve_ref(m, m_arg);
 
     // Strip an optional `lawof(...)`.
-    let inner = match expect_builtin_call(m, resolved, "lawof") {
+    let inner = match graph::expect_call(m, resolved, BuiltinId::Lawof) {
         Some(law) if law.args.len() == 1 => {
             let (i, _) = resolve_ref(m, law.args[0]);
             i
@@ -213,7 +217,7 @@ fn resolve_latent(m: &Module, m_arg: NodeId) -> Option<Latent> {
     };
 
     // `record(name = X)` with exactly one field → X is the latent value.
-    let (value, field) = if let Some(rec) = expect_builtin_call(m, inner, "record") {
+    let (value, field) = if let Some(rec) = graph::expect_call(m, inner, BuiltinId::Record) {
         if !rec.args.is_empty() || rec.named.len() != 1 {
             return None;
         }
@@ -224,7 +228,7 @@ fn resolve_latent(m: &Module, m_arg: NodeId) -> Option<Latent> {
     };
 
     // `draw(dist)` → dist; or a bare `dist` constructor.
-    let dist = if let Some(draw) = expect_builtin_call(m, value, "draw") {
+    let dist = if let Some(draw) = graph::expect_call(m, value, BuiltinId::Draw) {
         if draw.args.len() != 1 {
             return None;
         }
@@ -262,12 +266,14 @@ pub(crate) fn classify_atoms(m: &mut Module, dist: NodeId) -> Option<Vec<i64>> {
             .find(|(key, _)| m.resolve(*key) == name)
             .map(|(_, value)| *value)
     };
-    let name = m.resolve(sym);
+    let CatalogueId::Base(family) = sym else {
+        return None;
+    };
 
-    match name {
+    match family {
         // Bernoulli: support `booleans`, integer variate {0, 1} — always finite.
         // Cross-check the inferred support to guard against a mis-typed node.
-        "Bernoulli" => {
+        BuiltinId::Dist(DistId::Bernoulli) => {
             if support_subset_of(m, dist, &ValueSet::Booleans) {
                 Some(vec![0, 1])
             } else {
@@ -277,14 +283,18 @@ pub(crate) fn classify_atoms(m: &mut Module, dist: NodeId) -> Option<Vec<i64>> {
         // Categorical(p): atoms {1, …, n}; Categorical0(p): atoms {0, …, n-1}.
         // n = the static length of `p`. The support is the infinite `posintegers`
         // (Categorical) — finiteness comes from `p`'s vector length.
-        "Categorical" | "Categorical0" => {
+        BuiltinId::Dist(DistId::Categorical) | BuiltinId::Dist(DistId::Categorical0) => {
             let p = parameter("p")?;
-            let base = if name == "Categorical" { 1 } else { 0 };
+            let base = if family == BuiltinId::Dist(DistId::Categorical) {
+                1
+            } else {
+                0
+            };
             let n = static_vector_len(m, p)?;
             bounded(n).then(|| (0..n).map(|i| base + i).collect())
         }
         // Binomial(n, p): atoms {0, …, n}, n+1 of them; n must be a static int.
-        "Binomial" => {
+        BuiltinId::Dist(DistId::Binomial) => {
             let n = static_int(m, parameter("n")?)?;
             // n+1 atoms (inclusive of 0 and n).
             (0..MAX_ATOMS).contains(&n).then(|| (0..=n).collect())
@@ -519,7 +529,7 @@ fn variate_like_kernel(m: &Module, v: NodeId, record_field: Option<Symbol>) -> O
         return Some(v);
     };
     let (resolved, _) = resolve_ref(m, v);
-    let rec = expect_builtin_call(m, resolved, "record")?;
+    let rec = graph::expect_call(m, resolved, BuiltinId::Record)?;
     rec.named
         .iter()
         .find(|na| na.name == field)
@@ -542,16 +552,20 @@ fn build_conjugate_marginal(
     latent_sym: Symbol,
     exempt: &[NodeId],
 ) -> Option<Result<MarginalForm, RefuseError>> {
-    let prior = constructor_symbol(m, latent_dist)?;
-    if matches!(m.resolve(prior), "MvNormal" | "Dirichlet") {
+    let prior = graph::constructor_id(m, latent_dist)?;
+    if let CatalogueId::Base(
+        prior @ (BuiltinId::Dist(DistId::MvNormal) | BuiltinId::Dist(DistId::Dirichlet)),
+    ) = prior
+    {
         let (_, prior_kwargs) = split_kernel_constructor(m, latent_dist)?;
         let (lik, lik_kwargs) = split_kernel_constructor(m, lik_dist)?;
-        if m.resolve(prior) == "MvNormal" {
-            if m.resolve(lik) != "MvNormal" {
+        if prior == BuiltinId::Dist(DistId::MvNormal) {
+            if lik != CatalogueId::Base(BuiltinId::Dist(DistId::MvNormal)) {
                 return None;
             }
             return gaussian::marginal(m, latent_sym, &prior_kwargs, &lik_kwargs);
         }
+        let lik = m.intern(lik.name());
         return dirichlet::marginal(m, latent_sym, &prior_kwargs, &lik_kwargs, lik, exempt);
     }
 
@@ -644,15 +658,16 @@ fn resolve_likelihood(m: &Module, body: NodeId) -> Option<Likelihood> {
     let (resolved, _) = resolve_ref(m, body);
 
     // Optional single-field `record(field = X)` wrapper → remember the field.
-    let (inner, record_field) = if let Some(rec) = expect_builtin_call(m, resolved, "record") {
-        if !rec.args.is_empty() || rec.named.len() != 1 {
-            return None;
-        }
-        let (val, _) = resolve_ref(m, rec.named[0].value);
-        (val, Some(rec.named[0].name))
-    } else {
-        (resolved, None)
-    };
+    let (inner, record_field) =
+        if let Some(rec) = graph::expect_call(m, resolved, BuiltinId::Record) {
+            if !rec.args.is_empty() || rec.named.len() != 1 {
+                return None;
+            }
+            let (val, _) = resolve_ref(m, rec.named[0].value);
+            (val, Some(rec.named[0].name))
+        } else {
+            (resolved, None)
+        };
 
     // Optional `draw(dist)` → dist.
     let dist = if let Some(inner_dist) = draw_argument(m, inner) {
@@ -675,7 +690,7 @@ fn resolve_likelihood(m: &Module, body: NodeId) -> Option<Likelihood> {
 fn wrap_like_kernel(m: &mut Module, marginal: NodeId, record_field: Option<Symbol>) -> NodeId {
     match record_field {
         Some(field) => {
-            let drawn = build_call(m, "draw", &[marginal]);
+            let drawn = graph::call(m, BuiltinId::Draw, &[marginal]);
             build_record(m, &[(field, drawn)])
         }
         None => marginal,
@@ -712,12 +727,12 @@ fn real(m: &mut Module, v: f64) -> NodeId {
 /// `log B(x, y) = loggamma(x) + loggamma(y) − loggamma(x + y)`. `loggamma` is a §07
 /// builtin ("Elementary functions", domain `posreals`); §07 names no log-beta.
 fn build_logbeta(m: &mut Module, x: NodeId, y: NodeId) -> NodeId {
-    let lx = build_call(m, "loggamma", &[x]);
-    let ly = build_call(m, "loggamma", &[y]);
-    let sum = build_call(m, "add", &[x, y]);
-    let lxy = build_call(m, "loggamma", &[sum]);
-    let num = build_call(m, "add", &[lx, ly]);
-    build_call(m, "sub", &[num, lxy])
+    let lx = graph::call(m, BuiltinId::Loggamma, &[x]);
+    let ly = graph::call(m, BuiltinId::Loggamma, &[y]);
+    let sum = graph::call(m, BuiltinId::Add, &[x, y]);
+    let lxy = graph::call(m, BuiltinId::Loggamma, &[sum]);
+    let num = graph::call(m, BuiltinId::Add, &[lx, ly]);
+    graph::call(m, BuiltinId::Sub, &[num, lxy])
 }
 
 /// Normal–Normal (conjugate mean) marginal builder:
@@ -735,11 +750,11 @@ fn build_normal_normal_marginal(
     // sqrt(add(pow(σ0, 2), pow(σ, 2))): the marginal stddev is the root of the
     // summed variances (prior + likelihood).
     let two_a = m.alloc(Node::Lit(Scalar::Real(2.0)));
-    let var0 = build_call(m, "pow", &[sigma0, two_a]);
+    let var0 = graph::call(m, BuiltinId::Pow, &[sigma0, two_a]);
     let two_b = m.alloc(Node::Lit(Scalar::Real(2.0)));
-    let var = build_call(m, "pow", &[sigma, two_b]);
-    let var_sum = build_call(m, "add", &[var0, var]);
-    let sigma_marginal = build_call(m, "sqrt", &[var_sum]);
+    let var = graph::call(m, BuiltinId::Pow, &[sigma, two_b]);
+    let var_sum = graph::call(m, BuiltinId::Add, &[var0, var]);
+    let sigma_marginal = graph::call(m, BuiltinId::Sqrt, &[var_sum]);
 
     Some(MarginalForm::Measure(build_constructor(
         m,
@@ -797,24 +812,24 @@ fn build_beta_binomial_logpmf(m: &mut Module, params: &[NodeId], variates: &[Nod
     let [alpha, beta, n] = [params[0], params[1], params[2]];
 
     let one = real(m, 1.0);
-    let n1 = build_call(m, "add", &[n, one]);
-    let k1 = build_call(m, "add", &[k, one]);
+    let n1 = graph::call(m, BuiltinId::Add, &[n, one]);
+    let k1 = graph::call(m, BuiltinId::Add, &[k, one]);
     // `n − k` serves both the binomial coefficient and the posterior beta's second shape.
-    let nk = build_call(m, "sub", &[n, k]);
-    let nk1 = build_call(m, "add", &[nk, one]);
-    let lg_n1 = build_call(m, "loggamma", &[n1]);
-    let lg_k1 = build_call(m, "loggamma", &[k1]);
-    let lg_nk1 = build_call(m, "loggamma", &[nk1]);
-    let coeff = build_call(m, "sub", &[lg_n1, lg_k1]);
-    let coeff = build_call(m, "sub", &[coeff, lg_nk1]);
+    let nk = graph::call(m, BuiltinId::Sub, &[n, k]);
+    let nk1 = graph::call(m, BuiltinId::Add, &[nk, one]);
+    let lg_n1 = graph::call(m, BuiltinId::Loggamma, &[n1]);
+    let lg_k1 = graph::call(m, BuiltinId::Loggamma, &[k1]);
+    let lg_nk1 = graph::call(m, BuiltinId::Loggamma, &[nk1]);
+    let coeff = graph::call(m, BuiltinId::Sub, &[lg_n1, lg_k1]);
+    let coeff = graph::call(m, BuiltinId::Sub, &[coeff, lg_nk1]);
 
-    let post_a = build_call(m, "add", &[k, alpha]);
-    let post_b = build_call(m, "add", &[nk, beta]);
+    let post_a = graph::call(m, BuiltinId::Add, &[k, alpha]);
+    let post_b = graph::call(m, BuiltinId::Add, &[nk, beta]);
     let post = build_logbeta(m, post_a, post_b);
     let prior = build_logbeta(m, alpha, beta);
-    let ratio = build_call(m, "sub", &[post, prior]);
+    let ratio = graph::call(m, BuiltinId::Sub, &[post, prior]);
 
-    build_call(m, "add", &[coeff, ratio])
+    graph::call(m, BuiltinId::Add, &[coeff, ratio])
 }
 
 /// Exponential-prior-on-the-VARIANCE marginal builder:
@@ -830,10 +845,10 @@ fn build_exponential_variance_marginal(
     let mu = find_kwarg(m, lik_kwargs, "mu")?;
 
     let two = real(m, 2.0);
-    let two_rate = build_call(m, "mul", &[two, rate]);
-    let root = build_call(m, "sqrt", &[two_rate]);
+    let two_rate = graph::call(m, BuiltinId::Mul, &[two, rate]);
+    let root = graph::call(m, BuiltinId::Sqrt, &[two_rate]);
     let one = real(m, 1.0);
-    let scale = build_call(m, "divide", &[one, root]);
+    let scale = graph::call(m, BuiltinId::Divide, &[one, root]);
 
     Some(MarginalForm::Measure(build_constructor(
         m,
@@ -881,32 +896,32 @@ fn build_scaled_t_logpdf(m: &mut Module, params: &[NodeId], variates: &[NodeId])
     let [shape, beta, mu] = [params[0], params[1], params[2]];
 
     let two = real(m, 2.0);
-    let nu = build_call(m, "mul", &[two, shape]);
-    let ratio = build_call(m, "divide", &[beta, shape]);
-    let s = build_call(m, "sqrt", &[ratio]);
+    let nu = graph::call(m, BuiltinId::Mul, &[two, shape]);
+    let ratio = graph::call(m, BuiltinId::Divide, &[beta, shape]);
+    let s = graph::call(m, BuiltinId::Sqrt, &[ratio]);
 
     let one = real(m, 1.0);
-    let nu1 = build_call(m, "add", &[nu, one]);
-    let half_nu1 = build_call(m, "divide", &[nu1, two]);
-    let half_nu = build_call(m, "divide", &[nu, two]);
+    let nu1 = graph::call(m, BuiltinId::Add, &[nu, one]);
+    let half_nu1 = graph::call(m, BuiltinId::Divide, &[nu1, two]);
+    let half_nu = graph::call(m, BuiltinId::Divide, &[nu, two]);
     let half = real(m, 0.5);
 
-    let log_s = build_call(m, "log", &[s]);
-    let root_nu = build_call(m, "sqrt", &[nu]);
-    let log_root_nu = build_call(m, "log", &[root_nu]);
+    let log_s = graph::call(m, BuiltinId::Log, &[s]);
+    let root_nu = graph::call(m, BuiltinId::Sqrt, &[nu]);
+    let log_root_nu = graph::call(m, BuiltinId::Log, &[root_nu]);
     let logb = build_logbeta(m, half_nu, half);
-    let norm = build_call(m, "add", &[log_s, log_root_nu]);
-    let norm = build_call(m, "add", &[norm, logb]);
+    let norm = graph::call(m, BuiltinId::Add, &[log_s, log_root_nu]);
+    let norm = graph::call(m, BuiltinId::Add, &[norm, logb]);
 
-    let dev = build_call(m, "sub", &[y, mu]);
-    let z = build_call(m, "divide", &[dev, s]);
-    let z2 = build_call(m, "pow", &[z, two]);
-    let z2_nu = build_call(m, "divide", &[z2, nu]);
-    let shaped = build_call(m, "log1p", &[z2_nu]);
-    let tail = build_call(m, "mul", &[half_nu1, shaped]);
+    let dev = graph::call(m, BuiltinId::Sub, &[y, mu]);
+    let z = graph::call(m, BuiltinId::Divide, &[dev, s]);
+    let z2 = graph::call(m, BuiltinId::Pow, &[z, two]);
+    let z2_nu = graph::call(m, BuiltinId::Divide, &[z2, nu]);
+    let shaped = graph::call(m, BuiltinId::Log1p, &[z2_nu]);
+    let tail = graph::call(m, BuiltinId::Mul, &[half_nu1, shaped]);
 
-    let total = build_call(m, "add", &[norm, tail]);
-    build_call(m, "neg", &[total])
+    let total = graph::call(m, BuiltinId::Add, &[norm, tail]);
+    graph::call(m, BuiltinId::Neg, &[total])
 }
 
 /// Exponential-prior-on-the-MEAN marginal builder. `y = v + σ·ε` with `v ~ Exponential(λ)`
@@ -1017,17 +1032,17 @@ fn build_shared_gamma_poisson_logpmf(
         let record = build_record(m, &[(alpha_name, alpha), (beta_name, beta)]);
         let family = m.intern("NegativeBinomial");
         let kernel = m.alloc(Node::Const(family));
-        let term = build_call(m, "builtin_logdensityof", &[kernel, record, value]);
+        let term = graph::call(m, BuiltinId::BuiltinLogdensityof, &[kernel, record, value]);
         terms.push(term);
         // Widen before adding. Invalid earlier counts must not turn a later
         // predictive's positive shape into a new parameter-domain error.
-        let count = build_call(m, "real", &[value]);
-        let nonnegative = build_call(m, "ge", &[count, zero]);
-        let finite = build_call(m, "isfinite", &[count]);
-        let valid = build_call(m, "land", &[finite, nonnegative]);
-        let safe = build_call(m, "ifelse", &[valid, count, zero]);
-        alpha = build_call(m, "add", &[alpha, safe]);
-        beta = build_call(m, "add", &[beta, one]);
+        let count = graph::call(m, BuiltinId::Real, &[value]);
+        let nonnegative = graph::call(m, BuiltinId::Ge, &[count, zero]);
+        let finite = graph::call(m, BuiltinId::Isfinite, &[count]);
+        let valid = graph::call(m, BuiltinId::Land, &[finite, nonnegative]);
+        let safe = graph::call(m, BuiltinId::Ifelse, &[valid, count, zero]);
+        alpha = graph::call(m, BuiltinId::Add, &[alpha, safe]);
+        beta = graph::call(m, BuiltinId::Add, &[beta, one]);
     }
     crate::density::fold_add(m, &terms)
 }
@@ -1072,51 +1087,51 @@ fn build_shared_latent_normal_logpdf(
     let mut precisions = Vec::with_capacity(sigmas.len());
     let mut devs = Vec::with_capacity(sigmas.len());
     for (&sigma, &x) in sigmas.iter().zip(variates) {
-        let var = build_call(m, "pow", &[sigma, two]);
+        let var = graph::call(m, BuiltinId::Pow, &[sigma, two]);
         vars.push(var);
-        precisions.push(build_call(m, "divide", &[one, var]));
-        devs.push(build_call(m, "sub", &[x, mu0]));
+        precisions.push(graph::call(m, BuiltinId::Divide, &[one, var]));
+        devs.push(graph::call(m, BuiltinId::Sub, &[x, mu0]));
     }
 
     // k = s₀²·Σdᵢ, the rank-one term both corrections divide by.
-    let prior_var = build_call(m, "pow", &[s0, two]);
+    let prior_var = graph::call(m, BuiltinId::Pow, &[s0, two]);
     let precision_sum = crate::density::fold_add(m, &precisions);
-    let k = build_call(m, "mul", &[prior_var, precision_sum]);
+    let k = graph::call(m, BuiltinId::Mul, &[prior_var, precision_sum]);
 
     // rᵀΣ⁻¹r = Σdᵢrᵢ² − s₀²T²/(1 + k).
     let weighted: Vec<NodeId> = precisions
         .iter()
         .zip(&devs)
-        .map(|(&d, &r)| build_call(m, "mul", &[d, r]))
+        .map(|(&d, &r)| graph::call(m, BuiltinId::Mul, &[d, r]))
         .collect();
     let t = crate::density::fold_add(m, &weighted);
     let squared: Vec<NodeId> = precisions
         .iter()
         .zip(&devs)
         .map(|(&d, &r)| {
-            let r2 = build_call(m, "pow", &[r, two]);
-            build_call(m, "mul", &[d, r2])
+            let r2 = graph::call(m, BuiltinId::Pow, &[r, two]);
+            graph::call(m, BuiltinId::Mul, &[d, r2])
         })
         .collect();
     let diag_quad = crate::density::fold_add(m, &squared);
-    let t2 = build_call(m, "pow", &[t, two]);
-    let correction_num = build_call(m, "mul", &[prior_var, t2]);
-    let denom = build_call(m, "add", &[one, k]);
-    let correction = build_call(m, "divide", &[correction_num, denom]);
-    let quad = build_call(m, "sub", &[diag_quad, correction]);
+    let t2 = graph::call(m, BuiltinId::Pow, &[t, two]);
+    let correction_num = graph::call(m, BuiltinId::Mul, &[prior_var, t2]);
+    let denom = graph::call(m, BuiltinId::Add, &[one, k]);
+    let correction = graph::call(m, BuiltinId::Divide, &[correction_num, denom]);
+    let quad = graph::call(m, BuiltinId::Sub, &[diag_quad, correction]);
 
     // −½[ N·log2π + Σ log vᵢ + log1p(k) + quad ], flat so `quad` stays a lone literal.
     let count = real(m, sigmas.len() as f64);
     let log_2pi = real(m, LOG_2PI);
-    let mut terms = vec![build_call(m, "mul", &[count, log_2pi])];
+    let mut terms = vec![graph::call(m, BuiltinId::Mul, &[count, log_2pi])];
     for &var in &vars {
-        terms.push(build_call(m, "log", &[var]));
+        terms.push(graph::call(m, BuiltinId::Log, &[var]));
     }
-    terms.push(build_call(m, "log1p", &[k]));
+    terms.push(graph::call(m, BuiltinId::Log1p, &[k]));
     terms.push(quad);
     let total = crate::density::fold_add(m, &terms);
     let neg_half = real(m, -0.5);
-    build_call(m, "mul", &[neg_half, total])
+    graph::call(m, BuiltinId::Mul, &[neg_half, total])
 }
 
 // ---------------------------------------------------------------------------

@@ -10,6 +10,8 @@
 //! table (`apply_rule`) is the single extension point.
 
 use crate::refuse::RefuseError;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 pub(crate) use flatppl_core::graph::rebuild_with_children;
 use flatppl_core::{BindingId, CallHead, Idx, Module, Node, NodeId, Scalar, Symbol};
 use flatppl_infer::ModuleBundle;
@@ -18,37 +20,37 @@ use flatppl_optimise::RulePolicy;
 /// The measure-algebra vocabulary: op names whose presence signals a node that
 /// must be eliminated before the module is FlatPDL-conformant. This list matches
 /// the spec §04 / §06 measure-layer operations listed in the task brief.
-const MEASURE_VOCAB: &[&str] = &[
-    "draw",
-    "lawof",
-    "kernelof",
-    "joint",
-    "iid",
-    "jointchain",
-    "kchain",
-    "markovchain",
-    "kscan",
-    "superpose",
-    "weighted",
-    "logweighted",
-    "normalize",
-    "tilt",
-    "truncate",
-    "pushfwd",
-    "locscale",
-    "bayesupdate",
-    "disintegrate",
-    "restrict",
-    "logdensityof",
-    "densityof",
-    "rand",
+const MEASURE_VOCAB: &[BuiltinId] = &[
+    BuiltinId::Draw,
+    BuiltinId::Lawof,
+    BuiltinId::Kernelof,
+    BuiltinId::Joint,
+    BuiltinId::Iid,
+    BuiltinId::Jointchain,
+    BuiltinId::Kchain,
+    BuiltinId::Markovchain,
+    BuiltinId::Kscan,
+    BuiltinId::Superpose,
+    BuiltinId::Weighted,
+    BuiltinId::Logweighted,
+    BuiltinId::Normalize,
+    BuiltinId::Tilt,
+    BuiltinId::Truncate,
+    BuiltinId::Pushfwd,
+    BuiltinId::Locscale,
+    BuiltinId::Bayesupdate,
+    BuiltinId::Disintegrate,
+    BuiltinId::Restrict,
+    BuiltinId::Logdensityof,
+    BuiltinId::Densityof,
+    BuiltinId::Rand,
     // `totalmass` is OUT of FlatPDL: it is a query op that takes a measure, which
     // is no longer a value (see ARCHITECTURE.md "Lowering" and the FlatPDL boundary in
     // this crate's `lib.rs` header). It must be eliminated (refused, in this MVP) like
     // any other measure-layer op — never emitted.
-    "totalmass",
-    "likelihoodof",
-    "joint_likelihood",
+    BuiltinId::Totalmass,
+    BuiltinId::Likelihoodof,
+    BuiltinId::JointLikelihood,
 ];
 
 /// Transform `m` into a FlatPDL-conformant module, or return the first construct
@@ -322,7 +324,16 @@ fn determinize_inner(
         // deterministic intermediates may also be dead. Prune their draws
         // before the generic scan can reject an unreachable measure node.
         if let Some(roots) = roots
-            && find_op_node(&work, &["logdensityof", "densityof", "totalmass", "rand"]).is_none()
+            && find_op_node(
+                &work,
+                &[
+                    BuiltinId::Logdensityof,
+                    BuiltinId::Densityof,
+                    BuiltinId::Totalmass,
+                    BuiltinId::Rand,
+                ],
+            )
+            .is_none()
         {
             // Applying an explicit stochastic boundary can remove the final
             // draw dependency from a deterministic derived-value query.
@@ -428,7 +439,7 @@ fn determinize_inner(
                 }
             }
             Some((bid, node_id)) => {
-                has_mass_queries |= is_op(&work, node_id, "totalmass");
+                has_mass_queries |= is_op(&work, node_id, BuiltinId::Totalmass);
                 if let Err(error) = apply_rule(
                     &mut work,
                     bid,
@@ -458,9 +469,9 @@ fn determinize_inner(
 }
 
 fn needs_posterior_operands(m: &Module, id: NodeId) -> bool {
-    match crate::density::builtin_name(m, id) {
-        Some("totalmass") => true,
-        Some("logdensityof" | "densityof") => {
+    match crate::density::builtin_op(m, id) {
+        Some(BuiltinId::Totalmass) => true,
+        Some(BuiltinId::Logdensityof | BuiltinId::Densityof) => {
             let Node::Call(call) = m.node(id) else {
                 return false;
             };
@@ -468,7 +479,7 @@ fn needs_posterior_operands(m: &Module, id: NodeId) -> bool {
                 is_op(
                     m,
                     flatppl_core::graph::resolve_ref(m, measure).0,
-                    "normalize",
+                    BuiltinId::Normalize,
                 )
             })
         }
@@ -553,42 +564,54 @@ fn find_measure_node(m: &Module) -> Option<(BindingId, NodeId)> {
     // Apply an enclosing callback before lowering queries whose measure object
     // is still one of that callback's unbound inputs.
     for ops in [
-        &["logdensityof", "densityof", "totalmass"][..],
-        &["rand"][..],
+        &[
+            BuiltinId::Logdensityof,
+            BuiltinId::Densityof,
+            BuiltinId::Totalmass,
+        ][..],
+        &[BuiltinId::Rand][..],
     ] {
         if let Some(hit) = find_op_node_in_scope(m, ops, true) {
             return Some(hit);
         }
     }
-    if let Some(hit) = find_op_node(m, &["logdensityof", "densityof", "totalmass"]) {
+    if let Some(hit) = find_op_node(
+        m,
+        &[
+            BuiltinId::Logdensityof,
+            BuiltinId::Densityof,
+            BuiltinId::Totalmass,
+        ],
+    ) {
         return Some(hit);
     }
-    if let Some(hit) = find_op_node(m, &["rand"]) {
+    if let Some(hit) = find_op_node(m, &[BuiltinId::Rand]) {
         return Some(hit);
     }
-    find_op_node(m, &[flatppl_core::LOG_INTERVAL_MASS])
+    find_op_node(m, &[BuiltinId::LogIntervalMass])
         .or_else(|| find_node(m, |id| is_measure_layer(m, id)))
 }
 
 /// Find the first node (outermost, BFS) whose builtin head is named one of
 /// `ops`, including broadcast density queries, scanning bindings in source order.
-fn find_op_node(m: &Module, ops: &[&str]) -> Option<(BindingId, NodeId)> {
+fn find_op_node(m: &Module, ops: &[BuiltinId]) -> Option<(BindingId, NodeId)> {
     find_op_node_in_scope(m, ops, false)
 }
 
 fn find_op_node_in_scope(
     m: &Module,
-    ops: &[&str],
+    ops: &[BuiltinId],
     skip_reified: bool,
 ) -> Option<(BindingId, NodeId)> {
-    let density_queries = ops.contains(&"logdensityof") || ops.contains(&"densityof");
+    let density_queries =
+        ops.contains(&BuiltinId::Logdensityof) || ops.contains(&BuiltinId::Densityof);
     find_node_in_scope(m, skip_reified, |id| {
         matches!(m.node(id), Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(sym) if ops.contains(&m.resolve(sym))))
+            if matches!(c.head, CallHead::Builtin(op) if ops.contains(&op)))
             || (density_queries
                 && crate::density::broadcast_query_head(m, id)
-                    .is_some_and(|head| ops.contains(&m.resolve(head))))
-            || (ops.contains(&"totalmass")
+                    .is_some_and(|head| ops.contains(&head)))
+            || (ops.contains(&BuiltinId::Totalmass)
                 && crate::density::integral::log_stable_interval_query(m, id).is_some())
     })
 }
@@ -654,12 +677,12 @@ fn match_get_disintegrate(m: &Module, node: NodeId) -> Option<(NodeId, i64)> {
     let CallHead::Builtin(sym) = c.head else {
         return None;
     };
-    if m.resolve(sym) != "get" || c.args.len() != 2 || !c.named.is_empty() {
+    if sym != BuiltinId::Get || c.args.len() != 2 || !c.named.is_empty() {
         return None;
     }
     // arg0 must resolve (through its alias chain) to a `disintegrate(…)` call.
     let (target, _) = crate::density::resolve_ref(m, c.args[0]);
-    if crate::density::builtin_name(m, target) != Some("disintegrate") {
+    if crate::density::builtin_op(m, target) != Some(BuiltinId::Disintegrate) {
         return None;
     }
     // arg1 is the 1-based tuple index literal (`get(tmp, k+1)`, syntax/parser.rs).
@@ -703,7 +726,7 @@ pub(crate) fn desugar_restrict_or_disintegrate_once(
 ) -> Result<bool, RefuseError> {
     if let Some((bid, node)) = find_get_disintegrate(m) {
         desugar_get_disintegrate(m, bid, node)?;
-    } else if let Some((bid, node)) = find_op_node(m, &["restrict"]) {
+    } else if let Some((bid, node)) = find_op_node(m, &[BuiltinId::Restrict]) {
         desugar_restrict(m, bid, node)?;
     } else {
         return Ok(false);
@@ -802,15 +825,8 @@ fn desugar_restrict(
 /// as arguments to `logdensityof`/`densityof` in Task 3+. Scanning by op name
 /// (not type) ensures we target algebra operations, not their primitive operands.
 fn is_measure_layer(m: &Module, id: NodeId) -> bool {
-    if let Node::Call(c) = m.node(id)
-        && let CallHead::Builtin(sym) = c.head
-    {
-        let name = m.resolve(sym);
-        if MEASURE_VOCAB.contains(&name) {
-            return true;
-        }
-    }
-    false
+    matches!(m.node(id), Node::Call(c)
+        if matches!(c.head, CallHead::Builtin(op) if MEASURE_VOCAB.contains(&op)))
 }
 
 /// Attempt to rewrite `target_node` (inside `bid`'s subtree) using the first
@@ -842,14 +858,14 @@ fn apply_rule(
     }
 
     if let Some(interval) = crate::density::integral::log_stable_interval_query(m, target_node) {
-        let root = crate::density::build_call(m, flatppl_core::LOG_INTERVAL_MASS, &interval);
+        let root = graph::call(m, BuiltinId::LogIntervalMass, &interval);
         let rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, root);
         m.set_binding_rhs(bid, rhs);
         sweep_dead_measure_bindings(m);
         return Ok(());
     }
 
-    if is_op(m, target_node, "totalmass") {
+    if is_op(m, target_node, BuiltinId::Totalmass) {
         let Node::Call(call) = m.node(target_node) else {
             unreachable!()
         };
@@ -873,10 +889,10 @@ fn apply_rule(
             .ok_or_else(|| {
                 crate::density::refuse(target_node, m, "totalmass needs a closed-form mass")
             })??;
-        let root = if let Some(exp) = flatppl_core::graph::expect_builtin_call(m, root, "exp")
+        let root = if let Some(exp) = graph::expect_call(m, root, BuiltinId::Exp)
             && let [log_mass] = *exp.args
         {
-            crate::density::build_call(m, flatppl_core::MASS_FROM_LOG, &[log_mass])
+            graph::call(m, BuiltinId::MassFromLog, &[log_mass])
         } else {
             root
         };
@@ -891,8 +907,8 @@ fn apply_rule(
     // same [`crate::density::lower_density_core`] dispatch, wrapped in `exp` —
     // §06: `densityof(M,x) = exp(logdensityof(M,x))`); only the final lowering
     // call differs.
-    let is_logdensityof = is_op(m, target_node, "logdensityof");
-    let is_densityof = is_op(m, target_node, "densityof");
+    let is_logdensityof = is_op(m, target_node, BuiltinId::Logdensityof);
+    let is_densityof = is_op(m, target_node, BuiltinId::Densityof);
     if is_logdensityof || is_densityof {
         // Defer-and-reloop for a cross-module query TARGET (GAP D). When the
         // query's measure target is (or resolves via a `(%ref self …)` alias chain to)
@@ -943,7 +959,7 @@ fn apply_rule(
     // --- rand / builtin_sample: sampling-side slice ---
     // `rand(lawof(M), rng)` threads an RNG through M's generative subgraph,
     // replacing each `draw(mᵢ)` with `builtin_sample(rngᵢ, mᵢ, inputᵢ)` (spec §07).
-    if is_op(m, target_node, "rand") {
+    if is_op(m, target_node, BuiltinId::Rand) {
         let new_root = crate::sample::lower_rand(m, bid, target_node, options.preserve_rand_tuple)?;
         if let Some(observer) = &mut sampling.observer {
             let measures = m.take_sampled_measures();
@@ -960,7 +976,7 @@ fn apply_rule(
         return Ok(());
     }
 
-    if is_op(m, target_node, flatppl_core::LOG_INTERVAL_MASS) {
+    if is_op(m, target_node, BuiltinId::LogIntervalMass) {
         let mass = crate::density::integral::lower_interval_mass(m, target_node, options)?;
         let rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, mass);
         m.set_binding_rhs(bid, rhs);
@@ -1002,7 +1018,7 @@ fn try_beta_law(m: &Module, node_id: NodeId) -> Option<NodeId> {
     let CallHead::Builtin(lawof_sym) = lawof_call.head else {
         return None;
     };
-    if m.resolve(lawof_sym) != "lawof" {
+    if lawof_sym != BuiltinId::Lawof {
         return None;
     }
     if lawof_call.args.len() != 1 {
@@ -1015,7 +1031,7 @@ fn try_beta_law(m: &Module, node_id: NodeId) -> Option<NodeId> {
     let CallHead::Builtin(draw_sym) = draw_call.head else {
         return None;
     };
-    if m.resolve(draw_sym) != "draw" {
+    if draw_sym != BuiltinId::Draw {
         return None;
     }
     if draw_call.args.len() != 1 {
@@ -1103,13 +1119,8 @@ fn map_tree_memoized(
 }
 
 /// True iff `id` is a builtin call whose head is named `op`.
-fn is_op(m: &Module, id: NodeId, op: &str) -> bool {
-    if let Node::Call(c) = m.node(id)
-        && let CallHead::Builtin(sym) = c.head
-    {
-        return m.resolve(sym) == op;
-    }
-    false
+fn is_op(m: &Module, id: NodeId, op: BuiltinId) -> bool {
+    matches!(m.node(id), Node::Call(c) if c.head == CallHead::Builtin(op))
 }
 
 /// The op name for a measure-layer node (for refusal messages).
@@ -1144,36 +1155,36 @@ fn op_name(m: &Module, id: NodeId) -> String {
 /// has different membership — this list is about DCE eligibility, not leaf-vs-
 /// combinator classification. A new measure-algebra op may need adding to
 /// both lists — check `density.rs` too.
-const COMBINATOR_OPS: &[&str] = &[
-    "tilt",
-    "weighted",
-    "logweighted",
-    "superpose",
-    "normalize",
-    "truncate",
-    "pushfwd",
-    "bijection",
+const COMBINATOR_OPS: &[BuiltinId] = &[
+    BuiltinId::Tilt,
+    BuiltinId::Weighted,
+    BuiltinId::Logweighted,
+    BuiltinId::Superpose,
+    BuiltinId::Normalize,
+    BuiltinId::Truncate,
+    BuiltinId::Pushfwd,
+    BuiltinId::Bijection,
     // Kleisli-marginal vocabulary (Task 5): orphaned after a kchain density rule.
-    "kchain",
-    "kernelof",
-    "lawof",
-    "draw",
+    BuiltinId::Kchain,
+    BuiltinId::Kernelof,
+    BuiltinId::Lawof,
+    BuiltinId::Draw,
     // Independent-product combinator (Task 1 follow-on): `iid(M, N)` is consumed
     // through the density rule (unrolled into per-element terms), so a `d =
     // iid(...)` binding referenced only by the now-lowered `logdensityof` query
     // is orphaned the same way a `weighted`/`superpose` binding is.
-    "iid",
+    BuiltinId::Iid,
     // Positional-joint combinator (Task 2 follow-on): `joint(M1, …, Mk)` is
     // likewise consumed through the density rule (unrolled into per-component
     // terms), so a `d = joint(...)` binding referenced only by the now-lowered
     // `logdensityof` query is orphaned the same way.
-    "joint",
+    BuiltinId::Joint,
     // Likelihood combinator (Task 3; measure-algebra audit, 2026-06, finding H2): a
     // `obs = likelihoodof(K, data)`
     // binding is unwrapped at the `logdensityof` entry (its `K` is scored at the
     // baked-in `data`), so a binding referenced only by the now-lowered
     // `logdensityof` query is orphaned the same way.
-    "likelihoodof",
+    BuiltinId::Likelihoodof,
     // Structural-disintegration scaffold (Task 4): after `get(D, 1)` / `get(D, 2)`
     // are eliminated into the split kernel/marginal, the `D = disintegrate(…)`
     // binding is unreferenced. It types to a `%tuple`, not a `Measure`, so the
@@ -1181,7 +1192,7 @@ const COMBINATOR_OPS: &[&str] = &[
     // (its `lawof(record(…))` joint argument is caught by the existing `lawof`
     // entry once `D` is gone). Only zeroed when unreferenced, so a `disintegrate`
     // whose `get`s are still present is never swept.
-    "disintegrate",
+    BuiltinId::Disintegrate,
     // Likelihood-combining op (§06 "Combining likelihoods"): a
     // `L = joint_likelihood(L1, …, Lk)` binding is unwrapped at the
     // `logdensityof` entry (each component scored at the shared θ and summed), so
@@ -1191,7 +1202,7 @@ const COMBINATOR_OPS: &[&str] = &[
     // type arm would not catch it; without this, the dead `L` binding survives
     // and keeps its components referenced, so the driver later trips over a
     // standalone component `likelihoodof`.
-    "joint_likelihood",
+    BuiltinId::JointLikelihood,
 ];
 
 /// After a `logdensityof` rewrite, scan all bindings whose RHS is a measure
@@ -1240,8 +1251,16 @@ fn sweep_dead_measure_bindings(m: &mut Module) {
     // (`Module::declared_binding_rhs`). Until the last query is lowered, that prior
     // is live even though no CURRENT right-hand side mentions it. Once the measure
     // layer is gone the exemption lifts and `canon` sweeps the prior for real.
-    let queries_pending =
-        find_op_node(m, &["logdensityof", "densityof", "totalmass", "rand"]).is_some();
+    let queries_pending = find_op_node(
+        m,
+        &[
+            BuiltinId::Logdensityof,
+            BuiltinId::Densityof,
+            BuiltinId::Totalmass,
+            BuiltinId::Rand,
+        ],
+    )
+    .is_some();
 
     // Iterate to a fixpoint so dead-binding *cascades* are fully eliminated.
     // A `kchain` marginal leaves a chain `pp = kchain(M, k)` → `k = kernelof(…)`
@@ -1312,8 +1331,8 @@ fn is_reified_query(m: &Module, rhs: NodeId) -> bool {
             continue;
         }
         if matches!(
-            crate::density::builtin_name(m, node),
-            Some("densityof" | "logdensityof" | "rand")
+            crate::density::builtin_op(m, node),
+            Some(BuiltinId::Densityof | BuiltinId::Logdensityof | BuiltinId::Rand)
         ) {
             return true;
         }
@@ -1359,9 +1378,9 @@ fn is_measure_typed_rhs(m: &Module, rhs: NodeId) -> bool {
 /// True iff `rhs` is a builtin call whose head is in [`COMBINATOR_OPS`].
 fn is_combinator_rhs(m: &Module, rhs: NodeId) -> bool {
     if let Node::Call(c) = m.node(rhs)
-        && let CallHead::Builtin(sym) = c.head
+        && let CallHead::Builtin(op) = c.head
     {
-        return COMBINATOR_OPS.contains(&m.resolve(sym));
+        return COMBINATOR_OPS.contains(&op);
     }
     false
 }
@@ -1393,7 +1412,7 @@ pub(crate) fn referenced_binding_names(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flatppl_core::{Binding, Call, Inputs, Mass, NamedArg, Ref, RefNs, Type};
+    use flatppl_core::{Binding, Call, DistId, Inputs, Mass, NamedArg, Ref, RefNs, Type};
 
     #[test]
     fn substitution_visits_shared_nodes_once() {
@@ -1542,7 +1561,7 @@ mod tests {
         );
         let g_after = m.binding(g_bid).rhs;
         assert!(
-            matches!(m.node(g_after), Node::Call(c) if matches!(c.head, CallHead::Builtin(s) if m.resolve(s) == "Normal")),
+            matches!(m.node(g_after), Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Dist(DistId::Normal)))),
             "g referenced only via k's reification Inputs must not be swept: got {:?}",
             m.node(g_after)
         );
