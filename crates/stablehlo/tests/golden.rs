@@ -2712,39 +2712,28 @@ fn lower_logit_emits_log_of_the_odds_ratio() {
     assert!(is_delimiter_balanced(&out));
 }
 
-/// §07 `probit(p)` is "$\Phi^{-1}(p)$, standard-normal quantile", emitted
-/// through the exact identity $\Phi^{-1}(p) = \sqrt{2}\,\mathrm{erf}^{-1}(2p-1)$.
-/// √2 is written at full `f64` precision so an f64 module is not silently held
-/// to f32 accuracy.
-///
-/// **This path is VALUE-only under Enzyme.** `chlo.erf_inv` has no adjoint
-/// ("could not compute the adjoint for this operation"), so a density reaching
-/// `probit` — every `pushfwd(invprobit, M)` — executes but cannot be
-/// differentiated. The op is exact and the values are verified; the gap is the
-/// executor's. Do not read a passing test here as a working gradient.
+/// §07 `probit(p)` is "$\Phi^{-1}(p)$, standard-normal quantile", emitted as the
+/// rational approximation of the Cephes `ndtri`: a centre rational in `w = p − ½`
+/// and two tail rationals in `z = √(−2 ln min(p, 1 − p))`. It never forms `2p − 1`,
+/// so the lower tail keeps its precision, and every step is elementary, so the
+/// lowering has a derivative under Enzyme too.
 #[test]
-fn lower_probit_emits_erf_inv_of_the_rescaled_argument() {
+fn lower_probit_emits_the_rational_quantile() {
     let out = lower_unary_head("probit");
     assert!(
-        out.contains("chlo.erf_inv %3 : tensor<f32> -> tensor<f32>"),
-        "probit:\n{out}"
+        !out.contains("erf_inv"),
+        "probit reads no inverse error function:\n{out}"
+    );
+    assert!(!out.contains("chlo."), "probit needs no CHLO op:\n{out}");
+    assert!(
+        out.contains("stablehlo.sqrt"),
+        "the tail variable √(−2 ln y):\n{out}"
     );
     assert!(
-        out.contains("stablehlo.constant dense<1.4142135623730951> : tensor<f32>"),
-        "√2 at full f64 precision:\n{out}"
+        out.contains("stablehlo.log "),
+        "the tail variable √(−2 ln y):\n{out}"
     );
-    assert_eq!(
-        out.matches("stablehlo.multiply").count(),
-        2,
-        "probit:\n{out}"
-    );
-    assert_eq!(
-        out.matches("stablehlo.subtract").count(),
-        1,
-        "probit:\n{out}"
-    );
-    // The CDF, not the quantile, is `invprobit` — `chlo.erf` must not appear.
-    assert_eq!(out.matches("chlo.erf ").count(), 0, "probit:\n{out}");
+    assert!(out.contains("stablehlo.select"), "centre and tails:\n{out}");
     assert!(is_delimiter_balanced(&out));
 }
 
@@ -12364,7 +12353,7 @@ fn emit_logdensity_every_recognised_open_image_pushfwd_emits() {
     // `invlogit`'s inverse is a three-op ratio with no single distinctive op, so
     // it is checked structurally by `emits_log_of_a_divide` instead.
     for (forward, inverse_op) in [
-        ("invprobit", "chlo.erf_inv"),
+        ("invprobit", "stablehlo.sqrt"),
         ("atan", "stablehlo.sine"),
         ("expm1", "stablehlo.log_plus_one"),
         ("sinh", "chlo.asinh"),

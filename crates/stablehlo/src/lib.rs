@@ -296,6 +296,10 @@ pub struct EmitOptions {
     /// Restrict lowering to avoid known Enzyme limitations.
     /// Refuse known unsupported paths. This does not invoke Enzyme or prove AD support.
     pub restrict_enzyme_compatible: bool,
+    /// The module is a source derivative, which no Enzyme pass differentiates.
+    /// Refusals that exist only for Enzyme's sake are lifted where the restricted
+    /// lowering handles the case; every lowering choice stays as restricted.
+    pub source_derivative: bool,
     /// Opt in to adaptive numerical integration. `None` requires exact lowering.
     pub integration: Option<IntegrationOptions>,
     /// Lowering profile. Values and derivatives do not depend on it.
@@ -341,6 +345,7 @@ impl Default for EmitOptions {
             sufficient_statistics: true,
             dtype: Dtype::F32,
             restrict_enzyme_compatible: true,
+            source_derivative: false,
             integration: None,
             target: Target::Cpu,
             check_parameters: true,
