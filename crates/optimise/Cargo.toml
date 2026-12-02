@@ -14,7 +14,7 @@ flatppl-infer = { path = "../infer" }
 
 # Egglog's RNG needs the JavaScript entropy backend on browser and Node wasm.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 flatppl-syntax = { path = "../syntax" }
