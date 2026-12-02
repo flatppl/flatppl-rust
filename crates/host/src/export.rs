@@ -659,7 +659,7 @@ fn project(
         Selector::Field(name) => Scalar::Str(name.into()),
         Selector::Index(index) => Scalar::Int(index as i64 + 1),
     }));
-    let get = module.intern("get");
+    let get = flatppl_core::BuiltinId::Get;
     let child = module.alloc(Node::Call(Call {
         head: CallHead::Builtin(get),
         args: Box::new([node, selector]),

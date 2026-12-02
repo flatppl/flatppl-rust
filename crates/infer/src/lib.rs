@@ -107,7 +107,8 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
         _ => return own(),
     };
     let head = match call.head {
-        CallHead::Builtin(head) => head,
+        CallHead::Builtin(head) => head.name(),
+        CallHead::Unresolved(head) => module.resolve(head),
         // An applied kernel or callable yields the measure its body builds.
         CallHead::User(callee) => {
             return match (applied_body(module, callee), own()) {
@@ -123,7 +124,7 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
     let inner = |i: usize| call.args.get(i).map(|&a| measure_chart(module, a));
     let point =
         |c: &MeasureChart| matches!(c, MeasureChart::PointMass | MeasureChart::PointMassMix);
-    let walked = match module.resolve(head) {
+    let walked = match head {
         "LKJ" | "LKJCholesky" => Some(MeasureChart::NoReference),
         "Dirac" => Some(MeasureChart::PointMass),
         "pushfwd" | "weighted" | "logweighted" | "bayesupdate" => inner(1),

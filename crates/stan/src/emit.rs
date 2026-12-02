@@ -601,10 +601,7 @@ impl<'m> Emitter<'m> {
 
     fn head(&self, id: NodeId) -> Option<&'m str> {
         match self.m.node(id) {
-            Node::Call(c) => match c.head {
-                CallHead::Builtin(h) => Some(self.m.resolve(h)),
-                CallHead::User(_) => Some("%call"),
-            },
+            Node::Call(c) => Some(c.head.bare_name(self.m).unwrap_or("%call")),
             _ => None,
         }
     }

@@ -121,7 +121,7 @@ fn op_rule(
         let resolved = resolve_binding_refs(inf, callee_node);
         if let Node::Const(op) = inf.module.node(resolved) {
             let mut call = call.clone();
-            call.head = CallHead::Builtin(*op);
+            call.head = CallHead::of_symbol(inf.module, *op);
             return call_rule(inf, id, &call, None, args, named, joined);
         }
         // `true`/`false` are lexed unconditionally to a bool `Lit` (never a
@@ -159,10 +159,11 @@ fn op_rule(
             .map(inf, move |_, ty| (ty, joined));
     }
 
-    let flatppl_core::CallHead::Builtin(op) = call.head else {
-        unreachable!("user calls handled above");
-    };
-    let name = inf.module.resolve(op).to_string();
+    let name = call
+        .head
+        .bare_name(inf.module)
+        .expect("user calls handled above")
+        .to_string();
     if matches!(name.as_str(), "load_module" | "load_data")
         && let Some(source) = named_or_positional_node(inf.module, named, args, "source", 0)
         && let Some(value) = written_string(inf, source)
@@ -318,7 +319,7 @@ fn op_rule(
         let result = if let Node::Const(op) = inf.module.node(resolved) {
             // Builtin function values use the ordinary call checks too.
             let application = Call {
-                head: CallHead::Builtin(*op),
+                head: CallHead::of_symbol(inf.module, *op),
                 args: inputs.iter().map(|arg| arg.0).collect(),
                 named: Box::new([]),
                 inputs: None,
@@ -1156,7 +1157,7 @@ fn op_rule(
                             Phase::Fixed,
                         ));
                     }
-                    inf.note_gap(op);
+                    inf.note_gap(&name);
                     Type::Deferred
                 }
             },
@@ -6990,7 +6991,7 @@ fn pushfwd_codomain(
     let sub = match (seed, builtin) {
         (Some(s), Some(op)) => {
             let application = Call {
-                head: CallHead::Builtin(op),
+                head: CallHead::of_symbol(inf.module, op),
                 args: s.iter().map(|arg| arg.0).collect(),
                 named: Box::new([]),
                 inputs: None,

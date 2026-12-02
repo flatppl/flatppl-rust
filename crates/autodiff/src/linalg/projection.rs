@@ -48,8 +48,7 @@ pub(crate) fn eigen_projection(
     let CallHead::User(callee) = call.head else {
         return None;
     };
-    let (module, member) = flatppl_determinizer::standard_function(m, callee)?;
-    if module != "ext-linear-algebra" || member != "eigen" {
+    if flatppl_core::graph::callee_member(m, callee) != Some(EIGEN) {
         return None;
     }
     let [a] = *call.args.as_ref() else {

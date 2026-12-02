@@ -18,7 +18,7 @@ use crate::expr;
 use crate::model::{Datum, Distribution, Document, Function};
 use crate::presets::{emit_domain, emit_parameter_point};
 use flatppl_convert::Builder;
-use flatppl_core::{Module, NodeId};
+use flatppl_core::{Module, NodeId, StdModule};
 use flatppl_pyhf::{HistFactory, Modifier};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -658,7 +658,7 @@ fn emit_functions(m: &mut Module, doc: &Document) -> Result<BTreeMap<String, Nod
     let mut b = Builder::new(m);
     // Bind the special-functions standard module once if any expression uses erf/erfc.
     if doc_uses_specfun(doc) {
-        flatppl_pyhf::bind_standard_module(&mut b, "specfun", "special-functions", "0.1");
+        flatppl_pyhf::bind_standard_module(&mut b, "specfun", StdModule::SpecialFunctions);
     }
     for f in &doc.functions {
         emit_function(&mut b, f, &observables, &mut parameters)?;
@@ -842,7 +842,7 @@ fn emit_distributions(
         // Bind the polynomials standard module once if any distribution uses chebychev_dist.
         let needs_poly = doc.distributions.iter().any(|d| d.kind == "chebychev_dist");
         if needs_poly {
-            flatppl_pyhf::bind_standard_module(&mut b, "poly", "polynomials", "0.1");
+            flatppl_pyhf::bind_standard_module(&mut b, "poly", StdModule::Polynomials);
         }
         // Resolve each distribution's variate once, so product_dist can classify
         // its factors (shared variate → density product, else independent joint).

@@ -300,7 +300,7 @@ fn materialize(m: &mut Module, expr: Expr) -> NodeId {
                 )
             })
             .collect::<Vec<_>>();
-            let head = m.intern("functionof");
+            let head = flatppl_core::BuiltinId::Functionof;
             let function = m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(head),
                 args: vec![body].into(),
@@ -333,7 +333,7 @@ fn materialize(m: &mut Module, expr: Expr) -> NodeId {
                     },
                 ));
             }
-            let head = m.intern("functionof");
+            let head = flatppl_core::BuiltinId::Functionof;
             let function = m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(head),
                 args: vec![body].into(),
@@ -578,7 +578,7 @@ mod proof_tests {
             ns: RefNs::Local,
             name,
         }));
-        let head = m.intern("functionof");
+        let head = flatppl_core::BuiltinId::Functionof;
         let function = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(head),
             args: vec![local].into(),

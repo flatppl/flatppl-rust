@@ -242,7 +242,7 @@ pub(crate) fn wrap_callback(
             b.call("tuple", &values)
         })
     };
-    let head = CallHead::Builtin(b.m.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let function = b.m.alloc(Node::Call(Call {
         head,
         args: Box::new([rewritten]),

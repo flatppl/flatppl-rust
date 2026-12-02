@@ -538,8 +538,8 @@ pub(crate) fn builtin() -> &'static Catalogue {
         let mut cat = parse_catalogue(include_str!("../../catalogue.ron"))
             .expect("built-in catalogue.ron must parse");
         // Standard modules (spec §09) each live in their own RON file under
-        // `catalogues/`; parse and merge them into the base catalogue here.
-        cat.modules = STD_MODULE_SRCS
+        // `flatppl-core/catalogues/`, which also generates their member ids.
+        cat.modules = flatppl_core::member::STD_MODULE_SOURCES
             .iter()
             .map(|src| {
                 ron::from_str::<Module>(src).expect("built-in standard-module .ron must parse")
@@ -548,18 +548,6 @@ pub(crate) fn builtin() -> &'static Catalogue {
         cat
     })
 }
-
-/// Per-module RON sources for the spec-§09 standard modules, embedded at build.
-const STD_MODULE_SRCS: &[&str] = &[
-    include_str!("../../catalogues/particle-physics.ron"),
-    include_str!("../../catalogues/regression.ron"),
-    include_str!("../../catalogues/pyhf-helpers.ron"),
-    include_str!("../../catalogues/ext-linear-algebra.ron"),
-    include_str!("../../catalogues/special-functions.ron"),
-    include_str!("../../catalogues/polynomials.ron"),
-    include_str!("../../catalogues/splines.ron"),
-    include_str!("../../catalogues/distances.ron"),
-];
 
 /// The declared call arity of any catalogue row, base or §09 module member, or
 /// `None` when the row declares no parameter list.
@@ -756,6 +744,11 @@ pub(crate) fn sig_param_names(sig: &Sig) -> Option<&[String]> {
 
 impl Catalogue {
     /// Look up a base (built-in) distribution signature by name.
+    /// The base row of a built-in, if it has one.
+    pub(crate) fn base_of(&self, id: flatppl_core::BuiltinId) -> Option<&Sig> {
+        self.base(id.name())
+    }
+
     pub(crate) fn base(&self, name: &str) -> Option<&Sig> {
         let index = self.base_index.get_or_init(|| {
             let mut index = HashMap::with_capacity(self.base.len());

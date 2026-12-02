@@ -684,9 +684,7 @@ pub(crate) fn graft_kernel_application_callee(
     // no submodule subtree in the bundle to graft: the member is a catalogue
     // entry. Decline, so the call reaches `split_kernel_constructor` as a
     // primitive constructor whose tag is the bare member name.
-    if crate::crossmodule::std_module_member(m, callee).is_some()
-        || crate::crossmodule::std_module_member(m, callee_resolved).is_some()
-    {
+    if flatppl_core::graph::callee_member_ref(m, callee).is_some() {
         return Ok(None);
     }
     // Import argument graphs before beta-reduction can substitute them into the
@@ -1368,7 +1366,7 @@ fn lower_ksuperpose_inner(
     if !simple {
         return broadcast::mixture_density(
             m,
-            CallHead::Builtin(ctor),
+            CallHead::of_symbol(m, ctor),
             positional,
             named,
             weights,
@@ -1546,7 +1544,7 @@ fn rebuild_joint(
 ) -> NodeId {
     let head = match m.node(joint_node) {
         Node::Call(c) => c.head,
-        _ => CallHead::Builtin(m.intern("joint")),
+        _ => CallHead::Builtin(flatppl_core::BuiltinId::Joint),
     };
     if named.is_empty() {
         return m.alloc(Node::Call(Call {
@@ -4615,7 +4613,7 @@ fn find_field(m: &Module, record: NodeId, name: &str) -> Option<NodeId> {
 fn build_normal_ctor(m: &mut Module, mu: NodeId, sigma: NodeId) -> NodeId {
     let mu_sym = m.intern("mu");
     let sigma_sym = m.intern("sigma");
-    let normal_sym = m.intern("Normal");
+    let normal_sym = flatppl_core::BuiltinId::Dist(flatppl_core::DistId::Normal);
     let named = vec![
         NamedArg {
             kind: NamedKind::Kwarg,
@@ -4798,8 +4796,8 @@ const ATOMLESS_REAL_LEAVES: &[&str] = &[
 fn is_atomless_scalar_leaf(m: &Module, node: NodeId) -> bool {
     let name = match m.node(node) {
         Node::Call(c) => match c.head {
-            CallHead::Builtin(sym) => Some(sym),
-            CallHead::User(callee) => std_module_ctor_sym(m, callee),
+            CallHead::Builtin(_) | CallHead::Unresolved(_) => c.head.bare_name(m),
+            CallHead::User(callee) => std_module_ctor_sym(m, callee).map(|sym| m.resolve(sym)),
         },
         _ => None,
     };
@@ -4807,7 +4805,7 @@ fn is_atomless_scalar_leaf(m: &Module, node: NodeId) -> bool {
         m.type_of(node),
         Some(Type::Measure { domain, mass: Mass::Normalized })
             if matches!(**domain, Type::Scalar(ScalarType::Real))
-    ) && name.is_some_and(|sym| ATOMLESS_REAL_LEAVES.contains(&m.resolve(sym)))
+    ) && name.is_some_and(|name| ATOMLESS_REAL_LEAVES.contains(&name))
 }
 
 /// Extract `(kernel_const, kernel_input_record)` from a primitive constructor
@@ -4858,7 +4856,7 @@ fn build_touniform(m: &mut Module, kernel: NodeId, input: NodeId, x: NodeId) -> 
     if let Some(cdf) = student_t_endpoint_cdf(m, kernel, input, x) {
         return m.alloc(Node::Lit(Scalar::Real(cdf)));
     }
-    let sym = m.intern("builtin_touniform");
+    let sym = flatppl_core::BuiltinId::BuiltinTouniform;
     m.alloc(Node::Call(Call {
         head: CallHead::Builtin(sym),
         args: vec![kernel, input, x].into(),
@@ -5201,7 +5199,7 @@ fn lower_pushfwd(
                         .chain(parameter.iter().copied())
                         .collect();
                     let body = m.alloc(Node::Call(Call {
-                        head: CallHead::Builtin(operator),
+                        head: CallHead::of_symbol(m, operator),
                         args: args.into(),
                         named: Box::new([]),
                         inputs: None,
@@ -5215,7 +5213,7 @@ fn lower_pushfwd(
                     ));
                 };
             let body = crate::canon::inline_expression(m, body);
-            let head = CallHead::Builtin(m.intern("functionof"));
+            let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
             let specialized = m.alloc(Node::Call(Call {
                 head,
                 args: vec![body].into(),
@@ -5429,7 +5427,7 @@ fn snap_to_lattice(m: &mut Module, x: NodeId, domain: &Type) -> NodeId {
     {
         let (label, reference, point) = broadcast::placeholder(m, *elem.clone());
         let body = snap_to_lattice(m, point, elem);
-        let head = CallHead::Builtin(m.intern("functionof"));
+        let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
         let f = m.alloc(Node::Call(Call {
             head,
             args: vec![body].into(),
@@ -6085,7 +6083,7 @@ fn lower_named_projection(
                 Some(value)
             })?;
             let selected = select_projection_fields(m, m_inner, &named, fields)?;
-            let joint_sym = m.intern("joint");
+            let joint_sym = flatppl_core::BuiltinId::Joint;
             let sub = m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(joint_sym),
                 args: Vec::<NodeId>::new().into(),
@@ -6116,7 +6114,7 @@ fn lower_named_projection(
                 resolve_component_draw(m, value).map(|(measure, _, _, _)| measure)
             })?;
             let selected = select_projection_fields(m, m_inner, &named, fields)?;
-            let record_sym = m.intern("record");
+            let record_sym = flatppl_core::BuiltinId::Record;
             let sub = m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(record_sym),
                 args: Vec::<NodeId>::new().into(),
@@ -6197,7 +6195,7 @@ fn lower_named_projection(
                     value: comp,
                 });
             }
-            let joint_sym = m.intern("joint");
+            let joint_sym = flatppl_core::BuiltinId::Joint;
             let materialized = m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(joint_sym),
                 args: Vec::<NodeId>::new().into(),
@@ -6462,7 +6460,7 @@ fn lower_scalar_chain_index_projection(
         let elem = build_call(m, "get0", &[v, idx]);
         lower_measure_density(m, args[0], elem)
     } else {
-        let jointchain_sym = m.intern("jointchain");
+        let jointchain_sym = flatppl_core::BuiltinId::Jointchain;
         let sub = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(jointchain_sym),
             args: args[..k].to_vec().into(),
@@ -8420,7 +8418,7 @@ fn lower_broadcast_kernel(
             })
             .collect::<Vec<_>>();
         let call = m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(op),
+            head: CallHead::of_symbol(m, op),
             args: pos_args.into(),
             named: named.into(),
             inputs: None,
@@ -8431,7 +8429,7 @@ fn lower_broadcast_kernel(
     if let Node::Const(op) = *m.node(head)
         && m.resolve(op) == "locscale"
     {
-        return broadcast::call_density(m, CallHead::Builtin(op), &pos_args, &kw_args, obs);
+        return broadcast::call_density(m, CallHead::of_symbol(m, op), &pos_args, &kw_args, obs);
     }
 
     // Table operands need row records (including constructor auto-splatting).
@@ -8452,7 +8450,7 @@ fn lower_broadcast_kernel(
         Some(Type::Array { shape, .. }) if shape.len() > 1)
     {
         let head = match *m.node(head) {
-            Node::Const(op) => CallHead::Builtin(op),
+            Node::Const(op) => CallHead::of_symbol(m, op),
             _ => CallHead::User(head),
         };
         return broadcast::call_density(m, head, &pos_args, &kw_args, obs);
@@ -8546,7 +8544,7 @@ fn family_per_cell(
         .iter()
         .any(|&(_, arg)| m.type_of(arg).map(outer_rank).unwrap_or(0) > 0);
     if iterated || fields.is_empty() {
-        let broadcast_sym = m.intern("broadcast");
+        let broadcast_sym = flatppl_core::BuiltinId::Broadcast;
         let record_head = {
             let record_sym = m.intern("record");
             m.alloc(Node::Const(record_sym))
@@ -8580,7 +8578,7 @@ fn family_per_cell(
     }
     let (label, reference, point) = broadcast::placeholder(m, Type::Any);
     inputs.push((label, reference));
-    let record_sym = m.intern("record");
+    let record_sym = flatppl_core::BuiltinId::Record;
     let kernel_input = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(record_sym),
         args: Box::default(),
@@ -8589,7 +8587,7 @@ fn family_per_cell(
     }));
     let kernel = m.alloc(Node::Const(ctor_sym));
     let body = build_call(m, "builtin_logdensityof", &[kernel, kernel_input, point]);
-    let functionof_sym = m.intern("functionof");
+    let functionof_sym = flatppl_core::BuiltinId::Functionof;
     let per_cell = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(functionof_sym),
         args: vec![body].into(),
@@ -8624,7 +8622,7 @@ fn family_per_cell(
 /// restriction.
 fn singleton_kernel_input(m: &mut Module, kwargs: &[(Symbol, NodeId)], depth: usize) -> NodeId {
     debug_assert!(depth >= 1, "singleton_kernel_input: depth must be >= 1");
-    let broadcast_sym = m.intern("broadcast");
+    let broadcast_sym = flatppl_core::BuiltinId::Broadcast;
     let record_head = {
         let record_sym = m.intern("record");
         m.alloc(Node::Const(record_sym))
@@ -8680,7 +8678,7 @@ fn emit_kernel_broadcast_per_cell(
     kernel_input: NodeId,
     obs: NodeId,
 ) -> NodeId {
-    let broadcast_sym = m.intern("broadcast");
+    let broadcast_sym = flatppl_core::BuiltinId::Broadcast;
     let kernel = m.alloc(Node::Const(ctor_sym));
     let ldo_head = {
         let ldo_sym = m.intern("builtin_logdensityof");
@@ -9101,7 +9099,7 @@ pub(crate) fn build_density_term(
 
     let kernel = m.alloc(Node::Const(ctor_sym));
     let kernel_input = build_record(m, &kwargs);
-    let builtin = m.intern("builtin_logdensityof");
+    let builtin = flatppl_core::BuiltinId::BuiltinLogdensityof;
     Ok(m.alloc(Node::Call(Call {
         head: CallHead::Builtin(builtin),
         args: vec![kernel, kernel_input, pinned].into(),
@@ -9255,10 +9253,7 @@ pub(crate) fn refuse(id: NodeId, m: &Module, reason: &str) -> RefuseError {
 /// literal its value.
 pub(crate) fn name_construct(m: &Module, id: NodeId) -> String {
     match m.node(id) {
-        Node::Call(c) => match c.head {
-            CallHead::Builtin(sym) => m.resolve(sym).to_string(),
-            CallHead::User(_) => "user-call".to_string(),
-        },
+        Node::Call(c) => c.head.bare_name(m).unwrap_or("user-call").to_string(),
         Node::Ref(Ref { ns, name }) => match ns {
             RefNs::SelfMod | RefNs::Local => format!("`{}`", m.resolve(*name)),
             RefNs::Module(alias) => {
@@ -9307,7 +9302,7 @@ mod tests {
         let local_value = m.alloc(Node::Ref(local));
         let b_value = m.alloc(Node::Ref(b));
         let shared = build_call(&mut m, "add", &[local_value, b_value]);
-        let functionof = m.intern("functionof");
+        let functionof = flatppl_core::BuiltinId::Functionof;
         let nested = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(functionof),
             args: Box::new([shared]),
@@ -9324,7 +9319,7 @@ mod tests {
         let mut m = Module::new();
         let pi = m.intern("pi");
         let seed = m.alloc(Node::Const(pi));
-        let functionof = m.intern("functionof");
+        let functionof = flatppl_core::BuiltinId::Functionof;
         let mut value = seed;
         let mut locals = Vec::new();
         for i in 0..24 {
@@ -9432,7 +9427,7 @@ mod tests {
 
         // A `pushfwd`-headed Call standing in for a composed base. Its two args
         // are inert leaves — the gate rejects it on the HEAD before touching them.
-        let pushfwd_sym = m.intern("pushfwd");
+        let pushfwd_sym = flatppl_core::BuiltinId::Pushfwd;
         let a0 = m.alloc(Node::Lit(Scalar::Real(0.0)));
         let a1 = m.alloc(Node::Lit(Scalar::Real(0.0)));
         let base = m.alloc(Node::Call(Call {

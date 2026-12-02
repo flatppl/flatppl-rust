@@ -14,8 +14,7 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<(Value, Value), EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra" || member != "matexp" {
+        if self.member(callee)? != MemberId::ExtLinearAlgebra(La::Matexp) {
             return None;
         }
         Some((|| {
@@ -105,8 +104,7 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Value, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra" || member != "matexp" {
+        if self.member(callee)? != MemberId::ExtLinearAlgebra(La::Matexp) {
             return None;
         }
         Some(self.emit_matrix_exp(id, args, broadcast))

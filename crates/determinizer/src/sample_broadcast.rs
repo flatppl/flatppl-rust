@@ -15,8 +15,10 @@ pub(super) fn lower(
         return Err(refuse(node, m, "broadcast sample requires a kernel"));
     };
     let resolved_head = crate::density::resolve_ref_chain(m, head).0;
-    let vector_law = crate::crossmodule::std_module_member(m, resolved_head)
-        .is_some_and(|(module, _)| module == "regression");
+    let vector_law = matches!(
+        flatppl_core::graph::callee_member(m, resolved_head),
+        Some(flatppl_core::MemberId::Regression(_))
+    );
     let mut inputs = Vec::new();
     let mut actuals = Vec::new();
     let mut rank = None;
@@ -73,7 +75,7 @@ pub(super) fn lower(
         arg.value = bind(m, arg.value)?;
     }
     let head = match m.node(head) {
-        Node::Const(name) => CallHead::Builtin(*name),
+        Node::Const(name) => CallHead::of_symbol(m, *name),
         _ => CallHead::User(head),
     };
     let measure = m.alloc(Node::Call(Call {

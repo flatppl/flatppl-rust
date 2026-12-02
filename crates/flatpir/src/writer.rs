@@ -181,7 +181,8 @@ fn render_node(module: &Module, id: NodeId) -> String {
                         pending.push(RenderStep::Text(" "));
                     }
                     match call.head {
-                        CallHead::Builtin(sym) => out.push_str(module.resolve(sym)),
+                        CallHead::Builtin(id) => out.push_str(id.name()),
+                        CallHead::Unresolved(sym) => out.push_str(module.resolve(sym)),
                         CallHead::User(callee) => {
                             out.push_str("%call ");
                             pending.push(RenderStep::Node(callee));

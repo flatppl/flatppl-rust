@@ -1404,7 +1404,7 @@ mod tests {
         let mut root = old;
         for _ in 0..12 {
             root = m.alloc(Node::Call(Call {
-                head: CallHead::Builtin(add),
+                head: CallHead::Unresolved(add),
                 args: vec![root, root].into(),
                 named: Box::new([]),
                 inputs: None,
@@ -1451,7 +1451,7 @@ mod tests {
         let mut m = Module::new();
 
         // g = Normal(mu=0.0, sigma=1.0) — a Measure-typed constructor.
-        let normal = m.intern("Normal");
+        let normal = flatppl_core::BuiltinId::Dist(flatppl_core::DistId::Normal);
         let mu = m.intern("mu");
         let sigma = m.intern("sigma");
         let z0 = m.alloc(Node::Lit(Scalar::Real(0.0)));
@@ -1492,7 +1492,7 @@ mod tests {
 
         // k = functionof(_x_, x = _x_, g = g) — references `g` ONLY via its
         // reification `Inputs`, never in the body.
-        let functionof = m.intern("functionof");
+        let functionof = flatppl_core::BuiltinId::Functionof;
         let x = m.intern("x");
         let ph_x = m.intern("_x_");
         let body = m.alloc(Node::Ref(Ref {

@@ -130,7 +130,7 @@ fn map_cell(m: &mut Module, body: NodeId, inputs: &[Input]) -> Option<NodeId> {
     if used.is_empty() {
         return None;
     }
-    let head = CallHead::Builtin(m.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let function = m.alloc(Node::Call(Call {
         head,
         args: vec![body].into(),
@@ -142,7 +142,7 @@ fn map_cell(m: &mut Module, body: NodeId, inputs: &[Input]) -> Option<NodeId> {
     if kernel::has_free_local(m, function) {
         return None;
     }
-    let head = CallHead::Builtin(m.intern("broadcast"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Broadcast);
     let args = std::iter::once(function)
         .chain(used.iter().map(|i| i.values))
         .collect();

@@ -240,7 +240,8 @@ pub use modes::check_query_inputs;
 pub use refuse::EmitError;
 pub use types::mlir_type_of;
 
-use flatppl_core::{Module, NodeId};
+use flatppl_core::member::members::{PyhfHelpers, SpecialFunctions, Splines};
+use flatppl_core::{MemberId, Module, NodeId};
 
 /// Which computation to emit: the model's log-density, or a sampling program.
 pub enum Mode {
@@ -404,18 +405,18 @@ pub const LOWERING_OPTIONS: flatppl_determinizer::LoweringOptions<'static> =
             registry::lookup(ctor).is_some_and(|dist| dist.touniform.is_some())
         }),
         retain_standard_functions: &[
-            ("special-functions", "log_ndtr"),
-            ("splines", "interp_linear"),
-            ("splines", "interp_cubic"),
-            ("splines", "interp_pchip"),
-            ("splines", "bspline_basis"),
-            ("splines", "bspline_derivative"),
-            ("splines", "bspline_integral"),
-            ("splines", "bspline_penalty"),
-            ("pyhf-helpers", "normsys_factor"),
-            ("pyhf-helpers", "histosys_shift"),
-            ("pyhf-helpers", "sample_yields"),
-            ("pyhf-helpers", "expected_counts"),
+            MemberId::SpecialFunctions(SpecialFunctions::LogNdtr),
+            MemberId::Splines(Splines::InterpLinear),
+            MemberId::Splines(Splines::InterpCubic),
+            MemberId::Splines(Splines::InterpPchip),
+            MemberId::Splines(Splines::BsplineBasis),
+            MemberId::Splines(Splines::BsplineDerivative),
+            MemberId::Splines(Splines::BsplineIntegral),
+            MemberId::Splines(Splines::BsplinePenalty),
+            MemberId::PyhfHelpers(PyhfHelpers::NormsysFactor),
+            MemberId::PyhfHelpers(PyhfHelpers::HistosysShift),
+            MemberId::PyhfHelpers(PyhfHelpers::SampleYields),
+            MemberId::PyhfHelpers(PyhfHelpers::ExpectedCounts),
         ],
     };
 

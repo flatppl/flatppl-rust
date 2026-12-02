@@ -1,6 +1,7 @@
 //! Local derivatives for pivoted LU and reduced QR.
 
 use super::*;
+use flatppl_core::StdModule;
 
 pub(super) fn check_types(module: &Module, step: &Step<'_>) -> Result<(), Error> {
     if let [input] = step.args.as_slice()
@@ -69,19 +70,14 @@ pub(crate) fn factorization_part(
     let m = &mut emitter.module;
     let tri = if step.op == "lu" {
         let callee = callee(m, step.node)?;
-        member(m, callee, "solve_triangular")?
+        member(m, callee, SOLVE_TRIANGULAR)?
     } else {
         let alias = flatppl_core::graph::standard_module_alias(
             m,
-            "ext-linear-algebra",
-            "0.1",
+            StdModule::ExtLinearAlgebra,
             "__ext_linear_algebra",
         );
-        let name = m.intern("solve_triangular");
-        m.alloc(Node::Ref(Ref {
-            ns: RefNs::Module(alias),
-            name,
-        }))
+        flatppl_core::graph::member_ref(m, alias, SOLVE_TRIANGULAR)
     };
     let output = emitter.primal(step.node);
     let m = &mut emitter.module;

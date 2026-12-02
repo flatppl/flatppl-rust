@@ -166,7 +166,7 @@ pub(super) fn factor(m: &mut Module, id: NodeId, r: &Reducer) -> Option<Factor> 
             .map(|((name, local), _)| (*name, *local))
             .collect::<Vec<_>>();
         let args = used.iter().map(|(_, value)| **value).collect::<Vec<_>>();
-        let head = m.intern("functionof");
+        let head = flatppl_core::BuiltinId::Functionof;
         let function = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(head),
             args: vec![point].into(),

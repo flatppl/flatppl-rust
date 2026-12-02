@@ -114,7 +114,7 @@ pub(crate) fn spectrum_part(
     let a = emitter.primal(a);
     let m = &mut emitter.module;
     if matches!(step.op, "eigmax" | "eigmin") {
-        let eigen = member(m, callee, "eigen")?;
+        let eigen = member(m, callee, EIGEN)?;
         let factors = user_call(m, eigen, &[a]);
         return Some(extremum_part(
             m,
@@ -125,7 +125,7 @@ pub(crate) fn spectrum_part(
             forward,
         ));
     }
-    let eigh = member(m, callee, "eigh")?;
+    let eigh = member(m, callee, EIGH)?;
     let factors = user_call(m, eigh, &[a]);
     Some(hermitian_part(
         m,

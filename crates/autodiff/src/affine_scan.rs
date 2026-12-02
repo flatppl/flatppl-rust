@@ -113,7 +113,7 @@ fn offsets(
                 let key = module.alloc(Node::Lit(Scalar::Str(module.resolve(*name).into())));
                 actual.push(build_call(module, "get", &[parameters, key]));
             }
-            let head = CallHead::Builtin(module.intern("record"));
+            let head = CallHead::Builtin(flatppl_core::BuiltinId::Record);
             module.alloc(Node::Call(Call {
                 head,
                 args: Box::new([]),
@@ -229,7 +229,7 @@ pub(super) fn function_of(
     body: NodeId,
     formals: &[(flatppl_core::Symbol, Ref)],
 ) -> NodeId {
-    let head = CallHead::Builtin(module.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     module.alloc(Node::Call(Call {
         head,
         args: Box::new([body]),

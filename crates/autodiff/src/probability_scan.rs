@@ -233,7 +233,7 @@ pub(super) fn propagate(
 fn affine_cells(module: &mut Module, initial: NodeId, offsets: NodeId, slopes: NodeId) -> NodeId {
     let offset = module.intern("offset");
     let slope = module.intern("slope");
-    let table = module.intern("table");
+    let table = flatppl_core::BuiltinId::Table;
     let sequence = module.alloc(Node::Call(Call {
         head: CallHead::Builtin(table),
         args: Box::new([]),
@@ -295,7 +295,7 @@ fn formal(module: &mut Module, name: &str) -> (NodeId, (Symbol, Ref)) {
 }
 
 fn function(module: &mut Module, body: NodeId, formals: &[(Symbol, Ref)]) -> NodeId {
-    let head = module.intern("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     module.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([body]),

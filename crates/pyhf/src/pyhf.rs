@@ -14,9 +14,9 @@ use crate::histfactory::{
 };
 use crate::model::{Modifier, PyhfDocument, PyhfParam, SampleData};
 use flatppl_convert::Builder;
-use flatppl_core::Module;
 use flatppl_core::id::NodeId;
 use flatppl_core::node::{Call, CallHead, Inputs, Node, Ref, RefNs};
+use flatppl_core::{BuiltinId, Module, StdModule};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// How a pyhf document converts.
@@ -445,7 +445,7 @@ fn emit_pyhf(b: &mut Builder, doc: &PyhfDocument, options: &PyhfOptions) -> Resu
         helpers = format!("pyhf_helpers_{suffix}");
         suffix += 1;
     }
-    bind_standard_module(b, &helpers, "pyhf-helpers", "0.1");
+    bind_standard_module(b, &helpers, StdModule::PyhfHelpers);
     // The centres' record is bound after the constraints that read it, so its
     // name must already avoid every parameter.
     let auxdata = (options.auxiliary == Auxiliary::External).then(|| {
@@ -492,12 +492,11 @@ fn emit_pyhf(b: &mut Builder, doc: &PyhfDocument, options: &PyhfOptions) -> Resu
 }
 
 /// Emit `alias = standard_module("<module>", "<version>")`.
-pub fn bind_standard_module(b: &mut Builder, alias: &str, module: &str, version: &str) {
-    let name_arg = b.str_lit(module);
-    let ver_arg = b.str_lit(version);
-    let head = b.sym("standard_module");
+pub fn bind_standard_module(b: &mut Builder, alias: &str, module: StdModule) {
+    let name_arg = b.str_lit(module.name());
+    let ver_arg = b.str_lit(module.version());
     let node = b.m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(head),
+        head: CallHead::Builtin(BuiltinId::StandardModule),
         args: vec![name_arg, ver_arg].into(),
         named: Vec::new().into(),
         inputs: None,
@@ -507,7 +506,7 @@ pub fn bind_standard_module(b: &mut Builder, alias: &str, module: &str, version:
 
 /// Emit `hepphys = standard_module("particle-physics", "0.1")`.
 pub fn emit_standard_module(b: &mut Builder) {
-    bind_standard_module(b, "hepphys", "particle-physics", "0.1");
+    bind_standard_module(b, "hepphys", StdModule::ParticlePhysics);
 }
 
 /// A channel's observed bin contents, resolved by whichever importer read them.
@@ -779,7 +778,7 @@ pub fn bind_likelihood(b: &mut Builder, terms: &Terms) {
                 )
             })
             .collect();
-        let head = CallHead::Builtin(b.m.intern("functionof"));
+        let head = CallHead::Builtin(BuiltinId::Functionof);
         let kernel = b.m.alloc(Node::Call(Call {
             head,
             args: Box::new([measures]),

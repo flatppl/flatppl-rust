@@ -153,7 +153,7 @@ fn mass_expression(
             _ => None,
         }
     });
-    let function = module.intern("functionof");
+    let function = flatppl_core::BuiltinId::Functionof;
     let weight = module.alloc(Node::Call(Call {
         head: CallHead::Builtin(function),
         args: Box::new([body]),

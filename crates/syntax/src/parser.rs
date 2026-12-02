@@ -21,8 +21,8 @@
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{
-    Axis, Binding, BindingId, Call, CallHead, Doc as CoreDoc, Idx, Inputs, Markup, Module,
-    NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Span, Variance,
+    Axis, Binding, BindingId, BuiltinId, Call, CallHead, Doc as CoreDoc, Idx, Inputs, Markup,
+    Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Span, Variance,
 };
 
 use crate::error::{Error, Result};
@@ -93,6 +93,7 @@ fn parse_source(
             assignments.push((BindingId::from_usize(first), span));
         }
     }
+    flatppl_core::graph::derive_members(&mut module);
     Ok(module)
 }
 
@@ -492,7 +493,7 @@ fn next_synthetic_name(names: &Names, synth: &mut u64) -> String {
 /// synthetic `draw` call has no token of its own, so it takes the statement's
 /// span.
 fn wrap_draw(module: &mut Module, measure: NodeId, span: Span) -> NodeId {
-    let draw = CallHead::Builtin(module.intern("draw"));
+    let draw = CallHead::Builtin(BuiltinId::Draw);
     let id = module.alloc(Node::Call(Call {
         head: draw,
         args: Box::new([measure]),
@@ -551,7 +552,7 @@ fn lower_decomposition(
             name: tmp_sym,
         }));
         module.set_span(tmp_ref, span);
-        let get = CallHead::Builtin(module.intern("get"));
+        let get = CallHead::Builtin(BuiltinId::Get);
         let proj = module.alloc(Node::Call(Call {
             head: get,
             args: Box::new([tmp_ref, idx]),
@@ -780,7 +781,7 @@ impl<'a> ExprParser<'a> {
     }
 
     fn builtin_call(&mut self, op: &str, args: Vec<NodeId>, start: usize) -> NodeId {
-        let head = CallHead::Builtin(self.module.intern(op));
+        let head = CallHead::bare(self.module, op);
         self.alloc_spanned(
             Node::Call(Call {
                 head,
@@ -1277,7 +1278,7 @@ impl<'a> ExprParser<'a> {
             CallTarget::Broadcast(callee) => {
                 let mut args = vec![callee];
                 args.extend(positional);
-                let head = CallHead::Builtin(self.module.intern("broadcast"));
+                let head = CallHead::Builtin(BuiltinId::Broadcast);
                 Ok(self.alloc_spanned(
                     Node::Call(Call {
                         head,
@@ -1423,7 +1424,7 @@ impl<'a> ExprParser<'a> {
                 },
             ));
         }
-        let head = CallHead::Builtin(self.module.intern("functionof"));
+        let head = CallHead::Builtin(BuiltinId::Functionof);
         self.alloc_spanned(
             Node::Call(Call {
                 head,
@@ -1447,7 +1448,7 @@ impl<'a> ExprParser<'a> {
         if entries.is_empty() {
             return Err(self.err_prev("`fn(…)` requires at least one `_` hole in its expression"));
         }
-        let head = CallHead::Builtin(self.module.intern("functionof"));
+        let head = CallHead::Builtin(BuiltinId::Functionof);
         Ok(self.alloc_spanned(
             Node::Call(Call {
                 head,
@@ -1819,7 +1820,7 @@ impl<'a> ExprParser<'a> {
                 }
                 Inputs::Spec(entries.into())
             };
-            let head = CallHead::Builtin(self.module.intern(name));
+            let head = CallHead::bare(self.module, name);
             return Ok(self.alloc_spanned(
                 Node::Call(Call {
                     head,
@@ -1833,12 +1834,12 @@ impl<'a> ExprParser<'a> {
 
         // Built-in data/binding constructors use ordered `%field` / `%assign`
         // entries, not order-insignificant `%kwarg` (spec §11).
-        let sym = self.module.intern(name);
+        let head = CallHead::bare(self.module, name);
         let kind = named_kind_for(name);
         let named: Vec<NamedArg> = named.into_iter().map(|a| NamedArg { kind, ..a }).collect();
         Ok(self.alloc_spanned(
             Node::Call(Call {
-                head: CallHead::Builtin(sym),
+                head,
                 args: positional.into(),
                 named: named.into(),
                 inputs: None,

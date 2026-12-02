@@ -1,7 +1,8 @@
 //! Shape-dependent rules for the real extended linear algebra functions.
 
 use flatppl_core::graph::{build_call, resolve_ref};
-use flatppl_core::{Call, CallHead, Dim, Module, Node, NodeId, Ref, RefNs, Scalar, Type};
+use flatppl_core::member::members::ExtLinearAlgebra;
+use flatppl_core::{Call, CallHead, Dim, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar, Type};
 
 use crate::{Emitter, Error, Step, math, real, record, tensor};
 
@@ -154,17 +155,21 @@ fn callee(module: &Module, node: NodeId) -> Option<NodeId> {
     }
 }
 
-fn member(module: &mut Module, callee: NodeId, name: &str) -> Option<NodeId> {
+const EIGEN: MemberId = MemberId::ExtLinearAlgebra(ExtLinearAlgebra::Eigen);
+const EIGH: MemberId = MemberId::ExtLinearAlgebra(ExtLinearAlgebra::Eigh);
+const MATEXP: MemberId = MemberId::ExtLinearAlgebra(ExtLinearAlgebra::Matexp);
+const SOLVE_TRIANGULAR: MemberId = MemberId::ExtLinearAlgebra(ExtLinearAlgebra::SolveTriangular);
+
+/// A reference to `member` through the module alias `callee` already uses.
+fn member(module: &mut Module, callee: NodeId, member: MemberId) -> Option<NodeId> {
     let Node::Ref(Ref {
         ns: RefNs::Module(alias),
         ..
-    }) = module.node(resolve_ref(module, callee).0)
+    }) = *module.node(resolve_ref(module, callee).0)
     else {
         return None;
     };
-    let ns = RefNs::Module(*alias);
-    let name = module.intern(name);
-    Some(module.alloc(Node::Ref(Ref { ns, name })))
+    Some(flatppl_core::graph::member_ref(module, alias, member))
 }
 
 fn indices(module: &mut Module, start: i64, count: i64) -> NodeId {
@@ -383,7 +388,7 @@ fn lu_solve_part(
     if forward && slot == 1 {
         return Some(user_call(m, callee, &[factors, bar]));
     }
-    let tri = member(m, callee, "solve_triangular")?;
+    let tri = member(m, callee, SOLVE_TRIANGULAR)?;
     let l = record::project(m, factors, *l_name);
     let u = record::project(m, factors, *u_name);
     // The unit diagonal of L and the permutation matrix are discrete data.

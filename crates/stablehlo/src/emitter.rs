@@ -34,6 +34,10 @@ use flatppl_core::{
 use crate::Dtype;
 use crate::mlir::{ElemKind, Lowered, MlirTy, Value};
 use crate::refuse::EmitError;
+use flatppl_core::MemberId;
+use flatppl_core::member::members::{
+    ExtLinearAlgebra as La, PyhfHelpers, SpecialFunctions as Sf, Splines,
+};
 
 #[path = "affine_scan.rs"]
 mod affine_scan;
@@ -4865,9 +4869,20 @@ impl<'m> Emitter<'m> {
         self.m.node(id)
     }
 
+    /// The compiled-in standard-module member a callee names (see
+    /// [`flatppl_core::graph::callee_member`]).
+    pub(crate) fn member(&self, callee: NodeId) -> Option<MemberId> {
+        flatppl_core::graph::callee_member(self.m, callee)
+    }
+
+    /// The spelling of a bare call head. `None` for a user call.
+    pub(crate) fn head_name(&self, head: CallHead) -> Option<&str> {
+        head.bare_name(self.m)
+    }
+
     /// Resolve an interned name. A narrow accessor mirroring [`Emitter::node`].
-    pub(crate) fn resolve(&self, sym: Symbol) -> &str {
-        self.m.resolve(sym)
+    pub(crate) fn resolve(&self, name: impl flatppl_core::Spelled) -> &str {
+        self.m.resolve(name)
     }
 
     /// A node's inferred FlatPDL `Type`. A narrow accessor mirroring
@@ -5428,8 +5443,8 @@ impl<'m> Emitter<'m> {
             Node::Hole => Err(EmitError::at(id, "bare hole has no tensor form")),
             Node::Axis(_) => Err(EmitError::at(id, "axis label has no tensor form")),
             Node::Call(call) => match call.head {
-                CallHead::Builtin(sym) => {
-                    let name = m.resolve(sym).to_string();
+                head @ (CallHead::Builtin(_) | CallHead::Unresolved(_)) => {
+                    let name = head.bare_name(m).unwrap_or_default().to_string();
                     // The registry gate: `builtin_logdensityof`/`builtin_sample`
                     // dispatch to the distribution registry (`crate::registry`),
                     // never to `ops::lower_builtin`'s deterministic
@@ -5567,10 +5582,9 @@ impl<'m> Emitter<'m> {
                         .unwrap_or_else(|| {
                             Err(EmitError::at(
                                 id,
-                                match flatppl_determinizer::standard_function(self.m, callee) {
-                                    Some((module, member)) => {
-                                        format!("{module}.{member} has no StableHLO lowering")
-                                    }
+                                match flatppl_core::graph::standard_member_spelling(self.m, callee)
+                                {
+                                    Some(member) => format!("{member} has no StableHLO lowering"),
                                     None => {
                                         "user-callable application has no lowering (expected to \
                                      be inlined by determinize)"

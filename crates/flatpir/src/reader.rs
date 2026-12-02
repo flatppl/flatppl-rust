@@ -37,7 +37,9 @@ pub fn read(input: &str) -> Result<Module> {
             None => Error::new(message),
         });
     }
-    read_module(&forms[0])
+    let mut module = read_module(&forms[0])?;
+    flatppl_core::graph::derive_members(&mut module);
+    Ok(module)
 }
 
 // ---- positioned-error helpers ----
@@ -312,7 +314,7 @@ fn read_builtin_call(module: &mut Module, op: &str, rest: &[Sexpr]) -> Result<No
         return read_reification(module, op, rest);
     }
     let tail = parse_call_tail(module, rest)?;
-    let head = CallHead::Builtin(module.intern(op));
+    let head = CallHead::bare(module, op);
     let call = Call {
         head,
         args: tail.args.into(),
@@ -356,7 +358,7 @@ fn read_reification(module: &mut Module, op: &str, rest: &[Sexpr]) -> Result<Nod
         }
     };
 
-    let head = CallHead::Builtin(module.intern(op));
+    let head = CallHead::bare(module, op);
     let id = module.alloc(Node::Call(Call {
         head,
         args: Box::new([output]),

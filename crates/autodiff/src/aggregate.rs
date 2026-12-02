@@ -454,7 +454,7 @@ fn product_step(module: &mut Module, extent: NodeId, block: bool) -> NodeId {
         value
     };
     let body = tensor::broadcast(module, "mul", &[carry, value]);
-    let head = module.intern("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     module.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([body]),

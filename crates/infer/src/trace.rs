@@ -38,7 +38,7 @@ struct Scope {
     seeds: HashMap<NodeId, (Type, Phase, ValueSet)>,
     in_progress: Vec<BindingId>,
     active_bindings: HashSet<BindingId>,
-    noted_gaps: HashSet<Symbol>,
+    noted_gaps: HashSet<String>,
     module_callable_results: HashMap<NodeId, Type>,
     module_callable_interfaces: HashMap<NodeId, crate::callable::Interface>,
     module_set_elements: HashMap<NodeId, Type>,
@@ -220,7 +220,7 @@ pub(crate) struct Inferencer<'m, 's> {
     /// Bodies of recursive callables, which a call must not substitute.
     recursive_bodies: HashSet<NodeId>,
     /// Ops already reported as catalogue gaps (one note per op).
-    noted_gaps: HashSet<Symbol>,
+    noted_gaps: HashSet<String>,
     /// For a cross-module callable reference (`helpers.obs_kernel`), the
     /// dependency's inferred body-result type, keyed by the importer ref node.
     /// `reified_result_type` consults this so applying a cross-module callable
@@ -531,6 +531,13 @@ impl<'m, 's> Inferencer<'m, 's> {
 
     fn finish_module(&mut self) -> Vec<Diagnostic> {
         // Level-aware flush into the module's annotation side-tables.
+        for (&node, catalogue) in &self.module_catalogue_refs {
+            let member = match catalogue.id {
+                Some(member) => flatppl_core::MemberRef::Catalogue(member),
+                None => flatppl_core::MemberRef::External,
+            };
+            self.module.set_member(node, member);
+        }
         for (id, entries) in self.auto_inputs.pop().unwrap() {
             self.module.set_auto_inputs(id, entries);
         }
@@ -1116,7 +1123,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         // Children first: callee (user calls), positional, named.
         let callee = match call.head {
             CallHead::User(callee) => Some((callee, self.node_annotation(callee))),
-            CallHead::Builtin(_) => None,
+            CallHead::Builtin(_) | CallHead::Unresolved(_) => None,
         };
         let args: Vec<(NodeId, Type, Phase)> = call
             .args
@@ -1226,9 +1233,9 @@ impl<'m, 's> Inferencer<'m, 's> {
                 value,
             })
             .collect();
-        let head = if matches!(call.head, CallHead::Builtin(_)) {
+        let head = if matches!(call.head, CallHead::Builtin(_) | CallHead::Unresolved(_)) {
             positional.insert(0, local);
-            CallHead::Builtin(dependency.intern("broadcast"))
+            CallHead::Builtin(flatppl_core::BuiltinId::Broadcast)
         } else {
             CallHead::User(local)
         };
@@ -1287,7 +1294,6 @@ impl<'m, 's> Inferencer<'m, 's> {
                 .all(|child| self.inferred.contains_key(child))
         {
             let call = call.clone();
-            let head = dependency.intern(self.module.resolve(head));
             let args = call
                 .args
                 .iter()
@@ -1609,12 +1615,11 @@ impl<'m, 's> Inferencer<'m, 's> {
 
     /// Record a catalogue gap for `op`, once. Phase-only runs skip these —
     /// type gaps are irrelevant when types are not requested.
-    pub(crate) fn note_gap(&mut self, op: Symbol) {
+    pub(crate) fn note_gap(&mut self, name: &str) {
         if self.level == Level::Phase {
             return;
         }
-        if self.noted_gaps.insert(op) {
-            let name = self.module.resolve(op).to_string();
+        if self.noted_gaps.insert(name.to_string()) {
             self.diags.push(Diagnostic::note(format!(
                 "no type rule for `{name}` yet — its calls are left %deferred"
             )));
@@ -1659,7 +1664,7 @@ fn is_elementof(module: &Module, id: NodeId) -> bool {
     match module.node(id) {
         Node::Call(c) => match c.head {
             CallHead::Builtin(h) => module.resolve(h) == "elementof",
-            CallHead::User(_) => false,
+            CallHead::Unresolved(_) | CallHead::User(_) => false,
         },
         _ => false,
     }

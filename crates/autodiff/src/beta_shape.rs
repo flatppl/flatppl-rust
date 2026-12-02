@@ -2,6 +2,7 @@ use flatppl_core::graph::build_call;
 use flatppl_core::{INTEGRATION_POINT, LOG_INTEGRAL, Module, NodeId};
 
 use crate::{Emitter, Step, callbacks, real, rules::special_call, tensor};
+use flatppl_core::member::members::SpecialFunctions;
 
 pub(super) fn contribution(
     emitter: &mut Emitter,
@@ -85,9 +86,9 @@ fn scalar_contribution(
     };
     let shape_bound_log = if second { log_complement } else { log_x };
     let log_half = real(module, -std::f64::consts::LN_2);
-    let psi = special_call(module, "digamma", vec![shape], false);
+    let psi = special_call(module, SpecialFunctions::Digamma, vec![shape], false);
     let sum = build_call(module, "add", &[shape, other]);
-    let psi_sum = special_call(module, "digamma", vec![sum], false);
+    let psi_sum = special_call(module, SpecialFunctions::Digamma, vec![sum], false);
     let mut call = |op: &str, args: &[NodeId]| build_call(module, op, args);
 
     // The beta shape score has mean zero. Pick the side where its sign
@@ -145,7 +146,11 @@ fn scalar_contribution(
     let tail = |module: &mut Module, upper| {
         special_call(
             module,
-            if upper { "log_betaincc" } else { "log_betainc" },
+            if upper {
+                SpecialFunctions::LogBetaincc
+            } else {
+                SpecialFunctions::LogBetainc
+            },
             vec![a, b, x],
             false,
         )

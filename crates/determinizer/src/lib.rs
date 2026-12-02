@@ -54,7 +54,7 @@ pub use query_analysis::{
     prepare_normal_coordinate_at_path, prepare_normal_coordinates, projected_child,
 };
 pub use refuse::{NonConformKind, NonConformance, RefuseError};
-pub use stdfn::{expand_spline, standard_function};
+pub use stdfn::expand_spline;
 pub use surface_integrals::reify_numerical_integrals;
 
 /// Deterministic standard functions a backend lowers without portable expansion.
@@ -72,7 +72,7 @@ pub struct LoweringOptions<'a> {
     pub disable_lowered_stage: bool,
     /// Share regular grouped Normal scale reciprocals across residual terms.
     pub share_normal_scale: bool,
-    pub retain_standard_functions: &'a [(&'a str, &'a str)],
+    pub retain_standard_functions: &'a [flatppl_core::MemberId],
     /// Keep log-CDF subtraction opaque for fixed one-sided interval lanes.
     pub compact_log_cdf_difference: bool,
     /// Keep rand's (value, state) result even without a tuple projection.
@@ -90,7 +90,7 @@ pub struct LoweringOptions<'a> {
 }
 
 impl LoweringOptions<'_> {
-    pub(crate) fn retains(&self, module: &str, member: &str) -> bool {
-        self.retain_standard_functions.contains(&(module, member))
+    pub(crate) fn retains(&self, member: flatppl_core::MemberId) -> bool {
+        self.retain_standard_functions.contains(&member)
     }
 }

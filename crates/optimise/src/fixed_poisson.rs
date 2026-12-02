@@ -264,7 +264,7 @@ impl Partition {
         let observed = call.args[3];
         let record = head(m, "record");
         let eta = m.intern("eta");
-        let broadcast = m.intern("broadcast");
+        let broadcast = flatppl_core::BuiltinId::Broadcast;
         let parameters = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(broadcast),
             args: Box::new([record]),
@@ -318,7 +318,7 @@ impl Partition {
         let rate = rates(m, source, sites, safe);
         let record = head(m, "record");
         let rate_name = m.intern("rate");
-        let broadcast = m.intern("broadcast");
+        let broadcast = flatppl_core::BuiltinId::Broadcast;
         let parameters = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(broadcast),
             args: Box::new([record]),

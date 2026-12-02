@@ -59,6 +59,12 @@ pub struct Module {
     /// data, not a node, so it has no span of its own. Editor metadata: not
     /// projected into any output format.
     boundary_spans: SecondaryMap<NodeId, Box<[(Span, Span)]>>,
+    /// The §09 standard-module member each `(%ref <alias> <member>)` node
+    /// resolves to (`flatppl-infer`, or the builder that allocated the ref).
+    /// Inference metadata: FlatPIR re-derives it from the `standard_module`
+    /// binding, so no output format carries it. [`crate::graph::verify_members`]
+    /// checks that no reachable reference lacks its entry.
+    members: SecondaryMap<NodeId, crate::MemberRef>,
     /// Bindings a determinization query replaced with the point it was scored at
     /// (`flatppl-determinizer`), each mapped to the RHS the pin replaced. The RHS is
     /// then a literal indistinguishable from a model constant, and a later query
@@ -310,9 +316,14 @@ impl Module {
         self.bindings.len()
     }
 
+    /// The symbol of `name` if this module interned it. Never interns.
+    pub fn symbol(&self, name: &str) -> Option<Symbol> {
+        self.interner.lookup(name)
+    }
+
     /// Resolve a symbol to its name.
-    pub fn resolve(&self, sym: Symbol) -> &str {
-        self.interner.resolve(sym)
+    pub fn resolve(&self, name: impl crate::Spelled) -> &str {
+        name.spelling(&self.interner)
     }
 
     /// Render a [`Type`] in a concise, code-like notation, resolving interned
@@ -583,6 +594,7 @@ impl Module {
                     }
                     match (x.head, y.head) {
                         (CallHead::Builtin(p), CallHead::Builtin(q)) if p == q => {}
+                        (CallHead::Unresolved(p), CallHead::Unresolved(q)) if p == q => {}
                         (CallHead::User(p), CallHead::User(q)) => pending.push((p, q)),
                         _ => return false,
                     }
@@ -664,6 +676,21 @@ impl Module {
     }
     pub fn set_auto_inputs(&mut self, id: NodeId, entries: Box<[(Symbol, Ref)]>) {
         self.auto_inputs.insert(id, entries);
+    }
+
+    /// The compiled-in standard-module member the reference `id` resolves to.
+    pub fn member_of(&self, id: NodeId) -> Option<crate::MemberId> {
+        match self.members.get(id) {
+            Some(crate::MemberRef::Catalogue(member)) => Some(*member),
+            _ => None,
+        }
+    }
+    /// The recorded resolution of the standard-module reference `id`, if any.
+    pub fn member_ref_of(&self, id: NodeId) -> Option<crate::MemberRef> {
+        self.members.get(id).copied()
+    }
+    pub fn set_member(&mut self, id: NodeId, member: crate::MemberRef) {
+        self.members.insert(id, member);
     }
 
     /// The `(keyword, value)` spans of a reification's keyword boundary
@@ -828,7 +855,7 @@ mod tests {
         m.set_span(seven, Span { start: 4, end: 5 });
         let nine = m.alloc(Node::Lit(Scalar::Int(9)));
         m.set_span(nine, Span { start: 7, end: 8 });
-        let add = m.intern("add");
+        let add = crate::BuiltinId::Add;
         let call = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(add),
             args: vec![seven, nine].into(),
@@ -988,7 +1015,7 @@ mod tests {
     #[test]
     fn structural_equality_preserves_sharing_and_distinct_child_pairs() {
         let mut m = Module::new();
-        let add = m.intern("add");
+        let add = crate::BuiltinId::Add;
         let one = m.alloc(Node::Lit(Scalar::Int(1)));
         let same_one = m.alloc(Node::Lit(Scalar::Int(1)));
         let two = m.alloc(Node::Lit(Scalar::Int(2)));
@@ -1066,7 +1093,7 @@ mod tests {
         // Build `x = add(1, 2)`.
         let one = m.alloc(Node::Lit(Scalar::Int(1)));
         let two = m.alloc(Node::Lit(Scalar::Int(2)));
-        let add = m.intern("add");
+        let add = crate::BuiltinId::Add;
         let call = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(add),
             args: vec![one, two].into(),

@@ -1,8 +1,10 @@
 //! Log-densities shared by the formula frontend and the determinizer.
+use flatppl_core::MemberId;
 use flatppl_core::Module;
-use flatppl_core::graph::{build_call, special_functions_alias};
+use flatppl_core::graph::{build_call, member_ref, special_functions_alias};
 use flatppl_core::id::{NodeId, Symbol};
-use flatppl_core::node::{Call, CallHead, NamedArg, Node, Ref, RefNs, Scalar};
+use flatppl_core::member::members::SpecialFunctions;
+use flatppl_core::node::{Call, CallHead, NamedArg, Node, Scalar};
 
 /// Build the log-density of the sum of Exponential(λ) and Normal(0, σ) at `y`,
 /// with `z = (λσ² − y)/(√2·σ)`:
@@ -41,7 +43,7 @@ pub fn exponentially_modified_normal_logpdf(
     let shift = build_call(m, "mul", &[half, square]);
     let decay = build_call(m, "mul", &[rate, y]);
     let exponent = build_call(m, "sub", &[shift, decay]);
-    let erfc = special_function_call(m, alias, "erfc", z_left);
+    let erfc = special_function_call(m, alias, SpecialFunctions::Erfc, z_left);
     let log_erfc = build_call(m, "log", &[erfc]);
     let left_tail = build_call(m, "add", &[exponent, log_erfc]);
 
@@ -50,7 +52,7 @@ pub fn exponentially_modified_normal_logpdf(
     let var = build_call(m, "mul", &[sigma, sigma]);
     let twice_var = build_call(m, "mul", &[two, var]);
     let gauss = build_call(m, "divide", &[y2, twice_var]);
-    let erfcx = special_function_call(m, alias, "erfcx", z_right);
+    let erfcx = special_function_call(m, alias, SpecialFunctions::Erfcx, z_right);
     let log_erfcx = build_call(m, "log", &[erfcx]);
     let right_tail = build_call(m, "sub", &[log_erfcx, gauss]);
 
@@ -62,12 +64,13 @@ pub fn exponentially_modified_normal_logpdf(
 }
 
 /// `alias.member(arg)` for a `special-functions` member.
-fn special_function_call(m: &mut Module, alias: Symbol, member: &str, arg: NodeId) -> NodeId {
-    let name = m.intern(member);
-    let callee = m.alloc(Node::Ref(Ref {
-        ns: RefNs::Module(alias),
-        name,
-    }));
+fn special_function_call(
+    m: &mut Module,
+    alias: Symbol,
+    member: SpecialFunctions,
+    arg: NodeId,
+) -> NodeId {
+    let callee = member_ref(m, alias, MemberId::SpecialFunctions(member));
     m.alloc(Node::Call(Call {
         head: CallHead::User(callee),
         args: vec![arg].into(),

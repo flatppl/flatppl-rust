@@ -206,7 +206,7 @@ fn bind(
             )
         })
         .collect();
-    let function = module.intern("functionof");
+    let function = flatppl_core::BuiltinId::Functionof;
     let body = module.alloc(Node::Call(Call {
         head: CallHead::Builtin(function),
         args: Box::new([body]),

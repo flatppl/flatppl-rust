@@ -1,9 +1,7 @@
 //! Bind graph arguments using the §04 calling conventions.
 
 use crate::graph::{build_call, resolve_ref};
-use crate::{
-    CallHead, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, Scalar, Symbol, Type,
-};
+use crate::{Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, Scalar, Symbol, Type};
 
 /// Ordered label/target pairs for an explicit or inferred reification boundary.
 pub fn reified_inputs<'a>(
@@ -149,10 +147,7 @@ fn splat_head(m: &Module, rec: NodeId) -> Option<&str> {
     let Node::Call(c) = m.node(resolved) else {
         return None;
     };
-    let CallHead::Builtin(sym) = c.head else {
-        return None;
-    };
-    Some(m.resolve(sym))
+    c.head.bare_name(m)
 }
 
 /// The value §04's splat binds to `name`: field/column `name` of a `record(%field … )` or

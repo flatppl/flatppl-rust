@@ -185,7 +185,7 @@ pub(super) fn lower_density(
     };
     let (label, reference, value) = broadcast::placeholder(m, *domain.clone());
     let density = build_call(m, "logdensityof", &[source, value]);
-    let head = CallHead::Builtin(m.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let weight = m.alloc(Node::Call(Call {
         head,
         args: vec![density].into(),
