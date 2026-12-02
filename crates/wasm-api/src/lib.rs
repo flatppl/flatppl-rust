@@ -165,6 +165,13 @@ mod tests {
     const PYHF_2BIN: &str = include_str!("../../pyhf/tests/fixtures/2bin_1channel.json");
 
     #[test]
+    fn hs3_converts_an_inline_zero_as_an_observation() {
+        let source = r#"{"metadata":{"hs3_version":"0.3"},"distributions":[{"name":"g","type":"gaussian_dist","x":"x","mean":"mu","sigma":1}],"likelihoods":[{"name":"L","distributions":["g"],"data":[0]}]}"#;
+        let out = convert_str(source, "hs3", "flatppl").unwrap();
+        assert!(out.contains("L = likelihoodof("), "{out}");
+    }
+
+    #[test]
     fn export_math_writes_a_document_in_the_requested_format() {
         let request = |document: &str| {
             format!(

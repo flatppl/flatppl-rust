@@ -499,7 +499,8 @@ fn a_successful_conversion_infers_clean() {
     let pir = dir.join("hs3_gate_ok.flatpir");
     std::fs::write(
         &inp,
-        r#"{"distributions":[{"type":"gaussian_dist","name":"g",
+        r#"{"metadata":{"hs3_version":"0.3"},
+            "distributions":[{"type":"gaussian_dist","name":"g",
                              "x":"x","mean":"mu","sigma":"s"}],
             "data":[{"type":"unbinned","name":"d",
                      "axes":[{"name":"x","min":-5,"max":5}],"entries":[[0.5]]}],

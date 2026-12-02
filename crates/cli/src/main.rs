@@ -126,7 +126,14 @@ enum Command {
         /// with `flatppl prepare`.
         input: PathBuf,
         /// Output file (`.flatppl`, `.flatpir`, `.flatpir.json`, `.html`, `.md`, `.markdown`, `.tex`, `.typ`)
-        output: PathBuf,
+        #[arg(required_unless_present = "check")]
+        output: Option<PathBuf>,
+        /// HS3 input only. Report HS3 specification violations and exit without writing output.
+        #[arg(long)]
+        check: bool,
+        /// HS3 input only. Require explicit selection of domains and constant parameter points.
+        #[arg(long)]
+        hs3_strict: bool,
         /// FlatPPL output syntax level (ignored for FlatPIR output):
         /// `full` re-applies all syntactic sugar (operators, indexing,
         /// lambdas, `:=`); `minimal` emits the lowered function-call form.
@@ -542,6 +549,14 @@ struct PyhfArgs {
     auxiliary: ObservationsArg,
 }
 
+#[cfg(feature = "convert")]
+struct ConvertInput<'a> {
+    pyhf: PyhfArgs,
+    data: Option<&'a Path>,
+    check: bool,
+    hs3_strict: bool,
+}
+
 /// Resolve `--from auto` against the input filename: `*.hs3.json` / `*.pyhf.json`
 /// select the HS3 / pyhf importers (mirroring the `*.flatpir.json` convention);
 /// any other name stays `Auto` (extension-inferred). An explicit `--from`
@@ -576,6 +591,8 @@ fn main() -> ExitCode {
         Command::Convert {
             input,
             output,
+            check,
+            hs3_strict,
             syntax,
             from,
             measurement,
@@ -585,15 +602,19 @@ fn main() -> ExitCode {
             no_header,
         } => convert(
             &input,
-            &output,
+            output.as_deref(),
             syntax.into(),
             from,
-            &PyhfArgs {
-                measurement,
-                observations,
-                auxiliary,
+            &ConvertInput {
+                pyhf: PyhfArgs {
+                    measurement,
+                    observations,
+                    auxiliary,
+                },
+                data: data.as_deref(),
+                check,
+                hs3_strict,
             },
-            data.as_deref(),
             no_header,
         ),
         #[cfg(feature = "infer")]
@@ -780,43 +801,36 @@ fn main() -> ExitCode {
     report(result)
 }
 
-/// Print a note when an HS3/pyhf document carried an `analyses` block: it is
-/// not imported by `convert` (inference configuration is out of scope), and the
-/// user should know part of the document was skipped.
-///
-// NOTE (L3): this re-parses `source` to inspect a single top-level key, after
-// `read_hs3`/`read_pyhf` already parsed it. The clean fix is for the importer
-// to surface an analyses-present flag from its existing parse (in `convert.rs`);
-// that's a cross-crate change outside this CLI's scope, so the extra parse is
-// left in place (Low severity, accepted by review). The cheaper `&Value`
-// alternative would require adding a `serde_json` dependency to this crate's
-// `Cargo.toml`, which is likewise out of scope here.
+/// Legacy HS3 and pyhf do not import an analyses block.
 #[cfg(all(feature = "hs3", feature = "convert"))]
-fn note_dropped_analyses(source: &str) {
-    if flatppl_hs3::document_has_analyses(source) {
-        eprintln!(
-            "flatppl: note: the input's `analyses` block was not imported \
+fn note_dropped_analyses() {
+    eprintln!(
+        "flatppl: note: the input's `analyses` block was not imported \
              (inference configuration is out of scope for `convert`)"
-        );
-    }
+    );
 }
 
 #[cfg(feature = "convert")]
 fn convert(
     input: &Path,
-    output: &Path,
+    output: Option<&Path>,
     syntax: flatppl_syntax::Syntax,
     from_format: FromFormat,
-    pyhf: &PyhfArgs,
-    data: Option<&Path>,
+    options: &ConvertInput<'_>,
     no_header: bool,
 ) -> Result<(), Failure> {
-    let to = Format::from_path(output)?;
+    let pyhf = &options.pyhf;
+    let data = options.data;
     let resolver = CliResolver::cache_only();
     let mut in_loc = Location::Local(input.to_path_buf());
     // `--from auto` keys off the input name: `*.hs3.json` / `*.pyhf.json` select
     // the importers; an explicit `--from` overrides.
     let from_format = resolve_from_format(from_format, input);
+    if (options.check || options.hs3_strict) && from_format != FromFormat::Hs3 {
+        return Err(Failure::Plain(
+            "`--check` and `--hs3-strict` apply to HS3 input only".into(),
+        ));
+    }
     if from_format != FromFormat::Pyhf
         && (pyhf.measurement.is_some()
             || pyhf.observations != ObservationsArg::Bound
@@ -831,6 +845,22 @@ fn convert(
             "`--data` applies to formula input only".into(),
         ));
     }
+
+    if options.check {
+        #[cfg(feature = "hs3")]
+        {
+            let source = flatppl_cli::read_regular_utf8(input)
+                .map_err(|e| format!("reading `{}`: {e}", flatppl_cli::terminal_path(input)))?;
+            flatppl_hs3::check_hs3(&source).map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
+            eprintln!("HS3 check passed");
+            return Ok(());
+        }
+        #[cfg(not(feature = "hs3"))]
+        return Err(Failure::Plain("HS3 import requires the hs3 feature".into()));
+    }
+    let output =
+        output.ok_or_else(|| Failure::Plain("conversion requires an output path".into()))?;
+    let to = Format::from_path(output)?;
 
     #[cfg(feature = "formula")]
     let mut formula_sidecars = None;
@@ -887,10 +917,20 @@ fn convert(
         FromFormat::Hs3 => {
             let source = flatppl_cli::read_regular_utf8(input)
                 .map_err(|e| format!("reading `{}`: {e}", flatppl_cli::terminal_path(input)))?;
-            let module =
-                flatppl_hs3::read_hs3(&source).map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
-            note_dropped_analyses(&source);
-            module
+            let mode = if options.hs3_strict {
+                flatppl_hs3::Hs3Mode::Strict
+            } else {
+                flatppl_hs3::Hs3Mode::RootCompatible
+            };
+            let converted = flatppl_hs3::read_hs3_with(&source, mode)
+                .map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
+            for warning in converted.warnings {
+                eprintln!("flatppl: warning: {warning}");
+            }
+            if converted.legacy_analyses {
+                note_dropped_analyses();
+            }
+            converted.module
         }
         #[cfg(feature = "hs3")]
         FromFormat::Pyhf => {
@@ -909,7 +949,9 @@ fn convert(
             };
             let module = flatppl_pyhf::read_pyhf_with(&source, &options)
                 .map_err(|e| Failure::Plain(format!("pyhf: {e}")))?;
-            note_dropped_analyses(&source);
+            if flatppl_hs3::document_has_analyses(&source) {
+                note_dropped_analyses();
+            }
             module
         }
         // HS3/pyhf were selected (via `--from` or a `*.hs3.json` / `*.pyhf.json`
