@@ -72,8 +72,10 @@
   (Ternary String Expr Expr Expr))
 (constructor Pullback (String i64 i64) Expr :unextractable)
 (constructor Pushforward (String i64 i64) Expr :unextractable)
-; Give each request its own fallback so unrelated pullbacks never merge.
-(constructor Missing (String String i64 i64) Expr :cost 1000)
+; Give each request its own fallback so unrelated pullbacks never merge. Extraction
+; counts a shared subterm at each use, so a real template (erfcx: 37 quadrature terms)
+; can cost more than 1000: the fallback must cost more than any template.
+(constructor Missing (String String i64 i64) Expr :cost 1000000000)
 (ruleset pullbacks)
 (rewrite (Pullback op arity slot) (Missing "reverse" op arity slot) :ruleset pullbacks)
 (rewrite (Pushforward op arity slot) (Missing "forward" op arity slot) :ruleset pullbacks)
@@ -123,29 +125,63 @@
 (rewrite (Pullback "erf" 1 0) (Binary "mul" (Bar) (ErfSlope)) :ruleset pullbacks)
 (rewrite (Pullback "erfc" 1 0) (Unary "neg" (Binary "mul" (Bar) (ErfSlope))) :ruleset pullbacks)
 
-; Expand exp(-t²) in erfcx'(x) = -4/sqrt(pi) * integral(t exp(-2xt-t²), t=0..inf).
-; Integrating the Taylor remainder bounds the scaled series error by the first
-; omitted term, (2027025 / 128) / x^14, below 2.2e-13 at x >= 16.
-(constructor ErfcxTail () Expr :unextractable)
-(rewrite (ErfcxTail) (Binary "ge" (Arg 0) (Real 16.0)) :ruleset pullbacks)
-(constructor ErfcxTailInverse () Expr :unextractable)
-(rewrite (ErfcxTailInverse)
-  (Binary "divide" (Real 1.0) (Ternary "ifelse" (ErfcxTail) (Arg 0) (Real 16.0)))
+; erfcx'(x) = 2x erfcx(x) - 2/sqrt(pi) loses about 2x^2 eps to cancellation, so
+; x >= 1.5 uses erfcx'(x) = -4/sqrt(pi) * integral(t exp(-2xt-t²), t=0..inf). With s = 2xt
+; this is -u/sqrt(pi) * sum_i ws_i exp(-c_i u), u = 1/x², by 37-point Gauss-Laguerre
+; quadrature: c_i = s_i²/4 and ws_i = w_i s_i for Laguerre nodes s_i and weights w_i,
+; computed at 50 digits, rounded once, and summed in ascending ws_i (sum ws_i = 1).
+; Against mpmath at 50 digits both forms stay within 8 eps (1 + kappa) on their side of 1.5.
+(constructor ErfcxQuadrature () Expr :unextractable)
+(rewrite (ErfcxQuadrature) (Binary "ge" (Arg 0) (Real 1.5)) :ruleset pullbacks)
+; Hold the unselected lanes finite.
+(constructor ErfcxInverseSquare () Expr :unextractable)
+(rewrite (ErfcxInverseSquare)
+  (Unary "abs2" (Binary "divide" (Real 1.0) (Ternary "ifelse" (ErfcxQuadrature) (Arg 0) (Real 1.5))))
   :ruleset pullbacks)
-(constructor ErfcxTailSeries (Expr) Expr :unextractable)
-(rewrite (ErfcxTailSeries z)
-  (Binary "add" (Real 1.0) (Binary "mul" z
-    (Binary "add" (Real -1.5) (Binary "mul" z
-      (Binary "add" (Real 3.75) (Binary "mul" z
-        (Binary "add" (Real -13.125) (Binary "mul" z
-          (Binary "add" (Real 59.0625) (Binary "mul" z
-            (Binary "add" (Real -324.84375) (Binary "mul" z (Real 2111.484375)))))))))))))
+(constructor ErfcxLaguerreSum () Expr :unextractable)
+(rewrite (ErfcxLaguerreSum)
+(Binary "add" (Binary "mul" (Real 0.2112218728774868) (Unary "exp" (Binary "mul" (Real -0.5558559947847176) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.18751333399485928) (Unary "exp" (Binary "mul" (Real -1.1964739920755953) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.18180583477547374) (Unary "exp" (Binary "mul" (Real -0.21567920205926877) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.13271417773421107) (Unary "exp" (Binary "mul" (Real -2.279733790845676) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.10996767420694817) (Unary "exp" (Binary "mul" (Real -0.062446777945742535) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.07670179522210424) (Unary "exp" (Binary "mul" (Real -3.9778712958049036) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.03823280548910911) (Unary "exp" (Binary "mul" (Real -0.010325355199200607) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.03672314758284721) (Unary "exp" (Binary "mul" (Real -6.494812861985558) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.014694177686210915) (Unary "exp" (Binary "mul" (Real -10.068195726207568) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.004939853839174463) (Unary "exp" (Binary "mul" (Real -14.9718067914727) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.0036711660056841073) (Unary "exp" (Binary "mul" (Real -0.0003716554377727549) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.0013992331111955922) (Unary "exp" (Binary "mul" (Real -21.518506919270536) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 0.00033430772465206844) (Unary "exp" (Binary "mul" (Real -30.063725620062378) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 6.735193806260054e-05) (Unary "exp" (Binary "mul" (Real -41.00963366720388) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.142506346174027e-05) (Unary "exp" (Binary "mul" (Real -54.81013042800237) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.6276970856655866e-06) (Unary "exp" (Binary "mul" (Real -71.97682103704885) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.940727329374464e-07) (Unary "exp" (Binary "mul" (Real -93.08620938640568) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.927836053641162e-08) (Unary "exp" (Binary "mul" (Real -118.78840126340683) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.5866466272210243e-09) (Unary "exp" (Binary "mul" (Real -149.81770515079464) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.074731390142443e-10) (Unary "exp" (Binary "mul" (Real -187.00564714854752) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 5.944211758797608e-12) (Unary "exp" (Binary "mul" (Real -231.29709782121336) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 2.65956645560471e-13) (Unary "exp" (Binary "mul" (Real -283.7704683742301) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 9.520839522423957e-15) (Unary "exp" (Binary "mul" (Real -345.66331252494706) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 2.6918506479903566e-16) (Unary "exp" (Binary "mul" (Real -418.4052357985731) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 5.919042650774899e-18) (Unary "exp" (Binary "mul" (Real -503.66087822916495) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 9.937690552817506e-20) (Unary "exp" (Binary "mul" (Real -603.3870944479977) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.24596458940254e-21) (Unary "exp" (Binary "mul" (Real -719.9106569736673) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.1353088586788187e-23) (Unary "exp" (Binary "mul" (Real -856.0365098254741) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 7.268490948855901e-26) (Unary "exp" (Binary "mul" (Real -1015.2030889842243) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 3.1324666370034107e-28) (Unary "exp" (Binary "mul" (Real -1201.7131840250215) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 8.59415821409989e-31) (Unary "exp" (Binary "mul" (Real -1421.092206355933) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.3923548826855575e-33) (Unary "exp" (Binary "mul" (Real -1680.6749677211799) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.1982660976738637e-36) (Unary "exp" (Binary "mul" (Real -1990.6357632959387) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 4.674765894590186e-40) (Unary "exp" (Binary "mul" (Real -2365.9728391361073) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 6.37512438991956e-44) (Unary "exp" (Binary "mul" (Real -2830.8708445455345) (ErfcxInverseSquare))))
+    (Binary "add" (Binary "mul" (Real 1.8554157968405e-48) (Unary "exp" (Binary "mul" (Real -3430.4783501895695) (ErfcxInverseSquare))))
+    (Binary "mul" (Real 3.3012524469888215e-54) (Unary "exp" (Binary "mul" (Real -4277.567147686663) (ErfcxInverseSquare))))))))))))))))))))))))))))))))))))))))
   :ruleset pullbacks)
 (rewrite (Pullback "erfcx" 1 0)
-  (Ternary "ifelse" (ErfcxTail)
-    (Binary "mul" (Binary "mul" (Bar) (ErfcxTailInverse))
-      (Binary "mul" (Binary "mul" (Real -0.5641895835477563) (ErfcxTailInverse))
-        (ErfcxTailSeries (Unary "abs2" (ErfcxTailInverse)))))
+  (Ternary "ifelse" (ErfcxQuadrature)
+    (Binary "mul" (Bar) (Binary "mul" (Real -0.5641895835477563)
+      (Binary "mul" (ErfcxInverseSquare) (ErfcxLaguerreSum))))
     (Binary "mul" (Bar) (Binary "sub"
       (Binary "mul" (Real 2.0) (Binary "mul" (Arg 0) (Out)))
       (Real 1.1283791670955126)))) :ruleset pullbacks)
