@@ -714,7 +714,8 @@ impl Template {
                         values.step.args.len(),
                     )
                 } else {
-                    tensor::insert(emitter, values.bar, index, values.step.args.len())
+                    let primal = *values.step.args.get(usize::try_from(index - 1).ok()?)?;
+                    tensor::insert(emitter, values.bar, primal, index, values.step.args.len())?
                 }
             }
             _ => return None,

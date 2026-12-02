@@ -313,15 +313,26 @@ pub(super) fn expand_like(
     Ok(broadcast(m, "ifelse", &[yes, term, zero]))
 }
 
-pub(super) fn insert(emitter: &mut Emitter, value: NodeId, index: i64, length: usize) -> NodeId {
+/// The vector whose `index`-th element (from 1) is `value` and whose other elements are zero.
+///
+/// Zeros are written, not multiplied in, so a non-finite `value` stays in its own
+/// cell when the tangents of all elements are summed.
+pub(super) fn insert(
+    emitter: &mut Emitter,
+    value: NodeId,
+    primal: NodeId,
+    index: i64,
+    length: usize,
+) -> Option<NodeId> {
+    let slot = usize::try_from(index - 1).ok()?;
     let m = &mut emitter.module;
-    if length == 1 {
-        return build_call(m, "vector", &[value]);
-    }
-    let index = int(m, index);
-    let length = int(m, length as i64);
-    let basis = build_call(m, "onehot", &[index, length]);
-    build_call(m, "mul", &[basis, value])
+    let zero = real(m, 0.0);
+    let zero = if crate::math::scalar_complex(m, primal) {
+        flatppl_core::graph::call(m, BuiltinId::Complex, &[zero, zero])
+    } else {
+        zero
+    };
+    Some(insert_nested(m, value, zero, slot, length))
 }
 
 fn cat_extent(module: &Module, input: NodeId) -> Option<(i64, bool)> {
