@@ -273,21 +273,13 @@ impl Lower<'_, '_> {
                     return Err(invalid(format!("event data are missing variate `{name}`")));
                 }
                 if entries.len() > 1
-                    && axes.len() == 1
-                    && !law.record
+                    && (law.record || law.variates.len() == 1)
                     && law.coordinates.is_none()
                     && weights
                         .as_ref()
                         .is_none_or(|weights| weights.iter().all(|&weight| weight == 1.0))
                 {
-                    let values = entries
-                        .iter()
-                        .map(|row| self.literal(&row[0]))
-                        .collect::<Result<Vec<_>>>()?;
-                    let point = self.b.array(&values);
-                    let count = self.b.lit_int(entries.len() as i64);
-                    let measure = self.b.call("iid", &[law.shape, count]);
-                    terms.push(Observation::Sample { measure, point });
+                    terms.push(self.event_batch(obj, &law, axes, entries)?);
                 } else {
                     let mut weighted_scores = Vec::new();
                     for (index, row) in entries.iter().enumerate() {
@@ -336,6 +328,82 @@ impl Lower<'_, '_> {
             Dataset::Combined { .. } => unreachable!("handled by paired"),
         }
         Ok(())
+    }
+
+    /// Batch ordinary independent rows so the model size depends on the number of
+    /// columns. A conditional shape broadcasts its kernel over the observed covariates.
+    fn event_batch(
+        &mut self,
+        obj: &Value,
+        law: &Law,
+        axes: &super::axes::Axes,
+        rows: &[Vec<Value>],
+    ) -> Result<Observation> {
+        let mut dependencies = BTreeSet::new();
+        for reference in document::references(obj)? {
+            dependencies.extend(self.doc.variables_of(&reference)?);
+        }
+        let mut referenced = std::collections::HashSet::new();
+        self.b
+            .m
+            .collect_referenced_names(law.shape, &mut referenced);
+        dependencies.retain(|n| {
+            !law.variates.contains(n)
+                && self
+                    .b
+                    .m
+                    .symbol(&self.field(n))
+                    .is_some_and(|s| referenced.contains(&s))
+        });
+
+        let mut columns = BTreeMap::new();
+        for (index, (name, _)) in axes.iter().enumerate() {
+            if law.variates.contains(name) || dependencies.contains(name) {
+                let values = rows
+                    .iter()
+                    .map(|row| self.literal(&row[index]))
+                    .collect::<Result<Vec<_>>>()?;
+                columns.insert(name.clone(), self.b.array(&values));
+            }
+        }
+        let point = if law.record {
+            let fields: Vec<_> = law
+                .variates
+                .iter()
+                .map(|n| (self.field(n), columns[n]))
+                .collect();
+            let fields: Vec<_> = fields.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            self.b.call_fields("table", &fields)
+        } else {
+            columns[&law.variates[0]]
+        };
+        let measure = if dependencies.iter().any(|n| columns.contains_key(n)) {
+            let params: Vec<_> = dependencies.into_iter().collect();
+            let kernel = self.parameter_function(law.shape, &params);
+            let mut args = Vec::with_capacity(params.len());
+            for n in &params {
+                let field = self.field(n);
+                let value = columns
+                    .get(n)
+                    .copied()
+                    .unwrap_or_else(|| self.b.self_ref(&field));
+                args.push(flatppl_core::NamedArg {
+                    kind: NamedKind::Kwarg,
+                    name: self.b.sym(&field),
+                    value,
+                });
+            }
+            self.b.m.alloc(Node::Call(flatppl_core::node::Call {
+                head: CallHead::Builtin(BuiltinId::Broadcast),
+                args: Box::new([kernel]),
+                named: args.into(),
+                inputs: None,
+            }))
+        } else {
+            let count = self.b.lit_int(rows.len() as i64);
+            self.b.call("iid", &[law.shape, count])
+        };
+        Ok(Observation::Sample { measure, point })
     }
 
     fn event(&mut self, law: &Law, row: &BTreeMap<String, NodeId>) -> Result<Observation> {

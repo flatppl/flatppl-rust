@@ -3,6 +3,29 @@ use flatppl_syntax::{Syntax, print_with};
 use serde_json::{Value, json};
 
 #[test]
+fn conditional_events_share_one_kernel_with_aligned_data_columns() {
+    let source = json!({
+        "metadata":{"hs3_version":"0.3"},
+        "functions":[{"name":"location","type":"generic","expression":"offset+slope*y"}],
+        "distributions":[{"name":"g","type":"normal_dist","mean":"location","sigma":0.8,"x":"x"}],
+        "data":[{"name":"events","type":"unbinned","axes":[{"name":"y"},{"name":"x","min":-2,"max":2}],
+                 "entries":[[-0.2,0.3],[0.5,1.3],[0.4,-0.8]]}],
+        "likelihoods":[{"name":"L","distributions":["g"],"data":["events"]}]
+    });
+    let text = print_with(
+        &read_hs3_with(&source.to_string(), Hs3Mode::Strict)
+            .unwrap()
+            .module,
+        Syntax::Minimal,
+    );
+    assert_eq!(text.matches("likelihoodof(").count(), 1, "{text}");
+    assert!(
+        text.contains("broadcast(") && text.contains("y = y"),
+        "{text}"
+    );
+}
+
+#[test]
 fn empty_selections_do_not_create_empty_flatppl_constructors() {
     let doc = json!({
         "metadata":{"hs3_version":"0.3"},
