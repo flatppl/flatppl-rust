@@ -768,6 +768,31 @@ impl Catalogue {
     /// that "the names and order of the distribution parameters specified below
     /// define the names and positional order of the kernel arguments", and no
     /// §08 entry gives a parameter a default, so every one is required.
+    /// [`Self::base_arity`] of a built-in.
+    pub fn base_arity_of(&self, op: flatppl_core::BuiltinId) -> Option<Arity> {
+        self.base_arity(op.name())
+    }
+
+    /// [`Self::base_param_names`] of a built-in.
+    pub fn base_param_names_of(&self, op: flatppl_core::BuiltinId) -> Option<&[String]> {
+        self.base_param_names(op.name())
+    }
+
+    /// [`Self::base_param_section`] of a built-in.
+    pub fn base_param_section_of(&self, op: flatppl_core::BuiltinId) -> &'static str {
+        self.base_param_section(op.name())
+    }
+
+    /// [`Self::base_takes_aggregate_whole`] of a built-in.
+    pub(crate) fn base_takes_aggregate_whole_of(&self, op: flatppl_core::BuiltinId) -> bool {
+        self.base_takes_aggregate_whole(op.name())
+    }
+
+    /// [`Self::base_has_unnamed_variadic`] of a built-in.
+    pub(crate) fn base_has_unnamed_variadic_of(&self, op: flatppl_core::BuiltinId) -> bool {
+        self.base_has_unnamed_variadic(op.name())
+    }
+
     pub fn base_arity(&self, name: &str) -> Option<Arity> {
         sig_arity(self.base(name)?)
     }
@@ -984,6 +1009,23 @@ impl Catalogue {
     }
 
     /// Declared mass of a distribution constructor, including standard modules.
+    /// The declared mass of the distribution row `id`.
+    pub fn distribution_mass_of(
+        &self,
+        id: flatppl_core::CatalogueId,
+    ) -> Option<flatppl_core::Mass> {
+        let sig = match id {
+            flatppl_core::CatalogueId::Base(op) => self.base_of(op),
+            flatppl_core::CatalogueId::Member(member) => self
+                .module(member.module().name(), member.member())
+                .map(|(sig, _)| sig),
+        }?;
+        match sig {
+            Sig::Distribution { mass, .. } => Some(lower::mass(*mass)),
+            _ => None,
+        }
+    }
+
     pub fn distribution_mass(&self, name: &str) -> Option<flatppl_core::Mass> {
         let sig = self.base(name).or_else(|| {
             self.modules.iter().find_map(|module| {

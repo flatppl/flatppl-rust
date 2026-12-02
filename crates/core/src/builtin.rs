@@ -419,6 +419,32 @@ impl ConstRef {
     }
 }
 
+/// A catalogue row: a base built-in, or a §09 standard-module member.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CatalogueId {
+    Base(BuiltinId),
+    Member(crate::MemberId),
+}
+
+impl CatalogueId {
+    /// The row a bare value name denotes. A compiler-only tag has no row.
+    pub fn of_const(value: ConstRef) -> Option<Self> {
+        match value {
+            ConstRef::Builtin(id) => Some(CatalogueId::Base(id)),
+            ConstRef::Member(member) => Some(CatalogueId::Member(member)),
+            ConstRef::Sample(_) | ConstRef::Density(_) => None,
+        }
+    }
+
+    /// The spelling of the row's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            CatalogueId::Base(id) => id.name(),
+            CatalogueId::Member(member) => member.member(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

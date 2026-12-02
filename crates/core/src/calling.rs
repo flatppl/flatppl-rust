@@ -1,7 +1,9 @@
 //! Bind graph arguments using the §04 calling conventions.
 
-use crate::graph::{build_call, resolve_ref};
-use crate::{Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, Scalar, Symbol, Type};
+use crate::graph::{call, resolve_ref};
+use crate::{
+    BuiltinId, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, Scalar, Symbol, Type,
+};
 
 /// Ordered label/target pairs for an explicit or inferred reification boundary.
 pub fn reified_inputs<'a>(
@@ -114,7 +116,7 @@ fn tuple_element(m: &mut Module, value: NodeId, index: usize) -> Option<NodeId> 
         return c.args.get(index).copied();
     }
     let position = m.alloc(Node::Lit(Scalar::Int(i64::try_from(index).ok()? + 1)));
-    Some(build_call(m, "get", &[value, position]))
+    Some(call(m, BuiltinId::Get, &[value, position]))
 }
 
 /// Whether the value exposes record fields or table columns for named binding.
@@ -192,5 +194,5 @@ pub fn record_field(m: &mut Module, rec: NodeId, name: Symbol) -> Option<NodeId>
 /// Project a field from the supplied record, preserving any named input boundary.
 pub fn project_field(m: &mut Module, rec: NodeId, name: Symbol) -> NodeId {
     let key = m.alloc(Node::Lit(Scalar::Str(m.resolve(name).into())));
-    build_call(m, "get", &[rec, key])
+    call(m, BuiltinId::Get, &[rec, key])
 }

@@ -80,6 +80,24 @@ pub fn confirmed_non_scalar(m: &Module, value: NodeId) -> Option<VariateKind> {
     }
 }
 
+/// If `id` is a call of the built-in `op`, return its [`Call`].
+pub fn expect_call(m: &Module, id: NodeId, op: BuiltinId) -> Option<&Call> {
+    match m.node(id) {
+        Node::Call(c) if c.head == CallHead::Builtin(op) => Some(c),
+        _ => None,
+    }
+}
+
+/// Allocate a positional call of the built-in `op`.
+pub fn call(m: &mut Module, op: BuiltinId, args: &[NodeId]) -> NodeId {
+    m.alloc(Node::Call(Call {
+        head: CallHead::Builtin(op),
+        args: args.to_vec().into(),
+        named: Box::new([]),
+        inputs: None,
+    }))
+}
+
 /// If `id` is a builtin call with head named `name`, return its [`Call`].
 pub fn expect_builtin_call<'a>(m: &'a Module, id: NodeId, name: &str) -> Option<&'a Call> {
     let Node::Call(c) = m.node(id) else {
@@ -94,7 +112,7 @@ pub fn expect_builtin_call<'a>(m: &'a Module, id: NodeId, name: &str) -> Option<
 
 /// If `id` is `draw(mᵢ)`, return `mᵢ`; otherwise `None`.
 pub fn draw_argument(m: &Module, id: NodeId) -> Option<NodeId> {
-    let c = expect_builtin_call(m, id, "draw")?;
+    let c = expect_call(m, id, BuiltinId::Draw)?;
     if c.args.len() != 1 {
         return None;
     }
@@ -451,7 +469,7 @@ pub fn fold_add(m: &mut Module, terms: &[NodeId]) -> NodeId {
         next.reserve(level.len().div_ceil(2));
         let (pairs, remainder) = level.as_chunks::<2>();
         for pair in pairs {
-            next.push(build_call(m, "add", &[pair[0], pair[1]]));
+            next.push(call(m, BuiltinId::Add, &[pair[0], pair[1]]));
         }
         next.extend_from_slice(remainder);
         std::mem::swap(&mut level, &mut next);

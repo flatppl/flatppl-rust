@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use flatppl_core::BuiltinId;
 use flatppl_core::{
     BindingId, CallHead, Idx, Module, NamedKind, Node, NodeId, Phase, Ref, Scalar, Symbol, Type,
     ValueSet,
@@ -634,11 +635,10 @@ impl<'b> InferSession<'b> {
         let CallHead::Builtin(head) = call.head else {
             return Err(format!("`{alias_name}` is not a module"));
         };
-        let head_name = importer.resolve(head);
-        if head_name != "load_module" && head_name != "standard_module" {
+        if !matches!(head, BuiltinId::LoadModule | BuiltinId::StandardModule) {
             return Err(format!("`{alias_name}` is not a module"));
         }
-        let standard = head_name == "standard_module";
+        let standard = head == BuiltinId::StandardModule;
         let path = module_source(importer, call)
             .ok_or_else(|| format!("`{alias_name}` load is missing a path string"))?
             .to_owned();

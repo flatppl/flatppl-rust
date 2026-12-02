@@ -1075,8 +1075,9 @@ impl<'m, 's> Inferencer<'m, 's> {
                     ));
                     (Type::Failed("unresolvable name".into()), Phase::Fixed)
                 } else {
-                    self.set_vset(id, ops::const_valueset(&name));
-                    (ops::const_type(&name), Phase::Fixed)
+                    let value = self.module.const_ref(id);
+                    self.set_vset(id, ops::const_valueset(value));
+                    (ops::const_type(value), Phase::Fixed)
                 }
             }
             Node::Ref(r) => match r.ns {
@@ -1163,7 +1164,7 @@ impl<'m, 's> Inferencer<'m, 's> {
             {
                 return;
             }
-            if matches!(call.head, CallHead::Builtin(op) if self.module.resolve(op) == "broadcast")
+            if matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast))
                 && let Some((callback, Type::Function { .. }, _)) = args.first()
                 && self.start_imported_call(id, &call, *callback, &args[1..], &named, work)
             {
@@ -1289,7 +1290,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         let source = ops::resolve_binding_refs(self, node);
         if let Node::Call(call) = self.module.node(source)
             && let CallHead::Builtin(head) = call.head
-            && matches!(self.module.resolve(head), "record" | "tuple")
+            && matches!(head, BuiltinId::Record | BuiltinId::Tuple)
             && call.inputs.is_none()
             && call
                 .args
@@ -1528,7 +1529,7 @@ impl<'m, 's> Inferencer<'m, 's> {
     fn validate_load_assigns(&mut self, call: &Call) {
         let load_check: Option<(String, Vec<(Symbol, NodeId)>)> =
             if let CallHead::Builtin(head) = call.head {
-                if matches!(self.module.resolve(head), "load_module" | "standard_module") {
+                if matches!(head, BuiltinId::LoadModule | BuiltinId::StandardModule) {
                     let path = crate::module_source(self.module, call).map(str::to_owned);
                     let assigns: Vec<(Symbol, NodeId)> = call
                         .named
@@ -1667,7 +1668,7 @@ impl<'m, 's> Inferencer<'m, 's> {
 fn is_elementof(module: &Module, id: NodeId) -> bool {
     match module.node(id) {
         Node::Call(c) => match c.head {
-            CallHead::Builtin(h) => module.resolve(h) == "elementof",
+            CallHead::Builtin(h) => h == BuiltinId::Elementof,
             CallHead::Member(_) | CallHead::Unresolved(_) | CallHead::User(_) => false,
         },
         _ => false,
@@ -1767,7 +1768,7 @@ fn set_const_node(dep: &Module, node: Option<NodeId>) -> ValueSet {
             Some(ConstRef::Builtin(BuiltinId::Anything)) => ValueSet::Anything,
             _ => ValueSet::Unknown,
         },
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(h) if dep.resolve(h) == "interval") => {
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Interval)) => {
             let bound = |n: Option<NodeId>| match n.map(|n| dep.node(n)) {
                 Some(Node::Lit(Scalar::Real(r))) => Some(*r),
                 Some(Node::Lit(Scalar::Int(i))) => Some(*i as f64),
