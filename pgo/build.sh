@@ -23,13 +23,16 @@ build() { # <target-dir> <rustflags>
 }
 # Runs every case of a manifest once. Outputs go to $work/out/<case>.
 run_cases() { # <manifest> <binary>
-    local name rest args
+    local name rest args index
     rm -rf "$work/out"
     while read -r name rest; do
         [[ -z $name || $name == \#* ]] && continue
         mkdir -p "$work/out/$name"
         read -ra args <<< "$rest"
-        if ! (cd "$repo/pgo" && "$2" "${args[@]//\{out\}/"$work/out/$name"}") \
+        for index in "${!args[@]}"; do
+            args[index]=${args[index]//\{out\}/"$work/out/$name"}
+        done
+        if ! (cd "$repo/pgo" && "$2" "${args[@]}") \
             > "$work/out/$name/stdout" 2> "$work/out/$name/stderr"; then
             echo "case $name failed with $2:" >&2
             cat "$work/out/$name/stderr" >&2

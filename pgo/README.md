@@ -1,6 +1,6 @@
 # PGO corpus
 
-CI checks profile-guided optimization (PGO) on pushes to main and on manual runs. On pull requests, Linux runs the training and held-out cases once with the plain release binary using `pgo/build.sh <target> --check-cases`.
+CI checks profile-guided optimization (PGO) on pushes to main and on manual runs. On pull requests, Linux and macOS run the training and held-out cases once with the plain release binary using `pgo/build.sh <target> --check-cases`.
 
 To build a PGO CLI from source, install `llvm-tools` with `rustup component add llvm-tools`. Run `pgo/build.sh <target>` from the repository. The binary is in `target-pgo/use/<target>/release/`.
 

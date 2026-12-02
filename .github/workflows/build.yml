@@ -51,8 +51,8 @@ jobs:
         run: cargo build --release --locked --all-features -p flatppl-cli --target ${{ matrix.target }}
 
       - name: Run PGO cases with the plain CLI
-        if: github.event_name == 'pull_request' && matrix.target == 'x86_64-unknown-linux-musl'
-        run: pgo/build.sh ${{ matrix.target }} --check-cases
+        if: github.event_name == 'pull_request' && (matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin')
+        run: /bin/bash pgo/build.sh ${{ matrix.target }} --check-cases
 
       - name: Install Rosetta 2
         # The x86_64 training run executes on the arm64 runner.
