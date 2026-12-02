@@ -18,9 +18,69 @@ pub(crate) mod likelihood;
 pub(crate) mod model;
 pub(crate) mod presets;
 mod reader;
+mod v03;
 
 use flatppl_core::Module;
 use flatppl_syntax::{Syntax, parse, print_with};
+
+/// Policy for the fixed constants omitted from some ROOT analysis selections.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hs3Mode {
+    #[default]
+    RootCompatible,
+    Strict,
+}
+
+/// One HS3 specification violation with its JSON Pointer location.
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub path: String,
+    pub message: String,
+    root_default: bool,
+}
+impl Diagnostic {
+    fn error(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+            root_default: false,
+        }
+    }
+    fn fallback(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            root_default: true,
+            ..Self::error(path, message)
+        }
+    }
+}
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+/// Converted model and the ROOT defaults actually used during conversion.
+pub struct Hs3Conversion {
+    pub module: Module,
+    pub warnings: Vec<Diagnostic>,
+    pub legacy_analyses: bool,
+}
+
+/// Check a native HS3 0.3 document without lowering it to FlatPPL.
+pub fn check_hs3(source: &str) -> Result<()> {
+    let value = reader::parse(source)?;
+    match reader::version(&value)?{
+        reader::Version::V03=>v03::check_document(&value),
+        reader::Version::Legacy=>Err(Error::Unsupported("the HS3 specification check covers version 0.3; legacy documents can be converted without --check".into())),
+    }
+}
+
+/// Convert native HS3 and surface any compatibility warnings to the caller.
+pub fn read_hs3_with(source: &str, mode: Hs3Mode) -> Result<Hs3Conversion> {
+    let mut result = native(reader::parse(source)?, mode)?;
+    result.module = validate_round_trip(result.module)?;
+    Ok(result)
+}
 
 /// Validate that a freshly built module survives a print-then-reparse round
 /// trip: the importer's output is printed in canonical (`Minimal`) surface text
@@ -70,15 +130,12 @@ pub fn read_unchecked(json: &str) -> Result<Module> {
     if value.get("channels").is_some() {
         Ok(flatppl_pyhf::read_pyhf_unchecked(json)?)
     } else {
-        native_document(value)
+        Ok(native(value, Hs3Mode::default())?.module)
     }
 }
 
-/// Whether the document carries a *non-empty* `analyses` block. That block is
-/// not imported by `read_hs3`/`read_pyhf` (it is inference configuration, out of
-/// scope for model conversion); this lets a CLI surface a note without the
-/// library printing. An absent, null, or empty `analyses` returns `false` —
-/// nothing was actually dropped.
+/// Whether the document contains a nonempty `analyses` block.
+/// The legacy HS3 and pyhf importers use this to report skipped analyses.
 pub fn document_has_analyses(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
@@ -86,10 +143,6 @@ pub fn document_has_analyses(json: &str) -> bool {
         .is_some_and(value_has_analyses)
 }
 
-/// Like [`document_has_analyses`] but on an already-parsed [`serde_json::Value`],
-/// so a caller that has parsed the document once need not re-parse the source.
-/// `pub(crate)` for now: an in-crate hook for a future cross-crate caller that
-/// already holds a parsed document; not part of the public surface until needed.
 pub(crate) fn value_has_analyses(value: &serde_json::Value) -> bool {
     value.get("analyses").is_some_and(|a| match a {
         serde_json::Value::Null => false,
@@ -107,7 +160,7 @@ pub(crate) fn value_has_analyses(value: &serde_json::Value) -> bool {
 /// The output is print→reparse checked in every build profile. Use
 /// [`read_hs3_unchecked`] to skip that check.
 pub fn read_hs3(json: &str) -> Result<Module> {
-    validate_round_trip(read_hs3_unchecked(json)?)
+    Ok(read_hs3_with(json, Hs3Mode::default())?.module)
 }
 
 /// Like [`read_hs3`] but without the print→reparse self-check. Lower latency
@@ -118,7 +171,10 @@ pub fn read_hs3(json: &str) -> Result<Module> {
 /// Callers must trust or separately validate the source before exposing the
 /// result to untrusted JSON.
 pub fn read_hs3_unchecked(json: &str) -> Result<Module> {
-    let value = reader::parse(json)?;
+    Ok(native(reader::parse(json)?, Hs3Mode::default())?.module)
+}
+
+fn native(value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> {
     if value.get("channels").is_some() {
         return Err(Error::Unsupported(
             "this looks like a pyhf workspace (top-level `channels` present); \
@@ -126,15 +182,17 @@ pub fn read_hs3_unchecked(json: &str) -> Result<Module> {
                 .to_owned(),
         ));
     }
-    native_document(value)
-}
-
-fn native_document(value: serde_json::Value) -> Result<Module> {
     match reader::version(&value)? {
-        reader::Version::Legacy => convert::document_to_module(&serde_json::from_value(value)?),
-        reader::Version::V03 => Err(Error::Unimplemented(
-            "HS3 0.3 requires versioned likelihood semantics".into(),
-        )),
+        reader::Version::Legacy => {
+            let legacy_analyses = value_has_analyses(&value);
+            let module = convert::document_to_module(&serde_json::from_value(value)?)?;
+            Ok(Hs3Conversion {
+                module,
+                warnings: vec![],
+                legacy_analyses,
+            })
+        }
+        reader::Version::V03 => v03::convert(&value, mode),
     }
 }
 

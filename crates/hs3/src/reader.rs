@@ -1,6 +1,6 @@
 //! Select the native HS3 dialect before applying its schema.
-use crate::{Error, Result};
-use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use crate::{Diagnostic, Error, Result};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
 
@@ -10,44 +10,57 @@ pub(crate) enum Version {
 }
 
 pub(crate) fn version(document: &Value) -> Result<Version> {
+    let invalid = |message: String| {
+        Error::Validation(vec![Diagnostic::error("/metadata/hs3_version", message)])
+    };
     let v = document
         .pointer("/metadata/hs3_version")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            Error::Unsupported("metadata.hs3_version must be a version string".into())
-        })?;
+        .ok_or_else(|| invalid("expected an HS3 version string".into()))?;
     let fields: Vec<_> = v.split('.').collect();
     if fields.iter().any(|s| {
         s.is_empty()
             || !s.bytes().all(|c| c.is_ascii_digit())
             || (s.len() > 1 && s.starts_with('0'))
     }) {
-        return Err(Error::Unsupported(format!(
-            "invalid metadata.hs3_version `{v}`"
-        )));
+        return Err(invalid(format!("invalid metadata.hs3_version `{v}`")));
     }
     match fields.as_slice() {
         ["0", "3"] => Ok(Version::V03),
         ["0", "0" | "1" | "2"] | ["0", "0" | "1" | "2", _] => Ok(Version::Legacy),
-        _ => Err(Error::Unsupported(format!("unsupported HS3 version `{v}`"))),
+        _ => Err(invalid(format!("unsupported HS3 version `{v}`"))),
     }
 }
 
 /// serde_json::Value normally keeps the last member when a name occurs twice.
 pub(crate) fn parse(text: &str) -> Result<Value> {
-    Ok(serde_json::from_str::<UniqueValue>(text)?.0)
-}
-
-struct UniqueValue(Value);
-
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        d.deserialize_any(UniqueVisitor).map(UniqueValue)
+    let mut reader = serde_json::Deserializer::from_str(text);
+    let mut unique = Members {
+        path: String::new(),
+        issues: Vec::new(),
+    };
+    let value = (&mut unique).deserialize(&mut reader)?;
+    reader.end()?;
+    if unique.issues.is_empty() {
+        Ok(value)
+    } else {
+        Err(Error::Validation(unique.issues))
     }
 }
 
-struct UniqueVisitor;
-impl<'de> Visitor<'de> for UniqueVisitor {
+struct Members {
+    path: String,
+    issues: Vec<Diagnostic>,
+}
+
+impl<'de> DeserializeSeed<'de> for &mut Members {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut Members {
     type Value = Value;
     fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str("a JSON value")
@@ -77,19 +90,65 @@ impl<'de> Visitor<'de> for UniqueVisitor {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Value, A::Error> {
         let mut values = Vec::new();
-        while let Some(UniqueValue(v)) = seq.next_element()? {
-            values.push(v);
+        let parent = self.path.len();
+        loop {
+            use std::fmt::Write;
+            write!(self.path, "/{}", values.len()).expect("writing to a String");
+            let item = seq.next_element_seed(&mut *self)?;
+            self.path.truncate(parent);
+            match item {
+                Some(v) => values.push(v),
+                None => break,
+            }
         }
         Ok(Value::Array(values))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
         let mut values = Map::new();
+        let parent = self.path.len();
         while let Some(key) = map.next_key::<String>()? {
-            if values.contains_key(&key) {
-                return Err(A::Error::custom(format!("duplicate JSON member `{key}`")));
+            self.path.push('/');
+            for c in key.chars() {
+                match c {
+                    '~' => self.path.push_str("~0"),
+                    '/' => self.path.push_str("~1"),
+                    v => self.path.push(v),
+                }
             }
-            values.insert(key, map.next_value::<UniqueValue>()?.0);
+            let value = map.next_value_seed(&mut *self)?;
+            if values.insert(key, value).is_some() {
+                self.issues
+                    .push(Diagnostic::error(&self.path, "duplicate JSON member"));
+            }
+            self.path.truncate(parent);
         }
         Ok(Value::Object(values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reports_every_duplicate_with_its_json_pointer() {
+        let err = parse(r#"{"a/b":[{"~x":1,"~x":2}],"a/b":3}"#).unwrap_err();
+        let Error::Validation(d) = err else {
+            panic!("expected diagnostics")
+        };
+        assert_eq!(
+            d.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+            ["/a~1b/0/~0x", "/a~1b"]
+        );
+    }
+
+    #[test]
+    fn versions_after_02_require_exactly_two_components() {
+        for v in ["0.3.0", "0.03", "0.4", "0", "0.3x"] {
+            assert!(version(&serde_json::json!({"metadata":{"hs3_version":v}})).is_err());
+        }
+        assert!(matches!(
+            version(&serde_json::json!({"metadata":{"hs3_version":"0.2.9"}})),
+            Ok(Version::Legacy)
+        ));
     }
 }

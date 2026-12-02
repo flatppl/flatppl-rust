@@ -138,6 +138,29 @@ fn field_or(
     }
 }
 
+fn lebesgue_interval(b: &mut Builder, lo: f64, hi: f64) -> NodeId {
+    let lo = b.lit_real(lo);
+    let hi = b.lit_real(hi);
+    let range = b.call("interval", &[lo, hi]);
+    b.call("Lebesgue", &[range])
+}
+
+/// exp(-c*x) over a declared range. On a finite interval the HS3 slope
+/// can have either sign or be zero.
+pub(crate) fn bounded_exponential(
+    b: &mut Builder,
+    x: &str,
+    slope: NodeId,
+    (lo, hi): (f64, f64),
+) -> NodeId {
+    let point = b.self_ref(x);
+    let cx = b.call("mul", &[slope, point]);
+    let log_shape = b.call("neg", &[cx]);
+    let base = lebesgue_interval(b, lo, hi);
+    let measure = wrap_callback(b, log_shape, &[x], false).apply_weight(b, "logweighted", base);
+    b.call("normalize", &[measure])
+}
+
 /// Bare distribution call (no relabel; caller wraps with the variate).
 ///
 /// `domain` carries the `(min, max)` bounds resolved from the document's
