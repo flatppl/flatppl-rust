@@ -48,6 +48,30 @@ pub struct HistFactory {
     #[serde(default)]
     pub axes: Vec<HfAxis>,
     pub samples: Vec<Sample>,
+    /// The channel-level staterror block. ROOT reads the staterror constraint
+    /// type and threshold here, never from a sample's modifier.
+    #[serde(default)]
+    pub staterror: Option<ChannelStaterror>,
+}
+
+/// ROOT's channel-level `staterror` settings (`distributions[].staterror`), a
+/// RooFit extension. The set of keys is closed: a key this importer does not
+/// read would otherwise change the model silently.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelStaterror {
+    /// The constraint type, `constraint` in HS3 0.3 and `constraint_type` before.
+    #[serde(default, alias = "constraint_type")]
+    pub constraint: Option<String>,
+    /// Bins whose relative staterror is below this hold their gamma at 1.
+    #[serde(default, rename = "relThreshold")]
+    pub rel_threshold: Option<f64>,
+    /// Named constraint distributions, one per gamma.
+    #[serde(default)]
+    pub constraints: Option<serde_json::Value>,
+    /// Samples without `errors` take Poisson errors.
+    #[serde(default)]
+    pub implied_poisson_errors: Option<bool>,
 }
 
 /// A binning axis. Parsed for schema fidelity; the converter derives bin count

@@ -14,7 +14,7 @@ pub(crate) mod pyhf;
 mod pyhf_measurement;
 mod pyhf_names;
 
-pub use model::{HfAxis, HistFactory, Modifier, Sample, SampleData};
+pub use model::{ChannelStaterror, HfAxis, HistFactory, Modifier, Sample, SampleData};
 pub use pyhf::{
     Auxiliary, LumiConfig, Observations, Observed, PyhfOptions, Terms, assemble_channel,
     bind_likelihood, bind_standard_module, emit_standard_module, register_staterror_layout,
