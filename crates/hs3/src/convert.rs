@@ -1469,6 +1469,7 @@ fn fold_function(
 mod tests {
     use flatppl_syntax::{Syntax, print_with};
     const MINIMAL: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name": "mass", "type": "gaussian_dist",
          "mean": "mu_param", "sigma": "sigma_param", "x": "mass_obs"}
@@ -1517,6 +1518,7 @@ mod tests {
     // rejected — the native HS3 path has no lumi-config (sigma) to build the
     // constraint, so passing lumi:None would emit a silently weaker model.
     const NATIVE_LUMI_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name": "ch", "type": "histfactory_dist",
          "axes": [{"name": "obs", "nbins": 1, "min": 0.0, "max": 1.0}],
@@ -1547,6 +1549,7 @@ mod tests {
     // Two domains entries naming the same observable with different bounds are
     // contradictory and must be rejected (not last-wins).
     const CONFLICTING_DOMAIN_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name": "u", "type": "uniform_dist", "x": "x_obs"}
       ],
@@ -1569,6 +1572,7 @@ mod tests {
 
     // Identical bounds repeated across domains entries are fine (not a conflict).
     const AGREEING_DOMAIN_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name": "u", "type": "uniform_dist", "x": "x_obs"}
       ],
@@ -1591,6 +1595,7 @@ mod tests {
     // A generic_function whose expression references the observable variable must
     // be lowered as a lambda `obs_name -> <expr>`.
     const GENERIC_FN_LAMBDA_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "functions": [
         {"name": "weight_fn", "type": "generic_function",
          "expression": "x * alpha",
@@ -1622,6 +1627,7 @@ mod tests {
     // must be lowered as a scalar (deterministic), not a lambda.
     // Concrete rf103 case: `mean = sqrt(mean2)` where `mean2` is a parameter.
     const GENERIC_FN_SCALAR_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "functions": [
         {"name": "mean", "type": "generic_function",
          "expression": "sqrt(mean2)",

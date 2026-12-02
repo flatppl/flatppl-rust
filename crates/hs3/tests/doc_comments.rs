@@ -33,6 +33,7 @@ fn assert_comment_precedes_binding(text: &str, comment_substr: &str, binding: &s
 // ---------------------------------------------------------------------------
 
 const MIXTURE_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "sig",
@@ -99,6 +100,7 @@ fn mixture_dist_has_doc_comment_and_roundtrips() {
 // ---------------------------------------------------------------------------
 
 const GENERIC_DIST_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "my_generic",
@@ -192,6 +194,7 @@ fn histfactory_channel_has_doc_comments_and_roundtrips() {
 // ---------------------------------------------------------------------------
 
 const GAUSSIAN_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "gauss",

@@ -17,6 +17,7 @@ fn model_binding(text: &str) -> &str {
 fn hs3_document(observed: &str) -> String {
     format!(
         r#"{{
+  "metadata":{{"hs3_version":"0.2"}},
   "distributions": [
     {{ "name": "ch", "type": "histfactory_dist",
       "samples": [

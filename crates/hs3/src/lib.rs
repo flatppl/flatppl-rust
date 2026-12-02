@@ -17,6 +17,7 @@ pub(crate) mod expr;
 pub(crate) mod likelihood;
 pub(crate) mod model;
 pub(crate) mod presets;
+mod reader;
 
 use flatppl_core::Module;
 use flatppl_syntax::{Syntax, parse, print_with};
@@ -65,12 +66,11 @@ pub fn read(json: &str) -> Result<Module> {
 /// Callers must trust or separately validate the source before exposing the
 /// result to untrusted JSON.
 pub fn read_unchecked(json: &str) -> Result<Module> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
+    let value = reader::parse(json)?;
     if value.get("channels").is_some() {
         Ok(flatppl_pyhf::read_pyhf_unchecked(json)?)
     } else {
-        let doc: model::Document = serde_json::from_value(value)?;
-        convert::document_to_module(&doc)
+        native_document(value)
     }
 }
 
@@ -118,7 +118,7 @@ pub fn read_hs3(json: &str) -> Result<Module> {
 /// Callers must trust or separately validate the source before exposing the
 /// result to untrusted JSON.
 pub fn read_hs3_unchecked(json: &str) -> Result<Module> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
+    let value = reader::parse(json)?;
     if value.get("channels").is_some() {
         return Err(Error::Unsupported(
             "this looks like a pyhf workspace (top-level `channels` present); \
@@ -126,8 +126,16 @@ pub fn read_hs3_unchecked(json: &str) -> Result<Module> {
                 .to_owned(),
         ));
     }
-    let doc: model::Document = serde_json::from_value(value)?;
-    convert::document_to_module(&doc)
+    native_document(value)
+}
+
+fn native_document(value: serde_json::Value) -> Result<Module> {
+    match reader::version(&value)? {
+        reader::Version::Legacy => convert::document_to_module(&serde_json::from_value(value)?),
+        reader::Version::V03 => Err(Error::Unimplemented(
+            "HS3 0.3 requires versioned likelihood semantics".into(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -146,6 +154,7 @@ mod tests {
 
     // Minimal native HS3 fixture (single Gaussian distribution).
     const HS3_JSON: &str = r#"{
+        "metadata":{"hs3_version":"0.2"},
         "distributions": [{"name": "obs", "type": "gaussian_dist",
             "mean": "mu", "sigma": "s", "x": "x_obs"}],
         "parameter_points": [{"name": "nom",
