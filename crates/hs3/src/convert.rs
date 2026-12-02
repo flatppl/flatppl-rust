@@ -1102,6 +1102,7 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
         // `errors` into its staterror modifier's `data` so the shared assembler
         // (which reads staterror errors from `modifier.data`) sees them. HS3
         // carries errors on the sample, not the modifier.
+        let channel_constraint = channel_staterror_constraint(&hf, &d.name)?;
         let sample_mods: Vec<Vec<Modifier>> = hf
             .samples
             .iter()
@@ -1153,6 +1154,11 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
                             if let Some(a) = arr {
                                 mo.data = Some(serde_json::json!(a));
                             }
+                            // A type on the modifier wins over the channel's, as
+                            // in ROOT and in the HS3 standard.
+                            if mo.constraint.is_none() {
+                                mo.constraint = channel_constraint.map(str::to_string);
+                            }
                         }
                         mo
                     })
@@ -1181,6 +1187,30 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
     // path is separate and unaffected).
     flatppl_pyhf::bind_likelihood(&mut b, &terms);
     Ok(())
+}
+
+/// The staterror constraint type a channel's `staterror` block gives its
+/// staterror modifiers, refusing the block's settings this importer does not
+/// lower.
+fn channel_staterror_constraint<'a>(hf: &'a HistFactory, channel: &str) -> Result<Option<&'a str>> {
+    let Some(block) = &hf.staterror else {
+        return Ok(None);
+    };
+    let refuse = |what: &str| {
+        Err(Error::Unimplemented(format!(
+            "channel `{channel}`: the channel-level staterror {what}"
+        )))
+    };
+    if block.rel_threshold.is_some_and(|t| t > 0.0) {
+        return refuse("`relThreshold`, which holds the gammas of low-error bins constant");
+    }
+    if block.constraints.is_some() {
+        return refuse("`constraints`, named constraint distributions for the gammas");
+    }
+    if block.implied_poisson_errors == Some(true) {
+        return refuse("`implied_poisson_errors`, Poisson errors for samples without `errors`");
+    }
+    Ok(block.constraint.as_deref())
 }
 
 /// Step 3: emit `domains` and `parameter_points` presets.
