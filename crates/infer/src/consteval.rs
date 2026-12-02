@@ -507,9 +507,7 @@ fn fixed_filter_call(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> 
             (inf.node_annotation(rhs).1 == Phase::Fixed).then_some(())?;
             fixed_filter_call(inf, rhs, depth + 1)
         }
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(op) if inf.module.resolve(op) == "filter") => {
-            Some(c)
-        }
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Filter)) => Some(c),
         _ => None,
     }
 }
@@ -1137,7 +1135,7 @@ pub(crate) fn count_dims_with_zero(
     node: NodeId,
 ) -> (Box<[Dim]>, bool) {
     if let Node::Call(c) = inf.module.node(node).clone()
-        && matches!(c.head, CallHead::Builtin(op) if inf.module.resolve(op) == "vector")
+        && matches!(c.head, CallHead::Builtin(BuiltinId::Vector))
     {
         let mut zero = false;
         let dims = c

@@ -26,6 +26,7 @@
 //! and the four §06 measure constructors with no catalogue row at all — `Dirac`,
 //! `Lebesgue`, `Counting`, `PoissonProcess`.
 
+use flatppl_core::BuiltinId;
 use flatppl_core::{Call, CallHead, Module, Node, NodeId};
 
 /// Names FlatPPL treats as built-ins (functions, distributions, constants,
@@ -438,7 +439,7 @@ pub fn kernel_tag_node(m: &Module, call: &Call) -> Option<NodeId> {
             .or_else(|| call.args.get(i).copied())?;
         return match m.node(tag) {
             Node::Call(wrapper)
-                if matches!(wrapper.head, CallHead::Builtin(s) if m.resolve(s) == "broadcasted")
+                if matches!(wrapper.head, CallHead::Builtin(BuiltinId::Broadcasted))
                     && wrapper.args.len() == 1 =>
             {
                 Some(wrapper.args[0])

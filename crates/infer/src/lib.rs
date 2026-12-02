@@ -35,6 +35,7 @@ mod trace;
 
 use crate::modules::InferSession;
 
+use flatppl_core::BuiltinId;
 use flatppl_core::{Module, NodeId, Type};
 use std::collections::HashMap;
 
@@ -154,7 +155,7 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
             let CallHead::Builtin(h) = c.head else {
                 return None;
             };
-            if !matches!(module.resolve(h), "record" | "tuple" | "vector") {
+            if !matches!(h, BuiltinId::Record | BuiltinId::Tuple | BuiltinId::Vector) {
                 return None;
             }
             c.args
@@ -228,7 +229,7 @@ fn drawn_law(module: &Module, node: NodeId) -> Option<NodeId> {
     }
     let rhs = module.binding(module.binding_by_name(r.name)?).rhs;
     match module.node(rhs) {
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(h) if module.resolve(h) == "draw") => {
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Draw)) => {
             c.args.first().copied()
         }
         Node::Ref(_) => drawn_law(module, rhs),

@@ -28,7 +28,7 @@ pub mod ty;
 pub mod voigt;
 pub mod width_classes;
 
-pub use builtin::{BuiltinId, ConstRef, DistId};
+pub use builtin::{BuiltinId, CatalogueId, ConstRef, DistId};
 pub use depth::{DEFAULT_MAX_DEPTH, Depth, TooDeep};
 pub use id::{Arena, BindingId, Idx, Interner, NodeId, SecondaryMap, Spelled, Symbol};
 pub use member::{MemberId, MemberRef, StdModule};
