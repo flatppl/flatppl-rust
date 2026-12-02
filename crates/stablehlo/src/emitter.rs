@@ -3726,9 +3726,7 @@ impl<'m> Emitter<'m> {
     /// `stablehlo.atan2(a, 1)` — `atan2(y, x)` is `atan(y/x)` in the correct
     /// quadrant, so `atan2(a, 1) = atan(a)`. Preferred over a unary `chlo.atan`
     /// because `stablehlo.atan2` is a core StableHLO op (guaranteed parse +
-    /// Enzyme-differentiable). The Cauchy CDF's core (spec §07
-    /// `builtin_touniform`, see [`crate::registry::cauchy_cdf`]); `atan(±inf) =
-    /// ±π/2` gives the correct `F(±inf) = {1, 0}` limits.
+    /// Enzyme-differentiable). `atan(±inf) = ±π/2`.
     pub(crate) fn atan(&mut self, a: &Value) -> Value {
         let one = self.constant_like(1.0, a);
         self.binary("stablehlo.atan2", a, &one)

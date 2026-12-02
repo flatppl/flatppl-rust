@@ -1096,29 +1096,7 @@ pub(crate) fn lower_transport(
         ("builtin_fromuniform", "Cauchy") => {
             let location = scalar_param(e, "location")?;
             let scale = scalar_param(e, "scale")?;
-            let zero = e.scalar(0.0);
-            let one = e.scalar(1.0);
-            let half = e.scalar(0.5);
-            let at_zero = e.compare("EQ", &x, &zero);
-            let at_one = e.compare("EQ", &x, &one);
-            let safe = e.select(&at_zero, &half, &x);
-            let safe = e.select(&at_one, &half, &safe);
-            let lower = e.compare("LT", &safe, &half);
-            let reflected = e.sub(&one, &safe);
-            let tail = e.select(&lower, &safe, &reflected);
-            let pi = e.scalar(std::f64::consts::PI);
-            let angle = e.mul(&pi, &tail);
-            let sine = e.sin(&angle);
-            let cosine = e.cos(&angle);
-            let cotangent = e.div(&cosine, &sine);
-            let neg_cotangent = e.neg(&cotangent);
-            let tangent = e.select(&lower, &neg_cotangent, &cotangent);
-            let scaled = e.mul(&scale, &tangent);
-            let result = e.add(&location, &scaled);
-            let inf = e.inf_like(&result);
-            let neg_inf = e.neg(&inf);
-            let result = e.select(&at_zero, &neg_inf, &result);
-            Ok(e.select(&at_one, &inf, &result))
+            Ok(cauchy_quantile(e, &location, &scale, &x))
         }
         _ => unreachable!("transport support checked above"),
     }
@@ -1607,42 +1585,65 @@ fn cauchy_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitEr
 
 /// Cauchy CDF (spec §07 `builtin_touniform` for a univariate continuous
 /// kernel): `F(x) = ½ + (1/π)·atan((x − x₀) / γ)`, with location `x₀` and scale
-/// `γ`. `atan(±inf) = ±π/2` yields the correct `F(±inf) = {1, 0}` limits, so
-/// the determiniser's `F(inf)`/`F(0)` truncation normaliser evaluates without
-/// special-casing.
+/// `γ`. `atan2(1, ∓inf) = {π, 0}` yields the correct `F(±inf) = {1, 0}` limits,
+/// so the determiniser's `F(inf)`/`F(0)` truncation normaliser evaluates
+/// without special-casing.
 fn cauchy_cdf(e: &mut Emitter, p: &Params, x: &Value) -> Result<Value, EmitError> {
     let location = p.get(e, "location")?;
     let scale = p.get(e, "scale")?;
 
     let diff = e.sub(x, &location);
     let z = e.div(&diff, &scale);
-    let atan_z = e.atan(&z);
+    // F = 1/2 + atan(z)/π, written as atan2(1, -z)/π: left of the location
+    // that is atan(1/|z|)/π, so the small left-tail mass does not round away
+    // against 1/2. The constant `y = 1` never meets the origin, so the raw op
+    // needs no gate from [`Emitter::atan2`].
+    let one = e.constant_like(1.0, &z);
+    let reflected = e.neg(&z);
+    let angle = e.binary("stablehlo.atan2", &one, &reflected);
     let inv_pi = e.scalar(std::f64::consts::FRAC_1_PI);
-    let scaled = e.mul(&inv_pi, &atan_z);
-    let half = e.scalar(0.5);
-    Ok(e.add(&half, &scaled))
+    Ok(e.mul(&inv_pi, &angle))
 }
 
-/// §08 Cauchy's sampling transform, verbatim: `x0 + gamma * tan(pi * (U -
-/// 1/2))`, `U ~ Uniform(0, 1)`. [`Emitter::tan`] carries the `sin(t) / cos(t)`
-/// composition this shares with the density path's `tan` head. `U` is drawn at
-/// `location`'s own shape, mirroring [`normal_sample`]'s `&mu.ty` convention
-/// (the FIRST parameter [`cauchy_logpdf`] itself reads).
+/// The Cauchy quantile `location + scale · tan(π(u − ½))`, written as `∓cot(π·t)`
+/// with `t = min(u, 1 − u)`, so a tail `u` near 0 or 1 keeps its precision.
+/// `u = 0` and `1` give `∓inf`.
+fn cauchy_quantile(e: &mut Emitter, location: &Value, scale: &Value, u: &Value) -> Value {
+    let zero = e.scalar(0.0);
+    let one = e.scalar(1.0);
+    let half = e.scalar(0.5);
+    let at_zero = e.compare("EQ", u, &zero);
+    let at_one = e.compare("EQ", u, &one);
+    let safe = e.select(&at_zero, &half, u);
+    let safe = e.select(&at_one, &half, &safe);
+    let lower = e.compare("LT", &safe, &half);
+    let reflected = e.sub(&one, &safe);
+    let tail = e.select(&lower, &safe, &reflected);
+    let pi = e.scalar(std::f64::consts::PI);
+    let angle = e.mul(&pi, &tail);
+    let sine = e.sin(&angle);
+    let cosine = e.cos(&angle);
+    let cotangent = e.div(&cosine, &sine);
+    let neg_cotangent = e.neg(&cotangent);
+    let tangent = e.select(&lower, &neg_cotangent, &cotangent);
+    let scaled = e.mul(scale, &tangent);
+    let result = e.add(location, &scaled);
+    let inf = e.inf_like(&result);
+    let neg_inf = e.neg(&inf);
+    let result = e.select(&at_zero, &neg_inf, &result);
+    e.select(&at_one, &inf, &result)
+}
+
+/// §08 Cauchy's sampling transform `x0 + gamma * tan(pi * (U - 1/2))`, `U ~
+/// Uniform(0, 1)`, through [`cauchy_quantile`]. `U` is drawn at `location`'s own
+/// shape, mirroring [`normal_sample`]'s `&mu.ty` convention (the FIRST parameter
+/// [`cauchy_logpdf`] itself reads).
 fn cauchy_sample(e: &mut Emitter, p: &Params) -> Result<Value, EmitError> {
     let location = p.get(e, "location")?;
     let scale = p.get(e, "scale")?;
 
     let u = e.rng("UNIFORM", &location.ty);
-
-    let half = e.scalar(0.5);
-    let centered = e.sub(&u, &half);
-    let pi = e.scalar(std::f64::consts::PI);
-    let t = e.mul(&pi, &centered);
-
-    let tan_t = e.tan(&t);
-
-    let scale_tan = e.mul(&scale, &tan_t);
-    Ok(e.add(&location, &scale_tan))
+    Ok(cauchy_quantile(e, &location, &scale, &u))
 }
 
 // ---- §08 Logistic -----------------------------------------------------------

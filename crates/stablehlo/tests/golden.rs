@@ -7095,9 +7095,9 @@ outputs = (draws)
 ";
 
 /// §08 Cauchy's `x0 + gamma * tan(pi * (U - 1/2))` transform: exactly one
-/// `stablehlo.rng` with `distribution = UNIFORM`, and `tan` composed as
-/// exactly one `stablehlo.sine` / `stablehlo.cosine` pair (no native `tan`
-/// op — see [`Emitter::sin`]'s doc comment).
+/// `stablehlo.rng` with `distribution = UNIFORM`, and the reflected cotangent
+/// composed as exactly one `stablehlo.sine` / `stablehlo.cosine` pair (no
+/// native `tan` op — see [`Emitter::sin`]'s doc comment).
 #[test]
 fn emit_sample_cauchy_has_expected_structure() {
     let d = determinize_src(CAUCHY_SAMPLE_SRC);
@@ -7110,12 +7110,12 @@ fn emit_sample_cauchy_has_expected_structure() {
     assert_eq!(
         out.matches("stablehlo.sine").count(),
         1,
-        "expected exactly one sine (tan = sin/cos), in:\n{out}"
+        "expected exactly one sine (cot = cos/sin), in:\n{out}"
     );
     assert_eq!(
         out.matches("stablehlo.cosine").count(),
         1,
-        "expected exactly one cosine (tan = sin/cos), in:\n{out}"
+        "expected exactly one cosine (cot = cos/sin), in:\n{out}"
     );
     assert_eq!(out.matches("stablehlo.divide").count(), 1);
     assert!(is_delimiter_balanced(&out));
