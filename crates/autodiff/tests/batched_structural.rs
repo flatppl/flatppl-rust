@@ -60,3 +60,18 @@ outputs = ifelse(predicate, sum(sum.(l2unit.(x))), 2.0 * sum(sum.(x)))
     let differentiated = gradient(&module, &["x"]).unwrap();
     lower(&flatppl_syntax::print(&differentiated));
 }
+
+#[test]
+fn vector_tangent_keeps_each_element_in_its_own_cell() {
+    // At x = 1 the tangent of `v` is NaN. A one-hot product would spread it into
+    // the live second lane that the elementwise `ifelse` selects.
+    let module = lower(
+        "x = elementof(reals)\ninputs = x\n\
+         v = l2unit([x - 1.0, x - 1.0])\nw = l2unit([x, 2.0])\n\
+         live = [x > 2.0, x < 2.0]\n\
+         outputs = sum(ifelse.(live, [v[1] + v[2], w[1] + w[2]], 0.0))\n",
+    );
+    let text = flatppl_syntax::print(&jvp(&module, &["x"]).unwrap());
+    assert!(!text.contains("onehot("), "{text}");
+    lower(&text);
+}
