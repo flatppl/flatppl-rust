@@ -1,4 +1,8 @@
 //! Ergonomic helpers for building flatppl_core IR.
+mod logpdf;
+
+pub use logpdf::exponentially_modified_normal_logpdf;
+
 use flatppl_core::id::{NodeId, Symbol};
 use flatppl_core::node::{
     Axis, Call, CallHead, Inputs, NamedArg, NamedKind, Node, Ref, RefNs, Scalar,
