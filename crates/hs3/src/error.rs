@@ -7,6 +7,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// Malformed or schema-invalid JSON.
     Json(serde_json::Error),
+    /// Conformance violations in an HS3 document, with JSON Pointer locations.
+    Validation(Vec<crate::Diagnostic>),
     /// A distribution `type` with no mapping.
     UnknownDistType(String),
     /// A histfactory modifier `type` with no mapping.
@@ -49,6 +51,14 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Json(e) => write!(f, "invalid HS3 JSON: {e}"),
+            Error::Validation(issues) => {
+                let plural = if issues.len() == 1 { "" } else { "s" };
+                write!(f, "HS3 check found {} violation{plural}", issues.len())?;
+                for issue in issues {
+                    write!(f, "\n  {issue}")?;
+                }
+                Ok(())
+            }
             Error::UnknownDistType(t) => write!(f, "unsupported HS3 distribution type: {t}"),
             Error::UnknownModifier(t) => write!(f, "unsupported histfactory modifier: {t}"),
             Error::UnresolvedRef(n) => write!(f, "unresolved reference: {n}"),

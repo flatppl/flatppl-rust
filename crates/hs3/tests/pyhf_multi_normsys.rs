@@ -128,6 +128,7 @@ fn singleton_factors_keep_native_interpolation_kinds() {
         })
     };
     let doc = serde_json::json!({
+        "metadata": {"hs3_version":"0.2"},
         "distributions": [channel("a", "lin"), channel("b", "log"), channel("c", "lin")],
         "data": [{"name": "observed", "type": "binned", "contents": [12.0]}],
         "likelihoods": [{"name": "main", "distributions": ["a", "b", "c"],
