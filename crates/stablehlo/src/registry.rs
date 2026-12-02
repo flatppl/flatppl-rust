@@ -10,6 +10,7 @@
 //! `crate::ops::lower_builtin`'s catch-all "unsupported builtin head"
 //! refusal — see that module's doc comment.
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, NamedKind, Node, NodeId, RestrictedSample, Scalar, Type, ValueSet};
 
 use crate::Dtype;
@@ -601,9 +602,9 @@ impl Params {
                 // vector-valued fields drive the batched density. The plain form
                 // uses `%field`; the broadcast form uses `%kwarg`.
                 let is_broadcast_record = matches!(c.head, CallHead::Builtin(s) if e.resolve(s) == "broadcast")
-                    && c.args.first().is_some_and(
-                        |&a| matches!(e.node(a), Node::Const(rs) if e.resolve(*rs) == "record"),
-                    );
+                    && c.args.first().is_some_and(|&a| {
+                        e.const_ref(a) == Some(ConstRef::Builtin(BuiltinId::Record))
+                    });
                 let want = if is_broadcast_record {
                     NamedKind::Kwarg
                 } else {
@@ -2176,7 +2177,7 @@ fn lognormal_sample(e: &mut Emitter, p: &Params) -> Result<Value, EmitError> {
 fn uniform_bounds(e: &Emitter, support: NodeId) -> Option<(f64, f64)> {
     let support = e.resolve_ref_one(support);
     // Named set constants carry no interval metadata; read their denotation.
-    if matches!(e.node(support), Node::Const(s) if e.resolve(*s) == "unitinterval") {
+    if e.const_ref(support) == Some(ConstRef::Builtin(BuiltinId::Unitinterval)) {
         return Some((0.0, 1.0));
     }
     match e.valueset_of(support)? {

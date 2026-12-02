@@ -388,6 +388,37 @@ impl From<DistId> for BuiltinId {
     }
 }
 
+/// What a bare value name (`Node::Const`) denotes: a built-in, a §09 distribution
+/// member written bare as a kernel tag, or a compiler-only kernel tag.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ConstRef {
+    Builtin(BuiltinId),
+    Member(crate::MemberId),
+    Sample(crate::RestrictedSample),
+    Density(crate::LinkDensity),
+}
+
+impl ConstRef {
+    /// The value `name` denotes, if any. A base name wins over a member tag.
+    pub fn from_name(name: &str) -> Option<Self> {
+        BuiltinId::from_name(name)
+            .map(ConstRef::Builtin)
+            .or_else(|| crate::RestrictedSample::from_tag(name).map(ConstRef::Sample))
+            .or_else(|| crate::LinkDensity::from_tag(name).map(ConstRef::Density))
+            .or_else(|| crate::MemberId::distribution_named(name).map(ConstRef::Member))
+    }
+
+    /// The spelling of this value.
+    pub fn name(self) -> &'static str {
+        match self {
+            ConstRef::Builtin(id) => id.name(),
+            ConstRef::Member(member) => member.member(),
+            ConstRef::Sample(tag) => tag.tag(),
+            ConstRef::Density(tag) => tag.tag(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +435,18 @@ mod tests {
             assert_eq!(BuiltinId::from_name(d.name()), Some(BuiltinId::Dist(d)));
         }
         assert_eq!(BuiltinId::from_name("nromal"), None);
+    }
+
+    #[test]
+    fn const_refs_round_trip() {
+        for b in BuiltinId::all() {
+            assert_eq!(ConstRef::from_name(b.name()), Some(ConstRef::Builtin(b)));
+        }
+        for m in crate::MemberId::all().filter(|m| m.is_distribution()) {
+            assert_eq!(ConstRef::from_name(m.member()), Some(ConstRef::Member(m)));
+        }
+        let tag = crate::LinkDensity::PoissonLog.tag();
+        assert_eq!(ConstRef::from_name(tag).map(ConstRef::name), Some(tag));
+        assert_eq!(ConstRef::from_name("kallen"), None);
     }
 }

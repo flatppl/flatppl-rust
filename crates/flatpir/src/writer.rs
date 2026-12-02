@@ -182,6 +182,7 @@ fn render_node(module: &Module, id: NodeId) -> String {
                     }
                     match call.head {
                         CallHead::Builtin(id) => out.push_str(id.name()),
+                        CallHead::Member(member) => out.push_str(member.member()),
                         CallHead::Unresolved(sym) => out.push_str(module.resolve(sym)),
                         CallHead::User(callee) => {
                             out.push_str("%call ");

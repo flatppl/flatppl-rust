@@ -291,7 +291,10 @@ impl<'m> Printer<'m> {
     /// A built-in name, spelled so it re-resolves to the built-in:
     /// `base.{name}` when a module binding shadows it, bare otherwise.
     fn builtin_name(&self, name: impl Spelled) -> String {
-        let name = self.module.resolve(name);
+        self.builtin_name_str(self.module.resolve(name))
+    }
+
+    fn builtin_name_str(&self, name: &str) -> String {
         if self
             .module
             .symbol(name)
@@ -307,6 +310,7 @@ impl<'m> Printer<'m> {
     fn head_name(&self, head: CallHead) -> String {
         match head {
             CallHead::Builtin(id) => self.builtin_name(id),
+            CallHead::Member(member) => self.builtin_name_str(member.member()),
             CallHead::Unresolved(sym) => self.builtin_name(sym),
             CallHead::User(_) => unreachable!("a user call has no bare head"),
         }
@@ -895,7 +899,7 @@ impl<'m> Printer<'m> {
             return None;
         }
         let (mut parts, close, args) = match call.head {
-            head @ (CallHead::Builtin(_) | CallHead::Unresolved(_)) => {
+            head @ (CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)) => {
                 match head.bare_name(self.module).unwrap_or_default() {
                     "vector" if call.named.is_empty() => {
                         (vec![PrintPiece::text("[")], "]", &call.args[..])

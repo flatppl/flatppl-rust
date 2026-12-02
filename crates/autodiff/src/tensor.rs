@@ -2,6 +2,7 @@
 
 use flatppl_core::graph::{build_call, fold_add};
 use flatppl_core::{Axis, Dim, Module, Node, NodeId, Scalar, ScalarType, Type};
+use flatppl_core::{BuiltinId, ConstRef};
 
 use crate::{Emitter, Error, REAL, Step, callbacks, real};
 
@@ -576,7 +577,10 @@ fn scalar_cell_indices(module: &Module, shape: &[Dim], indices: &[NodeId]) -> bo
             .iter()
             .zip(shape)
             .all(|(&index, &dim)| match module.node(index) {
-                Node::Const(name) => module.resolve(*name) == "only" && dim == Dim::Static(1),
+                Node::Const(_) => {
+                    module.const_ref(index) == Some(ConstRef::Builtin(BuiltinId::Only))
+                        && dim == Dim::Static(1)
+                }
                 _ => index_axes(module, index) == Some(0),
             })
 }
@@ -613,15 +617,12 @@ pub(super) fn scatter_typed(
         let [selector] = *selectors else {
             return None;
         };
-        let is_keyword = |keyword| {
-            matches!(
-                emitter.module.node(selector), Node::Const(name) if emitter.module.resolve(*name) == keyword
-            )
-        };
-        if is_keyword("all") {
+        let is_keyword =
+            |keyword| emitter.module.const_ref(selector) == Some(ConstRef::Builtin(keyword));
+        if is_keyword(BuiltinId::All) {
             return Some(bar);
         }
-        if is_keyword("only") && count != 1 {
+        if is_keyword(BuiltinId::Only) && count != 1 {
             return None;
         }
         let rank = index_axes(&emitter.module, selector)?;
@@ -712,8 +713,7 @@ fn scatter_array_cells(
     base: i64,
     cell_type: &Type,
 ) -> Option<NodeId> {
-    if matches!(emitter.module.node(selector), Node::Const(name) if emitter.module.resolve(*name) == "all")
-    {
+    if emitter.module.const_ref(selector) == Some(ConstRef::Builtin(BuiltinId::All)) {
         return Some(bar);
     }
     let gather_rank = index_axes(&emitter.module, selector)?;
@@ -748,7 +748,7 @@ fn scatter_array_cells(
     let function = callbacks::reify(m, body, entries);
     let indices = if base == 0 { "indicesof0" } else { "indicesof" };
     let rows = build_call(m, indices, &[primal]);
-    let selector = if matches!(m.node(selector), Node::Const(name) if m.resolve(*name) == "only") {
+    let selector = if m.const_ref(selector) == Some(ConstRef::Builtin(BuiltinId::Only)) {
         int(m, base)
     } else {
         selector
@@ -797,7 +797,7 @@ fn scatter_axes(
             bar_axes.push(input_axis);
             continue;
         };
-        if matches!(m.node(selector), Node::Const(name) if m.resolve(*name) == "all") {
+        if m.const_ref(selector) == Some(ConstRef::Builtin(BuiltinId::All)) {
             bar_axes.push(input_axis);
             continue;
         }
@@ -808,8 +808,7 @@ fn scatter_axes(
             indexed(m, indices, &[axis])
         };
         let position = indexed(m, positions, &[input_axis]);
-        let selected = if matches!(m.node(selector), Node::Const(name) if m.resolve(*name) == "only")
-        {
+        let selected = if m.const_ref(selector) == Some(ConstRef::Builtin(BuiltinId::Only)) {
             int(m, base)
         } else {
             let dims = index_axes(m, selectors[axis])?;

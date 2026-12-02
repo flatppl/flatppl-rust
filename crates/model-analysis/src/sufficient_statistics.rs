@@ -12,6 +12,7 @@ use flatppl_core::{
     Binding, Call, CallHead, Dim, Idx, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar,
     ScalarType, Symbol, Type, ValueSet,
 };
+use flatppl_core::{BuiltinId, ConstRef};
 
 use flatppl_core::{graph, query};
 
@@ -637,10 +638,10 @@ fn per_cell_inner(
     let broadcast = call(m, resolve(m, arg, boundary), "broadcast")?;
     let args = broadcast.args.as_ref();
     if let [head, kernel, input, observed] = args
-        && matches!(m.node(*head), Node::Const(h) if m.resolve(*h) == "builtin_logdensityof")
+        && m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof))
         && let Node::Const(constructor) = m.node(*kernel)
         && let Some(record) = call(m, resolve(m, *input, boundary), "broadcast")
-        && matches!(record.args.as_ref(), [head] if matches!(m.node(*head), Node::Const(h) if m.resolve(*h) == "record"))
+        && matches!(record.args.as_ref(), [head] if m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Record)))
     {
         return Some(Factor {
             constructor: *constructor,

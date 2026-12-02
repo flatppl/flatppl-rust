@@ -45,6 +45,7 @@ pub fn constructor_symbol(m: &mut Module, node: NodeId) -> Option<Symbol> {
     };
     match c.head {
         CallHead::Builtin(id) => Some(m.intern(id.name())),
+        CallHead::Member(member) => Some(m.intern(member.member())),
         CallHead::Unresolved(sym) => Some(sym),
         CallHead::User(callee) => std_module_ctor_sym(m, callee),
     }

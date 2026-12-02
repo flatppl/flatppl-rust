@@ -2,6 +2,7 @@
 
 use super::{MarginalForm, build_constructor, find_kwarg, real};
 use crate::density::{build_call, build_record};
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 use flatppl_core::{Module, Node, NodeId, Symbol};
 
 fn positive_finite(m: &mut Module, x: NodeId) -> NodeId {
@@ -67,7 +68,7 @@ pub(super) fn shared_logpmf(m: &mut Module, params: &[NodeId], variates: &[NodeI
     let n_name = m.intern("n");
     for (&[kernel, n], &value) in params[2..].as_chunks::<2>().0.iter().zip(variates) {
         let bernoulli =
-            matches!(m.node(kernel), Node::Const(family) if m.resolve(*family) == "Bernoulli");
+            m.const_ref(kernel) == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::Bernoulli)));
         let record = if bernoulli {
             build_record(m, &[(p_name, p)])
         } else {

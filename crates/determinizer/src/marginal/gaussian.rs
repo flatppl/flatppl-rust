@@ -2,6 +2,7 @@
 
 use super::{MarginalForm, RefuseError, build_constructor, find_kwarg, is_input_ref, real};
 use crate::density::{build_call, build_record, draw_argument, split_kernel_constructor};
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     CallHead, Dim, Module, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
 };
@@ -117,7 +118,7 @@ fn affine(m: &Module, node: NodeId, latent: Symbol) -> Option<(NodeId, Option<No
         "add" if call.args.len() == 2 => &call.args[..],
         "broadcast"
             if call.args.len() == 3
-                && matches!(m.node(call.args[0]), Node::Const(name) if m.resolve(*name) == "add") =>
+                && m.const_ref(call.args[0]) == Some(ConstRef::Builtin(BuiltinId::Add)) =>
         {
             &call.args[1..]
         }

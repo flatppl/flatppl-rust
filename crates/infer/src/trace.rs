@@ -12,6 +12,7 @@ use flatppl_core::{
     BindingId, Call, CallHead, Inputs, Module, NamedKind, Node, NodeId, Phase, Ref, RefNs, Scalar,
     Symbol, Type, ValueSet,
 };
+use flatppl_core::{BuiltinId, ConstRef};
 
 use crate::modules::{CallableWorkspace, Dependency, InferSession, Resolution, Resolved};
 use crate::ops;
@@ -1123,7 +1124,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         // Children first: callee (user calls), positional, named.
         let callee = match call.head {
             CallHead::User(callee) => Some((callee, self.node_annotation(callee))),
-            CallHead::Builtin(_) | CallHead::Unresolved(_) => None,
+            CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_) => None,
         };
         let args: Vec<(NodeId, Type, Phase)> = call
             .args
@@ -1233,7 +1234,10 @@ impl<'m, 's> Inferencer<'m, 's> {
                 value,
             })
             .collect();
-        let head = if matches!(call.head, CallHead::Builtin(_) | CallHead::Unresolved(_)) {
+        let head = if matches!(
+            call.head,
+            CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)
+        ) {
             positional.insert(0, local);
             CallHead::Builtin(flatppl_core::BuiltinId::Broadcast)
         } else {
@@ -1664,7 +1668,7 @@ fn is_elementof(module: &Module, id: NodeId) -> bool {
     match module.node(id) {
         Node::Call(c) => match c.head {
             CallHead::Builtin(h) => module.resolve(h) == "elementof",
-            CallHead::Unresolved(_) | CallHead::User(_) => false,
+            CallHead::Member(_) | CallHead::Unresolved(_) | CallHead::User(_) => false,
         },
         _ => false,
     }
@@ -1749,25 +1753,29 @@ fn set_const_node(dep: &Module, node: Option<NodeId>) -> ValueSet {
         return ValueSet::Unknown;
     };
     match dep.node(node) {
-        Node::Const(sym) => match dep.resolve(*sym) {
-            "reals" => ValueSet::Reals,
-            "posreals" => ValueSet::PosReals,
-            "nonnegreals" => ValueSet::NonNegReals,
-            "unitinterval" => ValueSet::UnitInterval,
-            "integers" => ValueSet::Integers,
-            "posintegers" => ValueSet::PosIntegers,
-            "nonnegintegers" => ValueSet::NonNegIntegers,
-            "booleans" => ValueSet::Booleans,
-            "complexes" => ValueSet::Complexes,
-            "rngstates" => ValueSet::RngStates,
-            "anything" => ValueSet::Anything,
+        Node::Const(sym) => match dep.const_of(*sym) {
+            Some(ConstRef::Builtin(BuiltinId::Reals)) => ValueSet::Reals,
+            Some(ConstRef::Builtin(BuiltinId::Posreals)) => ValueSet::PosReals,
+            Some(ConstRef::Builtin(BuiltinId::Nonnegreals)) => ValueSet::NonNegReals,
+            Some(ConstRef::Builtin(BuiltinId::Unitinterval)) => ValueSet::UnitInterval,
+            Some(ConstRef::Builtin(BuiltinId::Integers)) => ValueSet::Integers,
+            Some(ConstRef::Builtin(BuiltinId::Posintegers)) => ValueSet::PosIntegers,
+            Some(ConstRef::Builtin(BuiltinId::Nonnegintegers)) => ValueSet::NonNegIntegers,
+            Some(ConstRef::Builtin(BuiltinId::Booleans)) => ValueSet::Booleans,
+            Some(ConstRef::Builtin(BuiltinId::Complexes)) => ValueSet::Complexes,
+            Some(ConstRef::Builtin(BuiltinId::Rngstates)) => ValueSet::RngStates,
+            Some(ConstRef::Builtin(BuiltinId::Anything)) => ValueSet::Anything,
             _ => ValueSet::Unknown,
         },
         Node::Call(c) if matches!(c.head, CallHead::Builtin(h) if dep.resolve(h) == "interval") => {
             let bound = |n: Option<NodeId>| match n.map(|n| dep.node(n)) {
                 Some(Node::Lit(Scalar::Real(r))) => Some(*r),
                 Some(Node::Lit(Scalar::Int(i))) => Some(*i as f64),
-                Some(Node::Const(s)) if dep.resolve(*s) == "inf" => Some(f64::INFINITY),
+                Some(Node::Const(s))
+                    if dep.const_of(*s) == Some(ConstRef::Builtin(BuiltinId::Inf)) =>
+                {
+                    Some(f64::INFINITY)
+                }
                 _ => None,
             };
             match (

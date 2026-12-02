@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use flatppl_core::graph::{build_call, build_record, expect_builtin_call, resolve_ref};
 use flatppl_core::{BindingId, Dim, Module, Node, NodeId, Ref, Scalar};
+use flatppl_core::{BuiltinId, ConstRef};
 
 use crate::affine_scan::{function_of, lag, placeholder};
 use crate::contract::{aggregate, axis, indexed};
@@ -79,7 +80,7 @@ pub(super) fn operands(
         return None;
     };
     if !reference(module, index, row)
-        || !matches!(module.node(full), Node::Const(symbol) if module.resolve(*symbol) == "all")
+        || module.const_ref(full) != Some(ConstRef::Builtin(BuiltinId::All))
     {
         return None;
     }

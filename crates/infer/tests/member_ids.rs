@@ -252,3 +252,27 @@ a = sf.erf(x)
     }));
     flatppl_core::graph::callee_member(&m, copied);
 }
+
+#[test]
+fn a_bare_member_head_is_a_member_and_still_unresolvable_in_source() {
+    let mut m = flatppl_syntax::parse("y = CrystalBall(0.0, 1.0, 1.5, 2.0)\n").unwrap();
+    let rhs = m
+        .binding(m.binding_by_name(m.symbol("y").unwrap()).unwrap())
+        .rhs;
+    let Node::Call(call) = m.node(rhs) else {
+        panic!("a call")
+    };
+    assert_eq!(
+        call.head,
+        flatppl_core::CallHead::Member(MemberId::ParticlePhysics(
+            members::ParticlePhysics::CrystalBall
+        ))
+    );
+    let diagnostics = flatppl_infer::infer(&mut m);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.message.contains("unresolvable call")),
+        "{diagnostics:?}"
+    );
+}

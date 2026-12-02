@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::{self, Deserializer, EnumAccess, IgnoredAny, MapAccess, VariantAccess, Visitor};
 
 /// Module files in catalogue lookup order. `flatppl-infer` parses them in this order.
 const FILES: &[&str] = &[
@@ -32,6 +33,68 @@ struct Module {
 #[derive(Deserialize)]
 struct Binding {
     name: String,
+    sig: SigKind,
+}
+
+/// The variant name of a binding's `sig`. The signature body is skipped.
+struct SigKind(String);
+
+impl<'de> Deserialize<'de> for SigKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("signature fields")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+        struct Kind;
+        impl<'de> Visitor<'de> for Kind {
+            type Value = SigKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a signature")
+            }
+            fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<SigKind, A::Error> {
+                let (Ident(name), body) = data.variant()?;
+                body.struct_variant(&[], Fields)?;
+                Ok(SigKind(name))
+            }
+        }
+        d.deserialize_enum("Sig", &["Distribution", "Function", "Structural"], Kind)
+    }
+}
+
+/// An enum variant name, which RON writes as a bare identifier.
+struct Ident(String);
+
+impl<'de> Deserialize<'de> for Ident {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Ident;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an identifier")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Ident, E> {
+                Ok(Ident(v.to_string()))
+            }
+        }
+        d.deserialize_identifier(V)
+    }
+}
+
+impl SigKind {
+    fn is_distribution(&self) -> bool {
+        match self.0.as_str() {
+            "Distribution" => true,
+            "Function" | "Structural" => false,
+            other => panic!("unknown signature kind `{other}`"),
+        }
+    }
 }
 
 fn camel(name: &str) -> String {
@@ -67,6 +130,7 @@ fn main() {
 
     let mut modules = Vec::new();
     let mut module_names = HashSet::new();
+    let mut distribution_names = HashSet::new();
     let mut module_types = HashSet::new();
     for file in FILES {
         let path = dir.join(file);
@@ -85,6 +149,11 @@ fn main() {
         );
         let mut variants = HashSet::new();
         for b in &module.bindings {
+            assert!(
+                !b.sig.is_distribution() || distribution_names.insert(b.name.clone()),
+                "distribution member `{}` is in two modules; a bare tag would be ambiguous",
+                b.name
+            );
             let v = camel(&b.name);
             assert!(
                 variants.insert(v.clone()),
@@ -166,6 +235,18 @@ fn main() {
     out.push_str("        }\n    }\n\n    /// The binding name of this member inside its module.\n    pub const fn member(self) -> &'static str {\n        match self {\n");
     for (_, ty, _) in &modules {
         writeln!(out, "            MemberId::{ty}(m) => m.name(),").unwrap();
+    }
+    out.push_str("        }\n    }\n\n    /// Whether this member's catalogue row is a distribution.\n    pub const fn is_distribution(self) -> bool {\n        match self {\n");
+    for (_, ty, m) in &modules {
+        for b in &m.bindings {
+            writeln!(
+                out,
+                "            MemberId::{ty}(members::{ty}::{}) => {},",
+                camel(&b.name),
+                b.sig.is_distribution()
+            )
+            .unwrap();
+        }
     }
     out.push_str("        }\n    }\n\n    /// Every member, module by module in catalogue lookup order.\n    pub fn all() -> impl Iterator<Item = MemberId> {\n        std::iter::empty()");
     for (_, ty, _) in &modules {

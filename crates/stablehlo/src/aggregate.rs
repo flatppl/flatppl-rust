@@ -56,6 +56,7 @@ mod paired_scatter;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{Axis, CallHead, Dim, Node, NodeId, Scalar, ScalarType, Symbol, Type, Variance};
+use flatppl_core::{BuiltinId, ConstRef};
 
 use crate::emitter::{Axes, AxisReduce, Emitter, elem_rank};
 use crate::mlir::{ElemKind, MlirTy, Value};
@@ -630,8 +631,10 @@ fn collect_sites(
                     };
                     sels.push(Sel::Lit(idx));
                 }
-                Node::Const(sym) if e.resolve(*sym) == "only" => sels.push(Sel::Only),
-                Node::Const(sym) if e.resolve(*sym) == "all" => {
+                Node::Const(_) if e.const_ref(sel) == Some(ConstRef::Builtin(BuiltinId::Only)) => {
+                    sels.push(Sel::Only)
+                }
+                Node::Const(_) if e.const_ref(sel) == Some(ConstRef::Builtin(BuiltinId::All)) => {
                     return Err(EmitError::at(
                         sel,
                         "aggregate: the `all` selector selects a whole axis (§07 \"Axis slicing \

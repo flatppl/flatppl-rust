@@ -123,6 +123,10 @@ pub enum Inputs {
 pub enum CallHead {
     /// A built-in op named bare in FlatPIR (`add`, `Normal`, `metricsum`, `draw`, …).
     Builtin(BuiltinId),
+    /// A §09 distribution member written bare as a head, as a pass builds it from
+    /// a kernel tag (`CrystalBall(m0 = …)`). Source gives a member no unqualified
+    /// spelling, so inference reports one written there.
+    Member(crate::MemberId),
     /// A bare head that names no built-in. Inference reports it as unresolvable
     /// (spec §04 "Name resolution"). It keeps its spelling for diagnostics and
     /// printing, and no pass produces it.
@@ -155,18 +159,22 @@ pub enum NamedKind {
 impl CallHead {
     /// The head for a bare name: the built-in it spells, else [`CallHead::Unresolved`].
     pub fn bare(m: &mut crate::Module, name: &str) -> Self {
-        match BuiltinId::from_name(name) {
-            Some(id) => CallHead::Builtin(id),
+        match Self::named(name) {
+            Some(head) => head,
             None => CallHead::Unresolved(m.intern(name)),
         }
     }
 
+    /// The head a known bare name spells: a built-in, else a distribution member.
+    fn named(name: &str) -> Option<Self> {
+        BuiltinId::from_name(name)
+            .map(CallHead::Builtin)
+            .or_else(|| crate::MemberId::distribution_named(name).map(CallHead::Member))
+    }
+
     /// The head for a bare name already interned in `m`, such as a `Node::Const`.
     pub fn of_symbol(m: &crate::Module, sym: Symbol) -> Self {
-        match BuiltinId::from_name(m.resolve(sym)) {
-            Some(id) => CallHead::Builtin(id),
-            None => CallHead::Unresolved(sym),
-        }
+        Self::named(m.resolve(sym)).unwrap_or(CallHead::Unresolved(sym))
     }
 
     /// The built-in this head names, if any.
@@ -181,6 +189,7 @@ impl CallHead {
     pub fn bare_name(self, m: &crate::Module) -> Option<&str> {
         match self {
             CallHead::Builtin(id) => Some(id.name()),
+            CallHead::Member(member) => Some(member.member()),
             CallHead::Unresolved(sym) => Some(m.resolve(sym)),
             CallHead::User(_) => None,
         }

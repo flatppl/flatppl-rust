@@ -41,6 +41,7 @@ use flatppl_core::{
     Binding, BindingId, CallHead, DEFAULT_MAX_DEPTH, Dim, MemberId, Module, Node, NodeId, Phase,
     Ref, RefNs, Scalar, ScalarType, Symbol, Type,
 };
+use flatppl_core::{BuiltinId, ConstRef};
 
 use flatppl_determinizer::LoweringOptions;
 
@@ -1191,7 +1192,7 @@ impl<'a> Plan<'a> {
             return Ok(Prepared::Known(false));
         };
         let op = match call.head {
-            CallHead::Builtin(_) | CallHead::Unresolved(_) => {
+            CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_) => {
                 call.head.bare_name(self.module).unwrap_or_default()
             }
             CallHead::User(callee) => special_op(self.module, callee).unwrap_or("user call"),
@@ -1538,8 +1539,7 @@ fn density_args(
     query: &Query<'_>,
     node: NodeId,
 ) -> Option<(&'static str, Vec<NodeId>)> {
-    let named =
-        |id, name| matches!(module.node(id), Node::Const(sym) if module.resolve(*sym) == name);
+    let named = |id, op: BuiltinId| module.const_ref(id) == Some(ConstRef::Builtin(op));
     let mapped = callbacks::density_operands(module, node);
     let (tag, params, observation, batched) = if let Some(operands) = mapped.as_ref() {
         (operands.tag, None, operands.observation, true)
@@ -1553,7 +1553,7 @@ fn density_args(
         let &[head, tag, params, observation] = call.args.as_ref() else {
             return None;
         };
-        if !call.named.is_empty() || !named(head, "builtin_logdensityof") {
+        if !call.named.is_empty() || !named(head, BuiltinId::BuiltinLogdensityof) {
             return None;
         }
         (tag, Some(params), observation, true)
@@ -1643,7 +1643,7 @@ fn density_args(
         let [head] = call.args.as_ref() else {
             return None;
         };
-        if !named(*head, "record") {
+        if !named(*head, BuiltinId::Record) {
             return None;
         }
         call
@@ -1731,7 +1731,9 @@ fn bernoulli_logit_args(
     };
     let logit = match (module.resolve(op), call.args.as_ref()) {
         ("invlogit", [logit]) => *logit,
-        ("broadcast", [head, logit]) if matches!(module.node(*head), Node::Const(op) if module.resolve(*op) == "invlogit") => {
+        ("broadcast", [head, logit])
+            if module.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Invlogit)) =>
+        {
             *logit
         }
         _ => return None,

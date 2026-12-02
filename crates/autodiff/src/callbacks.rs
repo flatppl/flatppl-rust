@@ -10,6 +10,7 @@ use flatppl_core::{
     Binding, BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Dim, Idx, Inputs, MemberId, Module,
     NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
 };
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 
 use crate::{Query, affine_scan, metric, probability_scan, recurrence, tensor};
 
@@ -162,10 +163,10 @@ fn normal_row_operands(module: &Module, node: NodeId) -> Option<(NodeId, NodeId,
     let [head, tag, parameters, observation] = *call.args else {
         return None;
     };
-    let named = |id, name| matches!(module.node(id), Node::Const(s) if module.resolve(*s) == name);
+    let named = |id, op: BuiltinId| module.const_ref(id) == Some(ConstRef::Builtin(op));
     if !call.named.is_empty()
-        || !named(head, "builtin_logdensityof")
-        || !named(tag, "Normal")
+        || !named(head, BuiltinId::BuiltinLogdensityof)
+        || !named(tag, BuiltinId::Dist(DistId::Normal))
         || tensor::nested_vector(module, observation).is_none()
     {
         return None;
@@ -193,7 +194,7 @@ fn lift_normal_rows(
     let [head] = *record.args else {
         return None;
     };
-    if !matches!(module.node(head), Node::Const(s) if module.resolve(*s) == "record") {
+    if module.const_ref(head) != Some(ConstRef::Builtin(BuiltinId::Record)) {
         return None;
     }
     let fields: Vec<_> = record
@@ -1040,8 +1041,7 @@ impl Scope<'_> {
             let [record_head] = *record.args else {
                 return None;
             };
-            if !matches!(self.module.node(record_head), Node::Const(op) if self.module.resolve(*op) == "record")
-            {
+            if self.module.const_ref(record_head) != Some(ConstRef::Builtin(BuiltinId::Record)) {
                 return None;
             }
             let fields: Vec<_> = record
@@ -1395,7 +1395,7 @@ impl Scope<'_> {
             let observation = self.expression(observation)?;
             return self.categorical(observation, probabilities, base);
         }
-        if matches!(self.module.node(tag), Node::Const(symbol) if self.module.resolve(*symbol) == "Dirac")
+        if self.module.const_ref(tag) == Some(ConstRef::Builtin(BuiltinId::Dirac))
             && let Some(observation) = self.vector(observation)
         {
             let [(field, atom)] = *fields.as_slice() else {
@@ -1948,7 +1948,7 @@ pub(super) fn packed_rows(module: &Module, node: NodeId) -> Option<NodeId> {
     if !access.named.is_empty()
         || !matches!(module.node(body_matrix), Node::Ref(r) if r == matrix_ref)
         || !matches!(module.node(body_row), Node::Ref(r) if r == row)
-        || !matches!(module.node(all), Node::Const(s) if module.resolve(*s) == "all")
+        || module.const_ref(all) != Some(ConstRef::Builtin(BuiltinId::All))
     {
         return None;
     }

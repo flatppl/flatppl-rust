@@ -62,13 +62,13 @@ impl Emitter<'_> {
     /// .., obs)`).
     pub(crate) fn per_cell_density(&self, args: &[NodeId]) -> Option<PerCellDensity> {
         if let [head, kernel, input, observed] = args
-            && matches!(self.m.node(*head), Node::Const(s) if self.resolve(*s) == "builtin_logdensityof")
+            && self.m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof))
         {
             let Node::Const(ctor) = self.m.node(*kernel) else {
                 return None;
             };
             let input = self.density_call(*input, "broadcast")?;
-            if !matches!(input.args.as_ref(), [head] if matches!(self.m.node(*head), Node::Const(s) if self.resolve(*s) == "record"))
+            if !matches!(input.args.as_ref(), [head] if self.m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Record)))
             {
                 return None;
             }

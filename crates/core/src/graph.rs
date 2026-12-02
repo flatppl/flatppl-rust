@@ -363,7 +363,9 @@ pub fn rebuild_with_children(m: &mut Module, id: NodeId, new_children: &[NodeId]
     // then named values — mirror that partition here.
     let (new_head, child_slice) = match head {
         CallHead::User(_) => (CallHead::User(new_children[0]), &new_children[1..]),
-        head @ (CallHead::Builtin(_) | CallHead::Unresolved(_)) => (head, new_children),
+        head @ (CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)) => {
+            (head, new_children)
+        }
     };
 
     assert_eq!(child_slice.len(), pos_count + named_count);

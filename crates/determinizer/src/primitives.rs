@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{Call, CallHead, Module, Node, NodeId};
 
 use crate::density::{build_record, resolve_ref, split_kernel_constructor};
@@ -74,12 +75,18 @@ fn split_slot(m: &Module, id: NodeId) -> Option<usize> {
     };
     let slot = match m.resolve(head) {
         // `broadcast(P, M, values)`. A broadcast sample has no lowering here.
-        "broadcast" => match m.node(*call.args.first()?) {
-            Node::Const(p) if m.resolve(*p) != "builtin_sample" && call.args.len() == 3 => {
-                1 + flatppl_infer::builtins::kernel_tag_index(m.resolve(*p))?
+        "broadcast" => {
+            let p = *call.args.first()?;
+            let Node::Const(name) = m.node(p) else {
+                return None;
+            };
+            if m.const_ref(p) == Some(ConstRef::Builtin(BuiltinId::BuiltinSample))
+                || call.args.len() != 3
+            {
+                return None;
             }
-            _ => return None,
-        },
+            1 + flatppl_infer::builtins::kernel_tag_index(m.resolve(*name))?
+        }
         name => flatppl_infer::builtins::kernel_tag_index(name)?,
     };
     is_builtin_measure(m, *call.args.get(slot)?).then_some(slot)
@@ -92,7 +99,7 @@ fn is_builtin_measure(m: &Module, tag: NodeId) -> bool {
         return false;
     };
     match call.head {
-        CallHead::Builtin(_) | CallHead::Unresolved(_) => call
+        CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_) => call
             .head
             .bare_name(m)
             .is_some_and(|name| flatppl_infer::constructor_param_names(name).is_some()),

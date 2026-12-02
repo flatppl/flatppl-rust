@@ -28,7 +28,7 @@ pub mod ty;
 pub mod voigt;
 pub mod width_classes;
 
-pub use builtin::{BuiltinId, DistId};
+pub use builtin::{BuiltinId, ConstRef, DistId};
 pub use depth::{DEFAULT_MAX_DEPTH, Depth, TooDeep};
 pub use id::{Arena, BindingId, Idx, Interner, NodeId, SecondaryMap, Spelled, Symbol};
 pub use member::{MemberId, MemberRef, StdModule};
@@ -71,7 +71,7 @@ pub const INTEGRATION_POINT: &str = "%integration_point";
 pub const SORT_VECTOR: &str = "%sort_vector";
 
 /// Compiler-only `builtin_sample` tags for normalized restrictions and hurdle laws.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RestrictedSample {
     NormalInterval,
     PositivePoisson,
@@ -116,7 +116,7 @@ impl RestrictedSample {
 /// of `eta`: the law scored from `eta` directly. A backend that reads the laws
 /// rewrites to them on its lowered stage; they have no source-language spelling
 /// and no FlatPDL form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LinkDensity {
     /// `Bernoulli(invlogit(eta))`.
     BernoulliLogit,

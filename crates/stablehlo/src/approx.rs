@@ -5,6 +5,7 @@
 //! domain. §07 makes any other value an error, and an integer or boolean
 //! tensor has no NaN to carry one.
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, Node, NodeId, Scalar};
 
 use crate::Dtype;
@@ -30,7 +31,12 @@ pub(crate) fn lower_integer(
                     || (head == "broadcast"
                         && c.args.len() == 2
                         && c.named.is_empty()
-                        && matches!(e.node(c.args[0]), Node::Const(op) if matches!(e.resolve(*op), "round" | "floor" | "ceil")))
+                        && matches!(
+                            e.const_ref(c.args[0]),
+                            Some(ConstRef::Builtin(
+                                BuiltinId::Round | BuiltinId::Floor | BuiltinId::Ceil
+                            ))
+                        ))
             }
             None => false,
         },
