@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use flatppl_core::{Binding, CallHead, Idx, Module, Node, NodeId, Ref, RefNs, Type};
+use flatppl_core::{Binding, BuiltinId, CallHead, Idx, Module, Node, NodeId, Ref, RefNs, Type};
 
 mod scoped;
 
@@ -94,7 +94,7 @@ fn closed_numeric_candidates(m: &Module, order: &[NodeId]) -> Vec<bool> {
         Node::Call(call) => {
             call.inputs.is_some()
                 || matches!(call.head, CallHead::Builtin(h)
-                    if matches!(m.resolve(h), flatppl_core::LOG_INTEGRAL | flatppl_core::MASS_INTEGRAL))
+                    if matches!(h, BuiltinId::LogIntegral | BuiltinId::MassIntegral))
         }
         _ => false,
     };
@@ -118,7 +118,7 @@ fn closed_numeric_candidates(m: &Module, order: &[NodeId]) -> Vec<bool> {
             )
             || matches!(m.node(id), Node::Call(call)
                 if matches!(call.head, CallHead::Builtin(h)
-                    if matches!(m.resolve(h), "elementof" | "external" | "load_data" | flatppl_core::INTEGRATION_POINT)));
+                    if matches!(h, BuiltinId::Elementof | BuiltinId::External | BuiltinId::LoadData | BuiltinId::IntegrationPoint)));
         m.for_each_child(id, |child| lexical |= open[child.index()]);
         open[id.index()] = lexical;
         candidates[id.index()] = !lexical
@@ -135,7 +135,7 @@ fn closed_numeric_candidates(m: &Module, order: &[NodeId]) -> Vec<bool> {
 
 fn is_numeric_broadcast(m: &Module, id: NodeId) -> bool {
     matches!(m.node(id), Node::Call(c)
-        if matches!(c.head, CallHead::Builtin(op) if m.resolve(op) == "broadcast"))
+        if matches!(c.head, CallHead::Builtin(BuiltinId::Broadcast)))
         && matches!(m.type_of(id), Some(Type::Array { elem, .. })
             if matches!(elem.as_ref(), Type::Scalar(_)))
 }
@@ -187,7 +187,7 @@ fn contains_integral(m: &Module, root: NodeId) -> bool {
         }
         if let Node::Call(c) = m.node(id)
             && matches!(c.head, CallHead::Builtin(h)
-                if matches!(m.resolve(h), flatppl_core::LOG_INTEGRAL | flatppl_core::MASS_INTEGRAL | flatppl_core::INTEGRATION_POINT))
+                if matches!(h, BuiltinId::LogIntegral | BuiltinId::MassIntegral | BuiltinId::IntegrationPoint))
         {
             return true;
         }
@@ -205,7 +205,7 @@ fn contains_integral(m: &Module, root: NodeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::prepare_serialization;
-    use flatppl_core::graph::build_call;
+    use flatppl_core::{BuiltinId, graph};
 
     #[test]
     fn source_serialization_preserves_sharing_in_a_numeric_dag() {
@@ -215,7 +215,7 @@ mod tests {
         let output = module.binding_by_name(name).unwrap();
         let mut value = module.binding(output).rhs;
         for _ in 0..16 {
-            value = build_call(&mut module, "add", &[value, value]);
+            value = graph::call(&mut module, BuiltinId::Add, &[value, value]);
         }
         module.set_binding_rhs(output, value);
         assert!(flatppl_infer::infer(&mut module).is_empty());

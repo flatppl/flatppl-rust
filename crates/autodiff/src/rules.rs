@@ -1,8 +1,10 @@
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use std::collections::{BTreeSet, HashMap};
 
 use egglog::ast::Literal;
 use egglog::{CommandOutput, EGraph, Term, TermDag, TermId};
-use flatppl_core::graph::{build_call, expect_builtin_call, special_functions_alias};
+use flatppl_core::graph::special_functions_alias;
 use flatppl_core::member::members::SpecialFunctions;
 use flatppl_core::{Call, CallHead, Module, Node, NodeId};
 
@@ -200,11 +202,10 @@ impl Template {
         step: &Step<'_>,
         bar: NodeId,
     ) -> Result<Option<NodeId>, Error> {
-        let Some(law) = step.op.strip_suffix(" log density") else {
-            return Ok(None);
-        };
-        let law = law.strip_prefix("iid ").unwrap_or(law);
-        let Some(support) = flatppl_infer::distribution_scalar_support(law) else {
+        let Some(support) = step
+            .law
+            .and_then(flatppl_infer::distribution_scalar_support_of)
+        else {
             return Ok(None);
         };
         let Some(&variate) = step.args.last() else {
@@ -221,27 +222,31 @@ impl Template {
         let call = if elementwise {
             tensor::broadcast
         } else {
-            build_call
+            graph::call
         };
         let x = emitter.primal(variate);
         let m = &mut emitter.module;
         let zero = real(m, 0.0);
         let (inside, stand_in) = match support {
-            flatppl_infer::ParamSet::PosReals => (call(m, "gt", &[x, zero]), real(m, 1.0)),
-            flatppl_infer::ParamSet::NonNegReals => (call(m, "ge", &[x, zero]), real(m, 1.0)),
+            flatppl_infer::ParamSet::PosReals => (call(m, BuiltinId::Gt, &[x, zero]), real(m, 1.0)),
+            flatppl_infer::ParamSet::NonNegReals => {
+                (call(m, BuiltinId::Ge, &[x, zero]), real(m, 1.0))
+            }
             flatppl_infer::ParamSet::UnitInterval => {
                 let one = real(m, 1.0);
-                let low = call(m, "ge", &[x, zero]);
-                let high = call(m, "le", &[x, one]);
-                (call(m, "land", &[low, high]), real(m, 0.5))
+                let low = call(m, BuiltinId::Ge, &[x, zero]);
+                let high = call(m, BuiltinId::Le, &[x, one]);
+                (call(m, BuiltinId::Land, &[low, high]), real(m, 0.5))
             }
             _ => return Ok(None),
         };
-        let safe = call(m, "ifelse", &[inside, x, stand_in]);
+        let safe = call(m, BuiltinId::Ifelse, &[inside, x, stand_in]);
         let mut args = step.args.clone();
         *args.last_mut().unwrap() = safe;
         let guarded = Step {
             node: step.node,
+            operator: step.operator,
+            law: step.law,
             op: step.op,
             args,
             targets: step.targets.clone(),
@@ -251,7 +256,11 @@ impl Template {
         let contribution = self.instantiate_plain(emitter, &guarded, bar)?;
         let m = &mut emitter.module;
         let zero = real(m, 0.0);
-        Ok(Some(call(m, "ifelse", &[inside, contribution, zero])))
+        Ok(Some(call(
+            m,
+            BuiltinId::Ifelse,
+            &[inside, contribution, zero],
+        )))
     }
 
     fn instantiate_plain(
@@ -329,6 +338,7 @@ impl Template {
                 let Term::Lit(Literal::String(op)) = self.dag.get(*op) else {
                     return None;
                 };
+                let op = egg_builtin(op)?;
                 let children = operands
                     .iter()
                     .map(|id| self.emit(*id, emitter, values))
@@ -338,7 +348,7 @@ impl Template {
                 {
                     tensor::broadcast(&mut emitter.module, op, &children)
                 } else {
-                    build_call(&mut emitter.module, op, &children)
+                    graph::call(&mut emitter.module, op, &children)
                 }
             }
             ("SpecialUnary" | "SpecialBinary" | "MapSpecialUnary", [member, operands @ ..]) => {
@@ -371,11 +381,17 @@ impl Template {
             ("Pick", [bar, index]) => {
                 let bar = self.emit(*bar, emitter, values)?;
                 let index = tensor::int(&mut emitter.module, self.int(*index)?);
-                build_call(&mut emitter.module, "get", &[bar, index])
+                graph::call(&mut emitter.module, BuiltinId::Get, &[bar, index])
             }
             ("RecordPick", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
-                record::pick(emitter, values.step.node, values.bar, slot, values.step.op)?
+                record::pick(
+                    emitter,
+                    values.step.node,
+                    values.bar,
+                    slot,
+                    values.step.operator?,
+                )?
             }
             ("CatSlice" | "CatEmbed", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
@@ -423,7 +439,7 @@ impl Template {
             }
             ("PackColumn", [slot]) => {
                 let m = &mut emitter.module;
-                let matrix = build_call(m, "rowstack", &[values.bar]);
+                let matrix = graph::call(m, BuiltinId::Rowstack, &[values.bar]);
                 tensor::stack_pick(m, matrix, self.int(*slot)? + 1, true)
             }
             ("PackSeed", [slot]) => {
@@ -464,7 +480,7 @@ impl Template {
                     let x = crate::callbacks::callback_input(module, "airy_argument", &mut entries);
                     let body = crate::special::airy_slope(module, x);
                     let function = crate::callbacks::reify(module, body, entries);
-                    build_call(module, "broadcast", &[function, argument])
+                    graph::call(module, BuiltinId::Broadcast, &[function, argument])
                 } else {
                     crate::special::airy_slope(module, argument)
                 }
@@ -539,12 +555,13 @@ impl Template {
                     .map(|&id| emitter.primal(id))
                     .collect();
                 *args.get_mut(slot)? = values.bar;
-                build_call(&mut emitter.module, name, &args)
+                graph::call(&mut emitter.module, egg_builtin(name)?, &args)
             }
             ("RowReduce", [op, matrix]) => {
                 let Term::Lit(Literal::String(op)) = self.dag.get(*op) else {
                     return None;
                 };
+                let op = egg_builtin(op)?;
                 let matrix = self.emit(*matrix, emitter, values)?;
                 tensor::reduce_rows(&mut emitter.module, op, matrix)
             }
@@ -554,7 +571,7 @@ impl Template {
                 let value = self.emit(*value, emitter, values)?;
                 if let Some((rows, _)) = tensor::nested_vector(&emitter.module, primal) {
                     if head == "FlattenRows" {
-                        build_call(&mut emitter.module, "rowstack", &[value])
+                        graph::call(&mut emitter.module, BuiltinId::Rowstack, &[value])
                     } else {
                         crate::callbacks::pack_rows(&mut emitter.module, value, rows)
                     }
@@ -608,7 +625,8 @@ impl Template {
             ("IndexedProduct", [slot, forward]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 let forward = self.int(*forward)? != 0;
-                let call = expect_builtin_call(&emitter.module, values.step.node, "aggregate")?;
+                let call =
+                    graph::expect_call(&emitter.module, values.step.node, BuiltinId::Aggregate)?;
                 let contraction = contract::SumProduct::read(&emitter.module, &call.args)?;
                 contraction.contribution(emitter, values.bar, slot, forward)?
             }
@@ -753,7 +771,7 @@ pub(super) fn special_call(
     );
     if broadcast {
         args.insert(0, callee);
-        return build_call(module, "broadcast", &args);
+        return graph::call(module, BuiltinId::Broadcast, &args);
     }
     module.alloc(Node::Call(Call {
         head: CallHead::User(callee),
@@ -761,4 +779,10 @@ pub(super) fn special_call(
         named: Vec::new().into(),
         inputs: None,
     }))
+}
+
+/// The built-in an op string in a rule names. A string that names no built-in
+/// fails the rule, so the derivative refuses rather than build an unknown head.
+fn egg_builtin(op: &str) -> Option<BuiltinId> {
+    BuiltinId::from_name(op)
 }

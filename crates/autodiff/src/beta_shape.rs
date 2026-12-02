@@ -1,5 +1,6 @@
-use flatppl_core::graph::build_call;
-use flatppl_core::{INTEGRATION_POINT, LOG_INTEGRAL, Module, NodeId};
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
+use flatppl_core::{Module, NodeId};
 
 use crate::{Emitter, Step, callbacks, real, rules::special_call, tensor};
 use flatppl_core::member::members::SpecialFunctions;
@@ -35,7 +36,7 @@ pub(super) fn contribution(
     let function = callbacks::reify(module, body, entries);
     let mut args = vec![function, operands[0], operands[1], operands[2], bar];
     args.extend(log_mass);
-    Some(build_call(module, "broadcast", &args))
+    Some(graph::call(module, BuiltinId::Broadcast, &args))
 }
 
 fn scalar_contribution(
@@ -52,33 +53,33 @@ fn scalar_contribution(
     let inf = real(module, f64::INFINITY);
     let nan = real(module, f64::NAN);
     let token = tensor::int(module, module.node_count() as i64);
-    let u = build_call(module, INTEGRATION_POINT, &[token]);
-    let mut call = |op: &str, args: &[NodeId]| build_call(module, op, args);
+    let u = graph::call(module, BuiltinId::IntegrationPoint, &[token]);
+    let mut call = |op: BuiltinId, args: &[NodeId]| graph::call(module, op, args);
 
-    let sum = call("add", &[a, b]);
-    let finite = call("isfinite", &[sum]);
-    let positive_a = call("gt", &[a, zero]);
-    let positive_b = call("gt", &[b, zero]);
-    let valid = call("land", &[positive_a, positive_b]);
-    let valid = call("land", &[finite, valid]);
-    let in_left = call("ge", &[x, zero]);
-    let in_right = call("le", &[x, one]);
-    let in_support = call("land", &[in_left, in_right]);
-    let valid = call("land", &[valid, in_support]);
+    let sum = call(BuiltinId::Add, &[a, b]);
+    let finite = call(BuiltinId::Isfinite, &[sum]);
+    let positive_a = call(BuiltinId::Gt, &[a, zero]);
+    let positive_b = call(BuiltinId::Gt, &[b, zero]);
+    let valid = call(BuiltinId::Land, &[positive_a, positive_b]);
+    let valid = call(BuiltinId::Land, &[finite, valid]);
+    let in_left = call(BuiltinId::Ge, &[x, zero]);
+    let in_right = call(BuiltinId::Le, &[x, one]);
+    let in_support = call(BuiltinId::Land, &[in_left, in_right]);
+    let valid = call(BuiltinId::Land, &[valid, in_support]);
 
-    let log_x = call("log", &[x]);
-    let negative_x = call("neg", &[x]);
-    let log_complement = call("log1p", &[negative_x]);
-    let left_endpoint = call("isinf", &[log_x]);
-    let right_endpoint = call("isinf", &[log_complement]);
-    let endpoint = call("lor", &[left_endpoint, right_endpoint]);
-    let interior = call("lnot", &[endpoint]);
-    let safe = call("land", &[valid, interior]);
+    let log_x = call(BuiltinId::Log, &[x]);
+    let negative_x = call(BuiltinId::Neg, &[x]);
+    let log_complement = call(BuiltinId::Log1p, &[negative_x]);
+    let left_endpoint = call(BuiltinId::Isinf, &[log_x]);
+    let right_endpoint = call(BuiltinId::Isinf, &[log_complement]);
+    let endpoint = call(BuiltinId::Lor, &[left_endpoint, right_endpoint]);
+    let interior = call(BuiltinId::Lnot, &[endpoint]);
+    let safe = call(BuiltinId::Land, &[valid, interior]);
     // Internal tail evaluations are checked even for an unchecked primal.
-    let a = call("ifelse", &[safe, a, one]);
-    let b = call("ifelse", &[safe, b, one]);
-    let x = call("ifelse", &[safe, x, half]);
-    let complement = call("sub", &[one, x]);
+    let a = call(BuiltinId::Ifelse, &[safe, a, one]);
+    let b = call(BuiltinId::Ifelse, &[safe, b, one]);
+    let x = call(BuiltinId::Ifelse, &[safe, x, half]);
+    let complement = call(BuiltinId::Sub, &[one, x]);
     let [shape, other, bound, remainder] = if second {
         [b, a, complement, x]
     } else {
@@ -87,58 +88,61 @@ fn scalar_contribution(
     let shape_bound_log = if second { log_complement } else { log_x };
     let log_half = real(module, -std::f64::consts::LN_2);
     let psi = special_call(module, SpecialFunctions::Digamma, vec![shape], false);
-    let sum = build_call(module, "add", &[shape, other]);
+    let sum = graph::call(module, BuiltinId::Add, &[shape, other]);
     let psi_sum = special_call(module, SpecialFunctions::Digamma, vec![sum], false);
-    let mut call = |op: &str, args: &[NodeId]| build_call(module, op, args);
+    let mut call = |op: BuiltinId, args: &[NodeId]| graph::call(module, op, args);
 
     // The beta shape score has mean zero. Pick the side where its sign
     // is fixed throughout, reflecting the upper side onto a lower interval.
-    let log_bound = call("ifelse", &[safe, shape_bound_log, log_half]);
-    let center = call("sub", &[psi, psi_sum]);
-    let score = call("sub", &[log_bound, center]);
-    let lower = call("le", &[score, zero]);
-    let limit = call("ifelse", &[lower, bound, remainder]);
-    let gap = call("ifelse", &[lower, remainder, bound]);
-    let alpha = call("ifelse", &[lower, shape, other]);
-    let beta = call("ifelse", &[lower, other, shape]);
-    let beta_minus_one = call("sub", &[beta, one]);
+    let log_bound = call(BuiltinId::Ifelse, &[safe, shape_bound_log, log_half]);
+    let center = call(BuiltinId::Sub, &[psi, psi_sum]);
+    let score = call(BuiltinId::Sub, &[log_bound, center]);
+    let lower = call(BuiltinId::Le, &[score, zero]);
+    let limit = call(BuiltinId::Ifelse, &[lower, bound, remainder]);
+    let gap = call(BuiltinId::Ifelse, &[lower, remainder, bound]);
+    let alpha = call(BuiltinId::Ifelse, &[lower, shape, other]);
+    let beta = call(BuiltinId::Ifelse, &[lower, other, shape]);
+    let beta_minus_one = call(BuiltinId::Sub, &[beta, one]);
 
     // t = limit * exp(-u / rate). The Jacobian removes the endpoint
     // power singularity. Constant factors cancel in the conditional ratio.
-    let ratio = call("divide", &[limit, gap]);
-    let linear = call("mul", &[beta_minus_one, ratio]);
-    let linear = call("sub", &[alpha, linear]);
-    let root_alpha = call("sqrt", &[alpha]);
-    let rate = call("max", &[linear, root_alpha]);
-    let rate = call("min", &[rate, alpha]);
-    let v = call("divide", &[u, rate]);
-    let v = call("neg", &[v]);
-    let change = call("expm1", &[v]);
-    let change = call("neg", &[change]);
-    let delta = call("mul", &[limit, change]);
-    let relative_change = call("divide", &[delta, gap]);
-    let finite = call("isfinite", &[relative_change]);
-    let complement_change = call("log1p", &[relative_change]);
-    let moved_gap = call("add", &[gap, delta]);
-    let log_moved_gap = call("log", &[moved_gap]);
-    let log_gap = call("log", &[gap]);
-    let alternative = call("sub", &[log_moved_gap, log_gap]);
-    let complement_change = call("ifelse", &[finite, complement_change, alternative]);
-    let power = call("mul", &[alpha, v]);
-    let complement_power = call("mul", &[beta_minus_one, complement_change]);
-    let kernel = call("add", &[power, complement_power]);
-    let lower_magnitude = call("add", &[score, v]);
-    let lower_magnitude = call("neg", &[lower_magnitude]);
-    let upper_magnitude = call("add", &[score, complement_change]);
-    let magnitude = call("ifelse", &[lower, lower_magnitude, upper_magnitude]);
-    let magnitude = call("log", &[magnitude]);
-    let weighted = call("add", &[kernel, magnitude]);
-    let weighted = call(LOG_INTEGRAL, &[weighted, u, zero, inf]);
-    let mass = call(LOG_INTEGRAL, &[kernel, u, zero, inf]);
-    let log_expectation = call("sub", &[weighted, mass]);
+    let ratio = call(BuiltinId::Divide, &[limit, gap]);
+    let linear = call(BuiltinId::Mul, &[beta_minus_one, ratio]);
+    let linear = call(BuiltinId::Sub, &[alpha, linear]);
+    let root_alpha = call(BuiltinId::Sqrt, &[alpha]);
+    let rate = call(BuiltinId::Max, &[linear, root_alpha]);
+    let rate = call(BuiltinId::Min, &[rate, alpha]);
+    let v = call(BuiltinId::Divide, &[u, rate]);
+    let v = call(BuiltinId::Neg, &[v]);
+    let change = call(BuiltinId::Expm1, &[v]);
+    let change = call(BuiltinId::Neg, &[change]);
+    let delta = call(BuiltinId::Mul, &[limit, change]);
+    let relative_change = call(BuiltinId::Divide, &[delta, gap]);
+    let finite = call(BuiltinId::Isfinite, &[relative_change]);
+    let complement_change = call(BuiltinId::Log1p, &[relative_change]);
+    let moved_gap = call(BuiltinId::Add, &[gap, delta]);
+    let log_moved_gap = call(BuiltinId::Log, &[moved_gap]);
+    let log_gap = call(BuiltinId::Log, &[gap]);
+    let alternative = call(BuiltinId::Sub, &[log_moved_gap, log_gap]);
+    let complement_change = call(BuiltinId::Ifelse, &[finite, complement_change, alternative]);
+    let power = call(BuiltinId::Mul, &[alpha, v]);
+    let complement_power = call(BuiltinId::Mul, &[beta_minus_one, complement_change]);
+    let kernel = call(BuiltinId::Add, &[power, complement_power]);
+    let lower_magnitude = call(BuiltinId::Add, &[score, v]);
+    let lower_magnitude = call(BuiltinId::Neg, &[lower_magnitude]);
+    let upper_magnitude = call(BuiltinId::Add, &[score, complement_change]);
+    let magnitude = call(
+        BuiltinId::Ifelse,
+        &[lower, lower_magnitude, upper_magnitude],
+    );
+    let magnitude = call(BuiltinId::Log, &[magnitude]);
+    let weighted = call(BuiltinId::Add, &[kernel, magnitude]);
+    let weighted = call(BuiltinId::LogIntegral, &[weighted, u, zero, inf]);
+    let mass = call(BuiltinId::LogIntegral, &[kernel, u, zero, inf]);
+    let log_expectation = call(BuiltinId::Sub, &[weighted, mass]);
 
     let selected_lower = if second {
-        call("lnot", &[lower])
+        call(BuiltinId::Lnot, &[lower])
     } else {
         lower
     };
@@ -157,25 +161,33 @@ fn scalar_contribution(
     };
     let log_scale = if let Some(log_mass) = log_mass {
         let opposite = tail(module, !requested_upper);
-        let difference = build_call(module, "sub", &[opposite, log_mass]);
+        let difference = graph::call(module, BuiltinId::Sub, &[opposite, log_mass]);
         if requested_upper {
-            build_call(module, "ifelse", &[selected_lower, difference, zero])
+            graph::call(
+                module,
+                BuiltinId::Ifelse,
+                &[selected_lower, difference, zero],
+            )
         } else {
-            build_call(module, "ifelse", &[selected_lower, zero, difference])
+            graph::call(
+                module,
+                BuiltinId::Ifelse,
+                &[selected_lower, zero, difference],
+            )
         }
     } else {
         let log_p = tail(module, false);
         let log_q = tail(module, true);
-        build_call(module, "ifelse", &[selected_lower, log_p, log_q])
+        graph::call(module, BuiltinId::Ifelse, &[selected_lower, log_p, log_q])
     };
-    let log_derivative = build_call(module, "add", &[log_expectation, log_scale]);
-    let slope = build_call(module, "exp", &[log_derivative]);
+    let log_derivative = graph::call(module, BuiltinId::Add, &[log_expectation, log_scale]);
+    let slope = graph::call(module, BuiltinId::Exp, &[log_derivative]);
     let slope = if requested_upper == second {
-        build_call(module, "neg", &[slope])
+        graph::call(module, BuiltinId::Neg, &[slope])
     } else {
         slope
     };
-    let contribution = build_call(module, "mul", &[bar, slope]);
-    let contribution = build_call(module, "ifelse", &[endpoint, zero, contribution]);
-    build_call(module, "ifelse", &[valid, contribution, nan])
+    let contribution = graph::call(module, BuiltinId::Mul, &[bar, slope]);
+    let contribution = graph::call(module, BuiltinId::Ifelse, &[endpoint, zero, contribution]);
+    graph::call(module, BuiltinId::Ifelse, &[valid, contribution, nan])
 }

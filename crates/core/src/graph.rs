@@ -110,6 +110,27 @@ pub fn expect_builtin_call<'a>(m: &'a Module, id: NodeId, name: &str) -> Option<
     }
 }
 
+/// The catalogue row a constructor call `node` names: its built-in head, or a §09
+/// distribution member called bare or through a standard-module alias.
+pub fn constructor_id(m: &Module, node: NodeId) -> Option<crate::CatalogueId> {
+    let Node::Call(c) = m.node(node) else {
+        return None;
+    };
+    constructor_of_head(m, c.head)
+}
+
+/// [`constructor_id`] for a call head.
+pub fn constructor_of_head(m: &Module, head: CallHead) -> Option<crate::CatalogueId> {
+    match head {
+        CallHead::Builtin(op) => Some(crate::CatalogueId::Base(op)),
+        CallHead::Member(member) => Some(crate::CatalogueId::Member(member)),
+        CallHead::User(callee) => callee_member(m, callee)
+            .filter(|member| member.is_distribution())
+            .map(crate::CatalogueId::Member),
+        CallHead::Unresolved(_) => None,
+    }
+}
+
 /// If `id` is `draw(mᵢ)`, return `mᵢ`; otherwise `None`.
 pub fn draw_argument(m: &Module, id: NodeId) -> Option<NodeId> {
     let c = expect_call(m, id, BuiltinId::Draw)?;

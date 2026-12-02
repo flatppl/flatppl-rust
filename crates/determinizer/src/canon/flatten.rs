@@ -12,6 +12,7 @@
 //! (a promoted input, a still-opaque call, a computed index) are left untouched:
 //! refuse-free, matching every other canon pass.
 
+use flatppl_core::BuiltinId;
 use std::collections::HashSet;
 
 use flatppl_core::{CallHead, Idx, Module, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Symbol};
@@ -115,7 +116,7 @@ pub(crate) fn project_tuple(m: &Module, id: NodeId, promoted: &HashSet<Symbol>) 
     let CallHead::Builtin(sym) = c.head else {
         return None;
     };
-    if !matches!(m.resolve(sym), "get" | "get0") || c.args.len() != 2 {
+    if !matches!(sym, BuiltinId::Get | BuiltinId::Get0) || c.args.len() != 2 {
         return None;
     }
     let Node::Lit(Scalar::Int(index)) = m.node(c.args[1]) else {
@@ -123,7 +124,7 @@ pub(crate) fn project_tuple(m: &Module, id: NodeId, promoted: &HashSet<Symbol>) 
     };
     let container = authored_container(m, c.args[0], promoted);
     let tuple = expect_builtin(m, container, "tuple")?;
-    let base = i64::from(m.resolve(sym) == "get");
+    let base = i64::from(sym == BuiltinId::Get);
     usize::try_from(index - base)
         .ok()
         .and_then(|i| tuple.args.get(i))

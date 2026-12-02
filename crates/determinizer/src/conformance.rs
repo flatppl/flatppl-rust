@@ -1,4 +1,5 @@
 use crate::refuse::{NonConformKind, NonConformance};
+use flatppl_core::BuiltinId;
 use flatppl_core::{CallHead, Inputs, Module, Node, NodeId, Phase, Ref, RefNs, Type};
 use std::collections::HashSet;
 
@@ -336,7 +337,7 @@ fn check_integrals(
                     let points = [Some(c.args[1]), c.args.get(4).copied()];
                     let valid_point = |point| {
                         matches!(m.node(point), Node::Call(p)
-                            if matches!(p.head, CallHead::Builtin(h) if m.resolve(h) == flatppl_core::INTEGRATION_POINT))
+                            if matches!(p.head, CallHead::Builtin(BuiltinId::IntegrationPoint)))
                     };
                     if points[0] == points[1] || !points.into_iter().flatten().all(valid_point) {
                         bad.push(NonConformance {

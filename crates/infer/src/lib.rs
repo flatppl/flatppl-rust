@@ -57,6 +57,16 @@ pub fn builtin_catalogue() -> &'static Catalogue {
 /// domain is a scalar (`exp`, `log`, `logit`). Over an array variate such a
 /// name is no `pushfwd` map: the map is written `fn(name.(_))`. Array-domain
 /// names (`neg`, `inv`, `sum`) and distribution names are not.
+/// [`scalar_domain_function`] for the base builtin `op`.
+pub fn scalar_domain_function_of(op: flatppl_core::BuiltinId) -> bool {
+    use catalogue::{ParamSig, Sig};
+    matches!(
+        catalogue::builtin().base_of(op),
+        Some(Sig::Function { params, .. } | Sig::Structural { params, .. })
+            if matches!(params[..], [ParamSig::Scalar(_)])
+    )
+}
+
 pub fn scalar_domain_function(name: &str) -> bool {
     use catalogue::{ParamSig, Sig};
     matches!(
@@ -352,6 +362,38 @@ pub fn distribution_param_sets(name: &str) -> Option<Vec<ParamSet>> {
 /// `NonNegReals`. `None` for a non-scalar, structural or unknown support.
 pub fn distribution_scalar_support(name: &str) -> Option<ParamSet> {
     catalogue::builtin().distribution_scalar_support(name)
+}
+
+/// [`distribution_scalar_support`] for the catalogue row `id`.
+pub fn distribution_scalar_support_of(id: flatppl_core::CatalogueId) -> Option<ParamSet> {
+    catalogue::builtin().distribution_scalar_support_of(id)
+}
+
+/// [`distribution_param_names`] for the catalogue row `id`.
+pub fn distribution_param_names_of(id: flatppl_core::CatalogueId) -> Option<Vec<String>> {
+    catalogue::builtin().distribution_param_names_of(id)
+}
+
+/// [`distribution_param_ranks`] for the catalogue row `id`.
+pub fn distribution_param_ranks_of(id: flatppl_core::CatalogueId) -> Option<Vec<usize>> {
+    catalogue::builtin().distribution_param_ranks_of(id)
+}
+
+/// [`distribution_param_sets`] for the catalogue row `id`.
+pub fn distribution_param_sets_of(id: flatppl_core::CatalogueId) -> Option<Vec<ParamSet>> {
+    catalogue::builtin().distribution_param_sets_of(id)
+}
+
+/// [`constructor_param_names`] for the catalogue row `id`.
+pub fn constructor_param_names_of(id: flatppl_core::CatalogueId) -> Option<Vec<String>> {
+    use flatppl_core::{BuiltinId, CatalogueId};
+    distribution_param_names_of(id).or_else(|| match id {
+        CatalogueId::Base(BuiltinId::Dirac) => Some(vec!["value".to_string()]),
+        CatalogueId::Base(BuiltinId::Lebesgue | BuiltinId::Counting) => {
+            Some(vec!["support".to_string()])
+        }
+        _ => None,
+    })
 }
 
 /// The value set of every real result of base function `name`, when §07 states

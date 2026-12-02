@@ -1,7 +1,9 @@
 //! Log-densities shared by the formula frontend and the determinizer.
+use flatppl_core::BuiltinId;
 use flatppl_core::MemberId;
 use flatppl_core::Module;
-use flatppl_core::graph::{build_call, member_ref, special_functions_alias};
+use flatppl_core::graph;
+use flatppl_core::graph::{member_ref, special_functions_alias};
 use flatppl_core::id::{NodeId, Symbol};
 use flatppl_core::member::members::SpecialFunctions;
 use flatppl_core::node::{Call, CallHead, NamedArg, Node, Scalar};
@@ -26,41 +28,41 @@ pub fn exponentially_modified_normal_logpdf(
     sigma: NodeId,
     y: NodeId,
 ) -> NodeId {
-    let rate_sigma = build_call(m, "mul", &[rate, sigma]);
-    let center = build_call(m, "mul", &[rate_sigma, sigma]);
-    let dev = build_call(m, "sub", &[center, y]);
+    let rate_sigma = graph::call(m, BuiltinId::Mul, &[rate, sigma]);
+    let center = graph::call(m, BuiltinId::Mul, &[rate_sigma, sigma]);
+    let dev = graph::call(m, BuiltinId::Sub, &[center, y]);
     let sqrt2 = real(m, std::f64::consts::SQRT_2);
-    let width = build_call(m, "mul", &[sqrt2, sigma]);
-    let z = build_call(m, "divide", &[dev, width]);
+    let width = graph::call(m, BuiltinId::Mul, &[sqrt2, sigma]);
+    let z = graph::call(m, BuiltinId::Divide, &[dev, width]);
     let zero = real(m, 0.0);
-    let left = build_call(m, "lt", &[z, zero]);
-    let z_left = build_call(m, "ifelse", &[left, z, zero]);
-    let z_right = build_call(m, "ifelse", &[left, zero, z]);
+    let left = graph::call(m, BuiltinId::Lt, &[z, zero]);
+    let z_left = graph::call(m, BuiltinId::Ifelse, &[left, z, zero]);
+    let z_right = graph::call(m, BuiltinId::Ifelse, &[left, zero, z]);
     let alias = special_functions_alias(m);
 
     let half = real(m, 0.5);
-    let square = build_call(m, "mul", &[rate_sigma, rate_sigma]);
-    let shift = build_call(m, "mul", &[half, square]);
-    let decay = build_call(m, "mul", &[rate, y]);
-    let exponent = build_call(m, "sub", &[shift, decay]);
+    let square = graph::call(m, BuiltinId::Mul, &[rate_sigma, rate_sigma]);
+    let shift = graph::call(m, BuiltinId::Mul, &[half, square]);
+    let decay = graph::call(m, BuiltinId::Mul, &[rate, y]);
+    let exponent = graph::call(m, BuiltinId::Sub, &[shift, decay]);
     let erfc = special_function_call(m, alias, SpecialFunctions::Erfc, z_left);
-    let log_erfc = build_call(m, "log", &[erfc]);
-    let left_tail = build_call(m, "add", &[exponent, log_erfc]);
+    let log_erfc = graph::call(m, BuiltinId::Log, &[erfc]);
+    let left_tail = graph::call(m, BuiltinId::Add, &[exponent, log_erfc]);
 
-    let y2 = build_call(m, "mul", &[y, y]);
+    let y2 = graph::call(m, BuiltinId::Mul, &[y, y]);
     let two = real(m, 2.0);
-    let var = build_call(m, "mul", &[sigma, sigma]);
-    let twice_var = build_call(m, "mul", &[two, var]);
-    let gauss = build_call(m, "divide", &[y2, twice_var]);
+    let var = graph::call(m, BuiltinId::Mul, &[sigma, sigma]);
+    let twice_var = graph::call(m, BuiltinId::Mul, &[two, var]);
+    let gauss = graph::call(m, BuiltinId::Divide, &[y2, twice_var]);
     let erfcx = special_function_call(m, alias, SpecialFunctions::Erfcx, z_right);
-    let log_erfcx = build_call(m, "log", &[erfcx]);
-    let right_tail = build_call(m, "sub", &[log_erfcx, gauss]);
+    let log_erfcx = graph::call(m, BuiltinId::Log, &[erfcx]);
+    let right_tail = graph::call(m, BuiltinId::Sub, &[log_erfcx, gauss]);
 
-    let tail = build_call(m, "ifelse", &[left, left_tail, right_tail]);
-    let log_rate = build_call(m, "log", &[rate]);
-    let total = build_call(m, "add", &[log_rate, tail]);
+    let tail = graph::call(m, BuiltinId::Ifelse, &[left, left_tail, right_tail]);
+    let log_rate = graph::call(m, BuiltinId::Log, &[rate]);
+    let total = graph::call(m, BuiltinId::Add, &[log_rate, tail]);
     let ln2 = real(m, std::f64::consts::LN_2);
-    build_call(m, "sub", &[total, ln2])
+    graph::call(m, BuiltinId::Sub, &[total, ln2])
 }
 
 /// `alias.member(arg)` for a `special-functions` member.
