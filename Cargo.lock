@@ -877,6 +877,7 @@ dependencies = [
 name = "flatppl-determinizer"
 version = "0.1.0"
 dependencies = [
+ "flatppl-convert",
  "flatppl-core",
  "flatppl-flatpir",
  "flatppl-infer",
@@ -916,7 +917,6 @@ dependencies = [
  "flatppl-convert",
  "flatppl-core",
  "flatppl-data",
- "flatppl-determinizer",
  "flatppl-infer",
  "flatppl-syntax",
  "nalgebra",

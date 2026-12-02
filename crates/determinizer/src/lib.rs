@@ -45,7 +45,7 @@ pub use flatppl_model_analysis::{
 pub use flatppl_model_analysis::posterior::gaussian_block::update as gaussian_posterior_block;
 pub use flatppl_model_analysis::posterior::{conjugate_product, conjugate_update};
 pub use flatppl_optimise::{RulePolicy, RuleSelector};
-pub use marginal::{exponentially_modified_normal_logpdf, match_conjugate_marginal};
+pub use marginal::match_conjugate_marginal;
 pub use preparation::{
     prepare_likelihood, prepare_likelihood_with_options, prepare_likelihood_with_report,
 };
