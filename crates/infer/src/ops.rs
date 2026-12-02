@@ -1650,17 +1650,34 @@ fn scan_type(inf: &mut Inferencer<'_, '_>, args: &[ArgInfo]) -> RuleStep<Type> {
     };
     let mut items = vec![item];
     items.extend(parameters.iter().cloned());
-    scan_state_type(inf, function.0, init.clone(), items).map(inf, move |_, state| match state {
-        Type::Record(columns) => Type::Table {
+    scan_state_type(inf, function.0, init.clone(), items).map(inf, move |_, state| {
+        scan_history(state, len).unwrap_or(Type::Deferred)
+    })
+}
+
+/// The sequence of `len` accumulator states. A record state collects into a table,
+/// as broadcast collects records. A tuple state is a tuple of sequences, one per
+/// item, as broadcast returns a tuple-returning callable's results componentwise:
+/// a tuple may not sit inside an array (§03 "Tuples").
+fn scan_history(state: Type, len: Dim) -> Option<Type> {
+    match state {
+        Type::Record(columns) => Some(Type::Table {
             columns,
             nrows: len,
-        },
-        state @ (Type::Scalar(_) | Type::Array { .. }) => Type::Array {
+        }),
+        state @ (Type::Scalar(_) | Type::Array { .. }) => Some(Type::Array {
             shape: Box::new([len]),
             elem: Box::new(state),
-        },
-        _ => Type::Deferred,
-    })
+        }),
+        Type::Tuple(items) => Some(Type::Tuple(
+            items
+                .into_vec()
+                .into_iter()
+                .map(|item| scan_history(item, len))
+                .collect::<Option<_>>()?,
+        )),
+        _ => None,
+    }
 }
 
 fn scan_state_type(
@@ -1719,6 +1736,14 @@ fn scan_state_join(state: &Type, next: &Type) -> Option<Type> {
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some(Type::Record(fields.into()))
+        }
+        (Type::Tuple(items), Type::Tuple(other)) if items.len() == other.len() => {
+            let items = items
+                .iter()
+                .zip(other.iter())
+                .map(|(item, next)| scan_state_join(item, next))
+                .collect::<Option<Box<[_]>>>()?;
+            Some(Type::Tuple(items))
         }
         _ => None,
     }

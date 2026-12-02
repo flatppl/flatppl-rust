@@ -1,6 +1,7 @@
 //! Callable state is flattened into tensor leaves. A scan emits one while,
 //! with a fixed state type and an output buffer for each leaf.
 
+use flatppl_core::BuiltinId;
 use flatppl_core::Call;
 
 use super::batching::tensor;
@@ -262,6 +263,7 @@ impl Emitter<'_> {
         match self.type_of(id) {
             Some(Type::Array { elem, .. } | Type::TVector { elem, .. }) => Ok((**elem).clone()),
             Some(Type::Table { columns, .. }) => Ok(Type::Record(columns.clone())),
+            Some(ty @ Type::Tuple(_)) => Ok(history_item(ty).unwrap_or_else(|| ty.clone())),
             Some(ty) => Ok(ty.clone()),
             None => Err(EmitError::at(id, "sequence has no inferred type")),
         }
@@ -327,6 +329,13 @@ impl Emitter<'_> {
                     .collect::<Result<_, _>>()?;
                 return Ok(Components::from_parts(None, parts));
             }
+            if let Some(reduce) = self.sequence_call(resolved) {
+                let Node::Call(c) = self.m.node(resolved) else {
+                    unreachable!("a sequence call is a call")
+                };
+                let args = c.args.clone();
+                return self.lower_sequence(resolved, &args, reduce);
+            }
         }
         if let Some(
             Type::Record(fields)
@@ -369,6 +378,18 @@ impl Emitter<'_> {
         }
         let value = self.lower_node(id)?;
         Ok(Components::flat(None, vec![self.typed_axes(id, value)]))
+    }
+
+    /// `Some(reduce)` when `id` is a `scan` (`false`) or `reduce` (`true`) call.
+    fn sequence_call(&self, id: NodeId) -> Option<bool> {
+        match self.m.node(id) {
+            Node::Call(c) => match c.head {
+                CallHead::Builtin(BuiltinId::Scan) => Some(false),
+                CallHead::Builtin(BuiltinId::Reduce) => Some(true),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub(super) fn call_components(
@@ -467,10 +488,10 @@ impl Emitter<'_> {
         base: i64,
     ) -> Option<Result<Lowered, EmitError>> {
         let [container, selector] = <[NodeId; 2]>::try_from(args).ok()?;
+        let resolved = self.resolve_ref_one(container);
         if matches!(self.type_of(container), Some(Type::Tuple(_)))
-            && self
-                .columns
-                .contains_key(&(self.resolve_ref_one(container), "0".to_owned()))
+            && (self.columns.contains_key(&(resolved, "0".to_owned()))
+                || self.sequence_call(resolved).is_some())
         {
             let Node::Lit(Scalar::Int(index)) = self.m.node(selector) else {
                 return None;
@@ -767,6 +788,7 @@ impl Emitter<'_> {
             Some(Type::Deferred) if real_state(&state_type) => Some(&state_type),
             ty => ty,
         };
+        let tuple_output = matches!(output_type, Some(Type::Tuple(_)));
         let carry_types = match (output_type, &state.fields) {
             (Some(Type::Table { columns, .. } | Type::Record(columns)), Some(fields)) => {
                 let mut leaves = Vec::with_capacity(state.values.len());
@@ -777,6 +799,21 @@ impl Emitter<'_> {
                         .map(|(_, ty)| ty)
                         .ok_or_else(|| EmitError::at(id, "scan: unresolved state field"))?;
                     leaf_types(ty, &mut leaves);
+                }
+                if leaves.len() != state.values.len() {
+                    return Err(EmitError::at(id, "scan: step changes the state structure"));
+                }
+                leaves
+            }
+            (Some(Type::Tuple(items)), None) => {
+                let mut leaves = Vec::with_capacity(state.values.len());
+                for item in items.iter() {
+                    if reduce {
+                        state_leaf_types(item, &mut leaves);
+                    } else {
+                        history_leaf_types(item, &mut leaves)
+                            .ok_or_else(|| EmitError::at(id, "scan: unresolved state type"))?;
+                    }
                 }
                 if leaves.len() != state.values.len() {
                     return Err(EmitError::at(id, "scan: step changes the state structure"));
@@ -1165,6 +1202,11 @@ impl Emitter<'_> {
             for (&field, part) in fields.iter().zip(result.field_parts()) {
                 self.bind_field(id, self.m.resolve(field).to_owned(), part);
             }
+        } else if tuple_output {
+            // A tuple state is a tuple of sequences, read item by item.
+            for (index, part) in result.field_parts().into_iter().enumerate() {
+                self.bind_field(id, index.to_string(), part);
+            }
         } else {
             self.bind(id, buffers[0].clone());
         }
@@ -1434,6 +1476,52 @@ impl Emitter<'_> {
 }
 
 /// The tensor leaf types of `ty`, depth-first in declared field order.
+/// One step's item of a tuple of sequences: a tuple of each sequence's element
+/// (or row record). `None` when an item is no sequence.
+fn history_item(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Array { shape, elem } if shape.len() == 1 => Some((**elem).clone()),
+        Type::Array { shape, elem } => Some(Type::Array {
+            shape: shape[1..].into(),
+            elem: elem.clone(),
+        }),
+        Type::Table { columns, .. } => Some(Type::Record(columns.clone())),
+        Type::Tuple(items) => Some(Type::Tuple(
+            items.iter().map(history_item).collect::<Option<_>>()?,
+        )),
+        _ => None,
+    }
+}
+
+/// The carried leaf types of one accumulator item: a tuple item contributes its
+/// own items in order, a record its fields.
+fn state_leaf_types(ty: &Type, out: &mut Vec<Type>) {
+    match ty {
+        Type::Tuple(items) => items.iter().for_each(|item| state_leaf_types(item, out)),
+        ty => leaf_types(ty, out),
+    }
+}
+
+/// The carried leaf types of one item of a tuple of sequences: an array's cell, a
+/// table's row fields, or a nested tuple's items. `None` for any other history.
+fn history_leaf_types(ty: &Type, out: &mut Vec<Type>) -> Option<()> {
+    match ty {
+        Type::Array { shape, elem } if shape.len() == 1 => out.push((**elem).clone()),
+        Type::Array { shape, elem } => out.push(Type::Array {
+            shape: shape[1..].into(),
+            elem: elem.clone(),
+        }),
+        Type::Table { columns, .. } => leaf_types(&Type::Record(columns.clone()), out),
+        Type::Tuple(items) => {
+            for item in items.iter() {
+                history_leaf_types(item, out)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
 pub(super) fn leaf_types(ty: &Type, out: &mut Vec<Type>) {
     match ty {
         Type::Record(fields) => {
