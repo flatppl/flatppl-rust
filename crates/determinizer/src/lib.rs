@@ -15,6 +15,7 @@ mod jointchain;
 mod kernel;
 mod log_mass;
 mod marginal;
+mod pathwise;
 mod preparation;
 mod primitives;
 mod query_analysis;
@@ -41,6 +42,7 @@ pub use flatppl_model_analysis::{
     ReductionReport, prepare_fixed_likelihood, prepare_fixed_likelihood_for_precision,
     sufficient_statistics, sufficient_statistics_for_target, sufficient_statistics_with_report,
 };
+pub use pathwise::pathwise_transport;
 
 pub use flatppl_model_analysis::posterior::gaussian_block::update as gaussian_posterior_block;
 pub use flatppl_model_analysis::posterior::{conjugate_product, conjugate_update};
