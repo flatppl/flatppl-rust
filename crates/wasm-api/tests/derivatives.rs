@@ -136,21 +136,22 @@ fn diagnostics_point_to_the_responsible_original_call() {
 
 #[test]
 fn specialized_import_errors_retain_the_original_call_location() {
-    let source = "m=load_module(\"library\")\ngood=m.good(3.0)\nbad=m.bad(3.0)\n";
-    let response: Value = serde_json::from_str(
-        &expand_derivatives_str(
-            &json!({
-                "source":source,"path":"main.flatppl",
-                "sources":{"library":"good(x)=gradient(x*x,x).x\nbad(x)=gradient(mod(x,2.0),x).x\n"}
-            })
-            .to_string(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(response["error"]["path"], "main.flatppl", "{response}");
-    let start = response["error"]["loc"]["start"].as_u64().unwrap() as usize;
-    assert!(start >= source.find("bad=").unwrap(), "{response}");
+    for padding in [
+        "",
+        "a=1.5\na0=2.0\na1=2.0\na2=2.0\nfine=gradient(a*a,a).a\n",
+    ] {
+        let source =
+            format!("m=load_module(\"library\")\n{padding}good=m.good(3.0)\nbad=m.bad(3.0)\n");
+        let request = json!({
+            "source":source,"path":"main.flatppl",
+            "sources":{"library":"good(x)=gradient(x*x,x).x\nbad(x)=gradient(mod(x,2.0),x).x\n"}
+        });
+        let response: Value =
+            serde_json::from_str(&expand_derivatives_str(&request.to_string()).unwrap()).unwrap();
+        assert_eq!(response["error"]["path"], "main.flatppl", "{response}");
+        let start = response["error"]["loc"]["start"].as_u64().unwrap() as usize;
+        assert!(start >= source.find("bad=").unwrap(), "{response}");
+    }
 }
 
 fn assert_true(response: &Value, path: &str, sources: Value, edges: Value) {
@@ -171,7 +172,10 @@ fn assert_true(response: &Value, path: &str, sources: Value, edges: Value) {
     let output = flatppl_stablehlo::emit(
         &lowered,
         flatppl_stablehlo::Mode::LogDensity,
-        &Default::default(),
+        &flatppl_stablehlo::EmitOptions {
+            dtype: flatppl_stablehlo::Dtype::F64,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert!(
@@ -200,5 +204,25 @@ fn a_density_product_does_not_condition_another_draw_product() {
     let response = expand(
         json!({"source":"mu=3.0\nsigma=2.0\ny~Normal(mu,sigma)\na=gradient(y,mu)\nb=gradient(logdensityof(lawof(y),5.0),mu)\noutputs=land(iszero(a.mu-1.0),iszero(b.mu-0.5))\n"}),
     );
+    assert_true(&response, "model.flatppl", json!({}), json!({}));
+}
+
+#[test]
+fn a_hierarchical_posterior_uses_ordinary_density_lowering() {
+    let response = expand(json!({"source":concat!(
+        "sigma_sq~InverseGamma(5,5)\nsigma=sqrt(sigma_sq)\n",
+        "alpha~Normal(0,sigma*3)\nbeta~Normal(0,sigma*3)\n",
+        "prior=lawof((alpha=alpha,beta=beta,sigma=sigma))\n",
+        "x=[1.1,1.5,1.3,1.4]\ndata=[3.2,4.1,3.4,3.9]\n",
+        "y~Normal.(alpha .+ beta .* x,sigma)\n",
+        "K=kernelof((y=y),alpha,beta,sigma)\n",
+        "posterior=bayesupdate(likelihoodof(K,(y=data)),prior)\n",
+        "q=[0.55,2.34,0.0]\npoint=(alpha=q[1],beta=q[2],sigma=exp(q[3]))\n",
+        "lp=logdensityof(posterior,point)+q[3]\ng=gradient(lp,q).q\n",
+        "residual=data .- 0.55 .- 2.34 .* x\n",
+        "outputs=land(abs(g[1]-(sum(residual)-0.55/9))<1e-10,",
+        "land(abs(g[2]-(sum(residual.*x)-2.34/9))<1e-10,",
+        "abs(g[3]-(-6+sum(residual.*residual)+(0.55^2+2.34^2)/9))<1e-10))\n"
+    )}));
     assert_true(&response, "model.flatppl", json!({}), json!({}));
 }

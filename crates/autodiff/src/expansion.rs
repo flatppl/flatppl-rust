@@ -58,6 +58,8 @@ pub fn expand_graph_requests(
         .collect();
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
+    let actuals = callable_actuals(&mut work);
+    let called_scopes = actuals.keys().copied().collect();
     for (_, binding) in work.bindings() {
         collect(
             &work,
@@ -65,10 +67,9 @@ pub fn expand_graph_requests(
             &[],
             &mut seen,
             &mut candidates,
-            &HashSet::new(),
+            &called_scopes,
         );
     }
-    let actuals = callable_actuals(&mut work);
     let requests = bind_requests(&mut work, candidates, "request", &actuals);
     let mut roots: Vec<_> = requests.iter().map(|(_, name, _)| *name).collect();
     if let Some(inputs) = module
@@ -78,7 +79,7 @@ pub fn expand_graph_requests(
         roots.push(inputs);
     }
     let empty_bundle = flatppl_infer::ModuleBundle::new();
-    flatppl_determinizer::isolate_query_draws(&mut work);
+    flatppl_determinizer::isolate_query_draws(&mut work, &roots);
     let prepared = flatppl_determinizer::prepare_graph_requests(
         &work,
         &empty_bundle,
@@ -326,6 +327,11 @@ fn callable_actuals(module: &mut Module) -> HashMap<NodeId, Vec<NodeId>> {
         let keyword = matches!(inputs, flatppl_core::Inputs::Auto);
         if let Some(values) =
             flatppl_core::calling::bind_call_args(module, &names, &call.args, &call.named, keyword)
+            && values.iter().all(|&value| {
+                module
+                    .type_of(value)
+                    .is_some_and(|ty| ty.is_concrete_value() || matches!(ty, Type::RngState))
+            })
         {
             actuals.insert(callee, values);
         }
@@ -370,14 +376,15 @@ fn collect(
         )
     );
     let concrete = module.type_of(node).is_some_and(Type::is_concrete_value);
+    let instantiated = !scopes.is_empty() && scopes.iter().all(|scope| calls.contains(scope));
     let set = matches!(
         call.head.builtin(),
         Some(BuiltinId::TangentSet | BuiltinId::CotangentSet)
     );
-    if (product && (concrete || scopes.is_empty()))
+    if (product && (concrete || scopes.is_empty() || instantiated))
         || (wrapper
-            && (concrete || set || scopes.is_empty())
-            && (!untyped(module, node) || scopes.is_empty()))
+            && (concrete || set || scopes.is_empty() || instantiated)
+            && (!untyped(module, node) || scopes.is_empty() || instantiated))
     {
         output.push((node, scopes.to_vec()));
         return;
