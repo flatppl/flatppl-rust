@@ -264,6 +264,9 @@ fn array_scan(module: &mut Module, inputs: &HashSet<BindingId>, node: NodeId) ->
     if length == 0 || length > MAX_ARRAY_SCAN_STEPS {
         return None;
     }
+    if crate::companion_scan::operands(module, inputs, node).is_some() {
+        return None;
+    }
     let scan = FixedScan::read(module, inputs, node, length, elem.as_ref().clone())?;
     let output = module.type_of(node)?.clone();
     let mut staged = module.clone();
