@@ -43,7 +43,9 @@ pub use flatppl_model_analysis::{
     ReductionReport, prepare_fixed_likelihood, prepare_fixed_likelihood_for_precision,
     sufficient_statistics, sufficient_statistics_for_target, sufficient_statistics_with_report,
 };
+pub use graph_calls::specialize as specialize_graph_calls;
 pub use pathwise::pathwise_transport;
+pub use sample::isolate_query_draws;
 
 pub use flatppl_model_analysis::posterior::gaussian_block::update as gaussian_posterior_block;
 pub use flatppl_model_analysis::posterior::{conjugate_product, conjugate_update};

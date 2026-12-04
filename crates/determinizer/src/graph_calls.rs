@@ -7,7 +7,8 @@ use flatppl_core::{BuiltinId, CallHead, Idx, Inputs, Module, Node, NodeId, RefNs
 
 use crate::kernel::{any_graph_request, bind_call_args, resolve_reified};
 
-pub(crate) fn specialize(module: &mut Module) {
+/// Specialize generic derivative-bearing calls at their concrete input types.
+pub fn specialize(module: &mut Module) {
     let bindings: Vec<_> = module.bindings().map(|(id, b)| (id, b.rhs)).collect();
     let mut memo = HashMap::new();
     for (binding, root) in bindings {

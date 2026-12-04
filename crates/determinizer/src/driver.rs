@@ -278,8 +278,12 @@ fn determinize_inner(
         crate::stdfn::lower_std_module_functions(&mut work, options)?;
     }
     crate::canon::normalize_call_wrappers(&mut work);
-    if let Err(error) = crate::free_draw::refuse_measure_roots(&work, roots)
-        .and_then(|()| crate::free_draw::refuse_free_draws(&work, roots))
+    if let Err(error) = (if graph_requests {
+        Ok(())
+    } else {
+        crate::free_draw::refuse_measure_roots(&work, roots)
+    })
+    .and_then(|()| crate::free_draw::refuse_free_draws(&work, roots))
     {
         if let Some(observer) = observer.as_mut() {
             let _ = flatppl_infer::infer(&mut work);
