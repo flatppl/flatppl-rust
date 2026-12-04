@@ -310,6 +310,23 @@ fn read_user_call(module: &mut Module, items: &[Sexpr]) -> Result<NodeId> {
 }
 
 fn read_builtin_call(module: &mut Module, op: &str, rest: &[Sexpr]) -> Result<NodeId> {
+    if matches!(op, "jvp" | "vjp") {
+        if rest.len() != 4 || rest[2].as_atom() != Some("%specinputs") {
+            return Err(err_slice(
+                rest,
+                format!("`{op}` takes <value> <direction> %specinputs <input-list>"),
+            ));
+        }
+        let args = [read_expr(module, &rest[0])?, read_expr(module, &rest[1])?];
+        let entries = parse_input_entries(module, &rest[3])?;
+        let head = CallHead::bare(module, op);
+        return Ok(module.alloc(Node::Call(Call {
+            head,
+            args: Box::new(args),
+            named: Box::new([]),
+            inputs: Some(Inputs::Spec(entries)),
+        })));
+    }
     if op == "functionof" || op == "kernelof" {
         return read_reification(module, op, rest);
     }
@@ -699,6 +716,20 @@ fn read_type_list(module: &mut Module, items: &[Sexpr]) -> Result<Type> {
             Ok(Type::Tuple(elems.into()))
         }
         "%table" => read_table_type(module, items),
+        "%tangent" | "%cotangent" => {
+            if items.len() != 2 {
+                return Err(err_slice(
+                    items,
+                    "a derivative type takes one component type",
+                ));
+            }
+            let inner = Box::new(read_type_required(module, &items[1])?);
+            Ok(if head == "%tangent" {
+                Type::Tangent(inner)
+            } else {
+                Type::Cotangent(inner)
+            })
+        }
         "%measure" => {
             if items.len() != 3 {
                 return Err(err_slice(
