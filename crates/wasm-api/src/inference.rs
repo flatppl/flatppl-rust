@@ -197,12 +197,14 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     )
     .map_err(|error| fail(error.reason))?;
     let mut seen = HashSet::new();
+    let mut has_sample = false;
     for (_, binding) in forward.bindings() {
         let mut pending = vec![binding.rhs];
         while let Some(node) = pending.pop() {
             if !seen.insert(node) {
                 continue;
             }
+            has_sample |= graph::expect_call(&forward, node, BuiltinId::BuiltinSample).is_some();
             if graph::expect_call(&forward, node, BuiltinId::External).is_some()
                 || (graph::expect_call(&forward, node, BuiltinId::Elementof).is_some()
                     && forward.resolve(binding.name) != "q")
@@ -216,28 +218,20 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
             forward.for_each_child(node, |child| pending.push(child));
         }
     }
-    let mut derived = forward;
+    let mut derived = if has_sample {
+        // The graph VJP transports an explicit sample through its original RNG state.
+        pathwise_gradient(forward)
+    } else {
+        // The joint transform exposes the same lifted callbacks to the score and its pullback.
+        flatppl_autodiff::gradient(&forward, &["q"])
+    }
+    .map_err(|error| fail(error.to_string()))?;
     let output = derived
         .binding_by_name(derived.symbol("outputs").unwrap())
         .unwrap();
-    let value = derived.binding(output).rhs;
-    let q = derived.symbol("q").unwrap();
-    let one = derived.alloc(Node::Lit(Scalar::Real(1.0)));
-    let product = derived.alloc(Node::Call(Call {
-        head: CallHead::Builtin(BuiltinId::Vjp),
-        args: Box::new([value, one]),
-        named: Box::new([]),
-        inputs: Some(Inputs::Spec(Box::new([(
-            q,
-            Ref {
-                ns: RefNs::SelfMod,
-                name: q,
-            },
-        )]))),
-    }));
-    let product = graph::call(&mut derived, BuiltinId::Untangent, &[product]);
-    let field = derived.alloc(Node::Lit(Scalar::Str("q".into())));
-    let gradient = graph::call(&mut derived, BuiltinId::Get, &[product, field]);
+    let result =
+        graph::expect_call(&derived, derived.binding(output).rhs, BuiltinId::Tuple).unwrap();
+    let (value, gradient) = (result.args[0], result.args[1]);
     let point = derived.alloc(Node::Ref(Ref {
         ns: RefNs::SelfMod,
         name: derived.symbol("point").unwrap(),
@@ -256,8 +250,6 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     }));
     derived.set_binding_rhs(output, result);
     let _ = flatppl_infer::infer(&mut derived);
-    let derived = flatppl_autodiff::lower_graph_requests(&derived)
-        .map_err(|error| fail(error.to_string()))?;
     let mut derived = flatppl_determinizer::determinize_with_options(
         &derived,
         &flatppl_infer::ModuleBundle::new(),
@@ -310,6 +302,34 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         },
         domain,
     })
+}
+
+fn pathwise_gradient(mut module: Module) -> Result<Module, flatppl_autodiff::Error> {
+    let output = module
+        .binding_by_name(module.symbol("outputs").unwrap())
+        .unwrap();
+    let value = module.binding(output).rhs;
+    let q = module.symbol("q").unwrap();
+    let one = module.alloc(Node::Lit(Scalar::Real(1.0)));
+    let vjp = module.alloc(Node::Call(Call {
+        head: CallHead::Builtin(BuiltinId::Vjp),
+        args: Box::new([value, one]),
+        named: Box::new([]),
+        inputs: Some(Inputs::Spec(Box::new([(
+            q,
+            Ref {
+                ns: RefNs::SelfMod,
+                name: q,
+            },
+        )]))),
+    }));
+    let tangent = graph::call(&mut module, BuiltinId::Untangent, &[vjp]);
+    let field = module.alloc(Node::Lit(Scalar::Str("q".into())));
+    let gradient = graph::call(&mut module, BuiltinId::Get, &[tangent, field]);
+    let pair = graph::call(&mut module, BuiltinId::Tuple, &[value, gradient]);
+    module.set_binding_rhs(output, pair);
+    let _ = flatppl_infer::infer(&mut module);
+    flatppl_autodiff::lower_graph_requests(&module)
 }
 
 fn coordinate_domain(
