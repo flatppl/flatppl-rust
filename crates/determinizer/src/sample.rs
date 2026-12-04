@@ -78,7 +78,7 @@ pub(crate) fn lower_rand(
             .ok_or_else(|| refuse(rand_node, m, "rand expects 2 args (measure, rng)"))?;
         (args[0], args[1])
     };
-    let measure = instantiate_declared_draws(m, measure, bid);
+    let measure = instantiate_declared_draws(m, measure, bid, None);
     let (value, rng_out) = lower_closed_measure_sample(m, measure, rng)?;
     let result = if preserve_tuple || rand_result_is_destructured(m, bid, rand_node) {
         // Full spec §07 (value, new_rstate) contract: retain both slots for
@@ -97,7 +97,12 @@ pub(crate) fn lower_rand(
 /// Copy an affected draw cone under private names so lowering this query cannot
 /// replace the values read by an earlier sampled output. Unpinned graphs keep
 /// their existing bindings and lowering path.
-fn instantiate_declared_draws(m: &mut Module, measure: NodeId, query: BindingId) -> NodeId {
+fn instantiate_declared_draws(
+    m: &mut Module,
+    measure: NodeId,
+    query: BindingId,
+    protected: Option<&std::collections::HashSet<NodeId>>,
+) -> NodeId {
     let mut pending = vec![measure];
     let mut seen = std::collections::HashSet::new();
     let mut seen_bindings = std::collections::HashSet::new();
@@ -123,7 +128,9 @@ fn instantiate_declared_draws(m: &mut Module, measure: NodeId, query: BindingId)
         }
         m.for_each_child(node, |child| pending.push(child));
     }
-    if !pinned || draws.is_empty() {
+    let shared =
+        protected.is_some_and(|protected| draws.iter().any(|(_, rhs)| protected.contains(rhs)));
+    if (!shared && !pinned) || draws.is_empty() {
         return measure;
     }
 
@@ -178,6 +185,78 @@ fn instantiate_declared_draws(m: &mut Module, measure: NodeId, query: BindingId)
     // once this query lowers.
     let _ = flatppl_infer::infer(m);
     measure
+}
+
+/// Each density or sampling query consumes its own declared law. Its explicit
+/// point must not replace a realization read by a different source product.
+pub fn isolate_query_draws(m: &mut Module, roots: &[Symbol]) {
+    crate::canon::normalize_call_wrappers(m);
+    let mut pending: Vec<_> = roots
+        .iter()
+        .filter_map(|&name| m.binding_by_name(name).map(|id| m.binding(id).rhs))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut protected = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) || is_query(m, node) {
+            continue;
+        }
+        if draw_argument(m, node).is_some() {
+            protected.insert(node);
+        }
+        if let Node::Ref(Ref {
+            ns: RefNs::SelfMod,
+            name,
+        }) = m.node(node)
+            && let Some(binding) = m.binding_by_name(*name)
+        {
+            pending.push(m.binding(binding).rhs);
+        }
+        m.for_each_child(node, |child| pending.push(child));
+    }
+    if protected.is_empty() {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut queries = Vec::new();
+    for (binding, value) in m.bindings() {
+        let mut pending = vec![value.rhs];
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            if is_query(m, node) {
+                queries.push((binding, node));
+            }
+            m.for_each_child(node, |child| pending.push(child));
+        }
+    }
+    let mut replacements = std::collections::HashMap::new();
+    for (binding, node) in queries {
+        let Node::Call(mut call) = m.node(node).clone() else {
+            unreachable!()
+        };
+        let Some(&measure) = call.args.first() else {
+            continue;
+        };
+        let isolated = instantiate_declared_draws(m, measure, binding, Some(&protected));
+        if measure != isolated {
+            call.args[0] = isolated;
+            replacements.insert(node, m.alloc(Node::Call(call)));
+        }
+    }
+    if replacements.is_empty() {
+        return;
+    }
+    let bindings: Vec<_> = m.bindings().map(|(id, b)| (id, b.rhs)).collect();
+    for (binding, root) in bindings {
+        let value = crate::driver::map_tree(m, root, &mut |_, id| replacements.get(&id).copied());
+        m.set_binding_rhs(binding, value);
+    }
+}
+
+fn is_query(m: &Module, node: NodeId) -> bool {
+    matches!(m.node(node),Node::Call(call) if matches!(call.head.builtin(),Some(BuiltinId::Logdensityof | BuiltinId::Densityof | BuiltinId::Rand)))
 }
 
 /// An explicit query is a concrete value, before or after its own lowering.

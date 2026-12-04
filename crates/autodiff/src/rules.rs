@@ -1,6 +1,8 @@
 use flatppl_core::BuiltinId;
 use flatppl_core::graph;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use egglog::ast::Literal;
 use egglog::{CommandOutput, EGraph, Term, TermDag, TermId};
@@ -12,7 +14,14 @@ use crate::{Emitter, Error, Step, affine_scan, contract, math, real, record, ten
 
 pub(super) type RuleKey<'a> = (&'static str, &'a str, usize, usize);
 
-pub(super) struct Rules<'a>(HashMap<RuleKey<'a>, Template>);
+pub(super) struct Rules<'a>(HashMap<RuleKey<'a>, Rc<Template>>);
+
+type OwnedRuleKey = (&'static str, String, usize, usize);
+
+thread_local! {
+    // Templates depend only on the built-in rule and argument slot, across models.
+    static TEMPLATES: RefCell<HashMap<OwnedRuleKey, Rc<Template>>> = RefCell::default();
+}
 
 /// Two templates can use the same coefficient for different directions.
 #[derive(Eq, PartialEq, Hash)]
@@ -156,11 +165,34 @@ pub(super) fn catalog() -> Result<Vec<crate::RuleKey>, Error> {
 
 impl<'a> Rules<'a> {
     pub(super) fn load(keys: BTreeSet<RuleKey<'a>>) -> Result<Self, Error> {
-        if keys.is_empty() {
-            return Ok(Self(HashMap::new()));
-        }
+        TEMPLATES.with_borrow_mut(|cache| {
+            let mut rules = HashMap::new();
+            let mut missing = BTreeSet::new();
+            for key @ (catalog, op, arity, slot) in keys {
+                if let Some(template) = cache.get(&(catalog, op.to_owned(), arity, slot)) {
+                    rules.insert(key, Rc::clone(template));
+                } else {
+                    missing.insert(key);
+                }
+            }
+            if !missing.is_empty() {
+                for (key @ (catalog, op, arity, slot), template) in
+                    missing.iter().copied().zip(Self::compile(&missing)?)
+                {
+                    let template = Rc::new(template);
+                    if !template.is_missing() {
+                        cache.insert((catalog, op.to_owned(), arity, slot), Rc::clone(&template));
+                    }
+                    rules.insert(key, template);
+                }
+            }
+            Ok(Self(rules))
+        })
+    }
+
+    fn compile(keys: &BTreeSet<RuleKey<'a>>) -> Result<Vec<Template>, Error> {
         let mut program = PROGRAM.to_owned();
-        for (catalog, op, arity, slot) in &keys {
+        for (catalog, op, arity, slot) in keys {
             program.push_str(&format!("({catalog} {op:?} {arity} {slot})\n"));
         }
         if keys.iter().any(|(_, op, _, _)| {
@@ -172,7 +204,7 @@ impl<'a> Rules<'a> {
         } else {
             program.push_str("(run pullbacks 4)\n");
         }
-        for (catalog, op, arity, slot) in &keys {
+        for (catalog, op, arity, slot) in keys {
             program.push_str(&format!("(extract ({catalog} {op:?} {arity} {slot}))\n"));
         }
         let outputs = EGraph::default()
@@ -191,19 +223,20 @@ impl<'a> Rules<'a> {
                 "egglog returned an incomplete pullback table",
             ));
         }
-        Ok(Self(keys.into_iter().zip(templates).collect()))
+        Ok(templates)
     }
 
     pub(super) fn get(&self, key: RuleKey<'a>) -> Option<&Template> {
         let template = self.0.get(&key)?;
-        match template.dag.get(template.root) {
-            Term::App(head, _) if head == "Missing" => None,
-            _ => Some(template),
-        }
+        (!template.is_missing()).then_some(template.as_ref())
     }
 }
 
 impl Template {
+    fn is_missing(&self) -> bool {
+        matches!(self.dag.get(self.root), Term::App(head, _) if head == "Missing")
+    }
+
     pub(super) fn instantiate(
         &self,
         emitter: &mut Emitter,

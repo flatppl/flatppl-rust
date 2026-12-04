@@ -73,7 +73,10 @@ fn factor_body(module: &mut Module, body: NodeId) -> Option<NodeId> {
     let mut order = Vec::new();
     uses.insert(body, 1usize);
     let (size, _) = visit(module, body, &mut uses, &mut costs, &mut order)?;
-    if size <= EXPANDED_BODY_LIMIT {
+    let shared_draw = uses
+        .iter()
+        .any(|(&node, &count)| count > 1 && crate::graph::draw_argument(module, node).is_some());
+    if size <= EXPANDED_BODY_LIMIT && !shared_draw {
         return None;
     }
     let mut terms = HashMap::new();
@@ -97,7 +100,11 @@ fn factor_body(module: &mut Module, body: NodeId) -> Option<NodeId> {
             .map(|child| depths[child])
             .max()
             .unwrap_or(0);
-        if uses[&node] > 1 && size >= MIN_SHARED_EXPRESSION_SIZE && !free_axis {
+        if uses[&node] > 1
+            && (size >= MIN_SHARED_EXPRESSION_SIZE
+                || crate::graph::draw_argument(module, node).is_some())
+            && !free_axis
+        {
             let name = module.intern(&format!("_ad_shared_value_{}_", module.node_count()));
             let reference = Ref {
                 ns: RefNs::Local,

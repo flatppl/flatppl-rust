@@ -265,6 +265,8 @@ pub const BUILTINS: &[&str] = &[
     "row_gram",
     "rowstack",
     "scan",
+    "scatter",
+    "scatter0",
     "selectbins",
     "self",
     "self_outer",

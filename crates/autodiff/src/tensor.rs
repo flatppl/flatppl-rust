@@ -312,9 +312,61 @@ fn constant(module: &mut Module, op: BuiltinId) -> NodeId {
 }
 
 pub(super) fn broadcast(module: &mut Module, op: BuiltinId, args: &[NodeId]) -> NodeId {
+    if let (BuiltinId::Mul, [left, right]) = (op, args) {
+        for (&unit, &value) in [(left, right), (right, left)] {
+            let (resolved, _) = graph::resolve_ref(module, value);
+            if let Some(shape) = real_shape(module, resolved)
+                && multiplicative_unit(module, unit, shape)
+            {
+                return value;
+            }
+        }
+    }
     let head = constant(module, op);
     let args: Vec<_> = std::iter::once(head).chain(args.iter().copied()).collect();
     graph::call(module, BuiltinId::Broadcast, &args)
+}
+
+fn multiplicative_unit(module: &Module, unit: NodeId, shape: &[Dim]) -> bool {
+    // A reference may be a promoted host input, regardless of its original RHS.
+    let one = |node| {
+        matches!(
+            module.node(node),
+            Node::Lit(Scalar::Real(1.0) | Scalar::Int(1))
+        )
+    };
+    if one(unit) {
+        return true;
+    }
+    if shape.is_empty() {
+        return false;
+    }
+    let Some(fill) = graph::expect_call(module, unit, BuiltinId::Fill) else {
+        return false;
+    };
+    let [value, size] = *fill.args else {
+        return false;
+    };
+    if !one(value) || !fill.named.is_empty() || fill.inputs.is_some() {
+        return false;
+    }
+    let dimension = |node, dim: Dim| {
+        matches!((module.node(node), dim),
+        (Node::Lit(Scalar::Int(n)), Dim::Static(size)) if *n == i64::from(size))
+    };
+    if let [dim] = shape
+        && dimension(size, *dim)
+    {
+        return true;
+    }
+    graph::expect_call(module, size, BuiltinId::Vector).is_some_and(|sizes| {
+        sizes.args.len() == shape.len()
+            && sizes
+                .args
+                .iter()
+                .zip(shape)
+                .all(|(&node, &dim)| dimension(node, dim))
+    })
 }
 
 pub(super) fn fill_like(emitter: &mut Emitter, value: NodeId, primal: NodeId) -> Option<NodeId> {

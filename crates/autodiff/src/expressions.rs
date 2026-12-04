@@ -282,6 +282,10 @@ fn sites(module: &Module) -> Vec<(NodeId, Option<NodeId>)> {
 /// Replace the graph requests in an inferred module with ordinary FlatPPL expressions.
 /// The module can contain arbitrary bindings; its query signature is preserved.
 pub fn lower_graph_requests(module: &Module) -> Result<Module, Error> {
+    lower_requests(module, false)
+}
+
+pub(super) fn lower_requests(module: &Module, preserve_draws: bool) -> Result<Module, Error> {
     if !has_graph_requests(module) {
         return Ok(module.clone());
     }
@@ -413,11 +417,26 @@ pub fn lower_graph_requests(module: &Module) -> Result<Module, Error> {
     for (group, (plan, roots)) in groups.iter().zip(plans) {
         group.emit(&mut emitter, &plan, &roots, &rules, &mut replacements)?;
     }
-    replacements.extend(
-        transforms
-            .into_iter()
-            .map(|(draw, (transport, _))| (draw, transport)),
-    );
+    let mut realizations = HashMap::new();
+    if preserve_draws {
+        for (_, binding) in emitter.module.bindings() {
+            realizations.entry(binding.rhs).or_insert(binding.name);
+        }
+    }
+    for (draw, (transport, reference)) in transforms {
+        if preserve_draws {
+            let fixed = pathwise::source_reference(
+                &mut emitter.module,
+                draw,
+                transport,
+                realizations.get(&draw).copied(),
+            )?;
+            replacements.insert(reference, fixed);
+            replacements.insert(transport, draw);
+        } else {
+            replacements.insert(draw, transport);
+        }
+    }
     graft(&mut emitter.module, &replacements)?;
     emitter.drop_unread_folds();
     Ok(emitter.module)
@@ -557,7 +576,10 @@ impl Group {
 }
 
 /// Apply all substitutions once, including directions which are themselves products.
-fn graft(module: &mut Module, replacements: &HashMap<NodeId, NodeId>) -> Result<(), Error> {
+pub(super) fn graft(
+    module: &mut Module,
+    replacements: &HashMap<NodeId, NodeId>,
+) -> Result<(), Error> {
     let bindings: Vec<_> = module.bindings().map(|(id, b)| (id, b.rhs)).collect();
     let mut rewritten = HashMap::new();
     let mut pending = HashSet::new();
@@ -579,6 +601,13 @@ fn graft(module: &mut Module, replacements: &HashMap<NodeId, NodeId>) -> Result<
                         graph::rebuild_with_children(module, node, &children)
                     }
                 };
+                let result = if result != node
+                    && let Node::Call(call) = module.node(result)
+                    && matches!(call.head.builtin(),Some(BuiltinId::Get | BuiltinId::Get0))
+                    && call.args.first().is_some_and(|&subject| matches!(module.node(subject),Node::Call(value) if matches!(value.head.builtin(),Some(BuiltinId::Record | BuiltinId::Tuple))))
+                {
+                    flatppl_determinizer::projected_child(module,result,&HashSet::new()).unwrap_or(result)
+                } else {result};
                 if let Some(ty) = module.type_of(node).cloned() {
                     module.set_type(result, ty.erase_tangent());
                 }

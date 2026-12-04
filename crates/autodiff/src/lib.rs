@@ -12,6 +12,7 @@ mod beta_shape;
 mod callbacks;
 mod contract;
 mod cumulative;
+mod expansion;
 mod expressions;
 mod fixed_scan;
 mod gamma_shape;
@@ -35,6 +36,7 @@ mod transforms;
 mod tuple;
 mod vector_scan;
 
+pub use expansion::expand_graph_requests;
 pub use expressions::{has_graph_requests, lower_graph_requests};
 
 use flatppl_core::CatalogueId;

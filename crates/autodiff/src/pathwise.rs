@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use flatppl_core::{BuiltinId, Module, Node, NodeId};
+use flatppl_core::graph;
+use flatppl_core::{BuiltinId, ConstRef, DistId, Module, Node, NodeId, Scalar};
 
 use crate::{Boundary, Error, Key};
 
@@ -117,6 +118,94 @@ fn value_children(node: &Node) -> Vec<NodeId> {
         ) => Vec::new(),
         _ => node.children(),
     }
+}
+
+pub(super) fn source_reference(
+    module: &mut Module,
+    draw: NodeId,
+    transport: NodeId,
+    realization: Option<flatppl_core::Symbol>,
+) -> Result<NodeId, Error> {
+    let sampled = matches!(module.node(draw), Node::Call(call) if call.head.builtin() == Some(BuiltinId::BuiltinSample));
+    let draw = realization.map_or(draw, |name| {
+        module.alloc(Node::Ref(flatppl_core::Ref {
+            ns: flatppl_core::RefNs::SelfMod,
+            name,
+        }))
+    });
+    let value = if sampled {
+        let zero = module.alloc(Node::Lit(Scalar::Int(0)));
+        graph::call(module, BuiltinId::Get0, &[draw, zero])
+    } else {
+        draw
+    };
+    let transport = if sampled {
+        graph::expect_call(module, transport, BuiltinId::Tuple)
+            .and_then(|call| call.args.first())
+            .copied()
+            .ok_or_else(|| {
+                Error::new(
+                    Some(draw),
+                    "sample transport must retain its value and state",
+                )
+            })?
+    } else {
+        transport
+    };
+    let Node::Call(call) = module.node(transport).clone() else {
+        return Err(Error::new(
+            Some(draw),
+            "expected a canonical draw transport",
+        ));
+    };
+    let [kernel, parameters, _] = *call.args else {
+        return Err(Error::new(
+            Some(draw),
+            "expected a canonical draw transport",
+        ));
+    };
+    if matches!(
+        module.const_ref(kernel),
+        Some(ConstRef::Builtin(BuiltinId::Dist(
+            DistId::Normal | DistId::LogNormal
+        )))
+    ) {
+        let fields =
+            graph::expect_call(module, parameters, BuiltinId::Record).ok_or_else(|| {
+                Error::new(Some(draw), "normal transport parameters must be a record")
+            })?;
+        let field = |name| {
+            fields
+                .named
+                .iter()
+                .find(|field| module.resolve(field.name) == name)
+                .map(|field| field.value)
+        };
+        let mu =
+            field("mu").ok_or_else(|| Error::new(Some(draw), "normal transport requires mu"))?;
+        let sigma = field("sigma")
+            .ok_or_else(|| Error::new(Some(draw), "normal transport requires sigma"))?;
+        let value = if module.const_ref(kernel)
+            == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::LogNormal)))
+        {
+            graph::call(module, BuiltinId::Log, &[value])
+        } else {
+            value
+        };
+        let residual = graph::call(module, BuiltinId::Sub, &[value, mu]);
+        return Ok(graph::call(module, BuiltinId::Divide, &[residual, sigma]));
+    }
+    let inverse = match call.head.builtin() {
+        Some(BuiltinId::BuiltinFromnormal) => BuiltinId::BuiltinTonormal,
+        Some(BuiltinId::BuiltinFromuniform) => BuiltinId::BuiltinTouniform,
+        _ => {
+            return Err(Error::new(
+                Some(draw),
+                "expected an invertible canonical draw transport",
+            ));
+        }
+    };
+    Ok(graph::call(module, inverse, &[kernel, parameters, value]))
 }
 
 #[cfg(test)]

@@ -572,7 +572,16 @@ impl<'m, 's> Inferencer<'m, 's> {
         // cycle errors and other dep-level errors). Module frames store child
         // diagnostics here after each dependency walk; draining ensures they
         // propagate up through every level of the import chain.
-        self.diags.extend(self.session.drain_dep_diags());
+        self.diags.extend(
+            self.session
+                .drain_dep_diags()
+                .into_iter()
+                .map(|mut diagnostic| {
+                    // A dependency's arena handles cannot identify nodes in this module.
+                    diagnostic.node = None;
+                    diagnostic
+                }),
+        );
         std::mem::take(&mut self.diags)
     }
 
