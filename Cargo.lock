@@ -1091,11 +1091,17 @@ dependencies = [
 name = "flatppl-wasm-api"
 version = "0.1.0"
 dependencies = [
+ "flatppl-autodiff",
  "flatppl-bundle",
+ "flatppl-core",
+ "flatppl-determinizer",
+ "flatppl-fileaccess",
  "flatppl-formula",
  "flatppl-hs3",
+ "flatppl-infer",
  "flatppl-mathdoc",
  "flatppl-pyhf",
+ "flatppl-stablehlo",
  "flatppl-syntax",
  "serde",
  "serde_json",

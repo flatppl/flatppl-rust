@@ -190,6 +190,13 @@ impl ModuleBundle {
         self.get_arc_from("", path)
     }
 
+    /// Parsed dependencies with the resolved identities supplied by the host.
+    pub fn module_entries(&self) -> impl Iterator<Item = (&str, &Module)> {
+        self.by_id
+            .iter()
+            .map(|(path, module)| (path.as_str(), module.as_ref()))
+    }
+
     fn insert_by_id(&mut self, literal: String, identity: String, module: Arc<Module>) {
         self.input_metadata.clear();
         match self.by_literal.get(&literal) {
