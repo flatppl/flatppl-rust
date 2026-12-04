@@ -4,7 +4,9 @@
 
 use std::collections::HashSet;
 
-use flatppl_core::{Binding, BuiltinId, CallHead, Idx, Module, Node, NodeId, Ref, RefNs, Type};
+use flatppl_core::{
+    Binding, BuiltinId, CallHead, Idx, Module, Node, NodeId, Ref, RefNs, Type, graph,
+};
 
 mod scoped;
 
@@ -87,8 +89,8 @@ pub(super) fn share_broadcasts(m: &mut Module, lift_scopes: bool) -> bool {
     changed
 }
 
-/// Name closed numeric expressions only at the serialization boundary. Descendants of a
-/// callable or quadrature binder stay in place even if reused outside it.
+/// Name closed numeric expressions and shared scan histories at the serialization
+/// boundary. Descendants of a callable or quadrature binder stay in place.
 fn closed_numeric_candidates(m: &Module, order: &[NodeId]) -> Vec<bool> {
     let is_binder = |id| match m.node(id) {
         Node::Call(call) => {
@@ -127,6 +129,9 @@ fn closed_numeric_candidates(m: &Module, order: &[NodeId]) -> Vec<bool> {
             && match m.type_of(id) {
                 Some(Type::Scalar(_)) => true,
                 Some(Type::Array { elem, .. }) => matches!(elem.as_ref(), Type::Scalar(_)),
+                Some(Type::Table { .. } | Type::Tuple(_)) => {
+                    graph::expect_call(m, id, BuiltinId::Scan).is_some()
+                }
                 _ => false,
             };
     }
@@ -206,6 +211,31 @@ fn contains_integral(m: &Module, root: NodeId) -> bool {
 mod tests {
     use super::super::prepare_serialization;
     use flatppl_core::{BuiltinId, graph};
+
+    #[test]
+    fn a_scan_history_is_computed_once_for_its_readers() {
+        let mut m = flatppl_syntax::parse(
+            "x = elementof(reals)\nstep(s, t) = (value = s.value + t,)\n\
+             history = scan(step, (value = x,), [1.0, 2.0])\n\
+             values = history.value\ninputs = x\noutputs = values",
+        )
+        .unwrap();
+        let history = m
+            .binding(m.binding_by_name(m.symbol("history").unwrap()).unwrap())
+            .rhs;
+        let values = m.binding_by_name(m.symbol("values").unwrap()).unwrap();
+        let field = m.binding(values).rhs;
+        let mut children = m.node(field).children();
+        children[0] = history;
+        let field = graph::rebuild_with_children(&mut m, field, &children);
+        m.set_binding_rhs(values, field);
+        assert!(flatppl_infer::infer(&mut m).is_empty());
+
+        prepare_serialization(&mut m, None);
+
+        let text = flatppl_syntax::print(&m);
+        assert_eq!(text.matches("scan(").count(), 1, "{text}");
+    }
 
     #[test]
     fn source_serialization_preserves_sharing_in_a_numeric_dag() {
