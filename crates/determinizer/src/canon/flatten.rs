@@ -81,6 +81,14 @@ pub(crate) fn project(m: &Module, id: NodeId, promoted: &HashSet<Symbol>) -> Opt
     match m.resolve(sym) {
         "get" if c.args.len() == 2 => {
             let (container, key) = (c.args[0], c.args[1]);
+            if let Node::Lit(Scalar::Int(index)) = m.node(key) {
+                let container = authored_container(m, container, promoted);
+                let vector = expect_builtin(m, container, "vector")?;
+                return usize::try_from(index.checked_sub(1)?)
+                    .ok()
+                    .and_then(|index| vector.args.get(index))
+                    .copied();
+            }
             let Node::Lit(Scalar::Str(field)) = m.node(key) else {
                 return None;
             };
@@ -97,6 +105,7 @@ pub(crate) fn project(m: &Module, id: NodeId, promoted: &HashSet<Symbol>) -> Opt
             let Node::Lit(Scalar::Int(i)) = m.node(idx) else {
                 return None;
             };
+            let container = authored_container(m, container, promoted);
             let vec = expect_builtin(m, container, "vector")?;
             usize::try_from(*i)
                 .ok()

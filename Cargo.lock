@@ -1103,7 +1103,9 @@ version = "0.1.0"
 dependencies = [
  "flatppl-autodiff",
  "flatppl-bundle",
+ "flatppl-coordinates",
  "flatppl-core",
+ "flatppl-data",
  "flatppl-determinizer",
  "flatppl-fileaccess",
  "flatppl-formula",

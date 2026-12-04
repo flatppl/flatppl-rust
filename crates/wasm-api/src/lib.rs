@@ -21,6 +21,8 @@ pub mod bundle;
 pub use bundle::{ZipBundle, pack_bundle};
 mod derivatives;
 pub use derivatives::expand_derivatives_str;
+mod inference;
+pub use inference::prepare_inference_target_str;
 
 /// Convert a model document to FlatPPL source text.
 ///
@@ -141,6 +143,11 @@ mod wasm {
     #[wasm_bindgen]
     pub fn expand_derivatives(request: &str) -> Result<String, JsError> {
         super::expand_derivatives_str(request).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
+    pub fn prepare_inference_target(request: &str) -> Result<String, JsError> {
+        super::prepare_inference_target_str(request).map_err(|error| JsError::new(&error))
     }
 
     #[wasm_bindgen]
