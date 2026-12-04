@@ -380,8 +380,14 @@ pub(super) fn seed(emitter: &mut Emitter, name: &str, primal: NodeId) -> Result<
         let input = crate::tuple::fill(emitter, zero, primal, items, None).ok_or_else(fail)?;
         return Ok(emitter.define(name, input));
     }
-    let set = seed_set(emitter, primal, &ty).ok_or_else(fail)?;
-    let input = graph::call(&mut emitter.module, BuiltinId::Elementof, &[set]);
+    let input = if let Some(set) = seed_set(emitter, primal, &ty) {
+        graph::call(&mut emitter.module, BuiltinId::Elementof, &[set])
+    } else {
+        // A tuple nested inside a record has no valueset either. Its fixed
+        // component value is promoted by the same query ABI as a whole tuple.
+        let zero = real(&mut emitter.module, 0.0);
+        fill_typed(emitter, zero, primal, &ty).ok_or_else(fail)?
+    };
     Ok(emitter.define(name, input))
 }
 

@@ -305,6 +305,18 @@ fn mixed_tuple_inputs_keep_zero_slots_in_the_existing_query_abi() {
 }
 
 #[test]
+fn tuple_fields_receive_query_directions_and_weights() {
+    let module = lower(
+        "p = (pair = (2.0, 4), meta = true)\ninputs = p\noutputs = (square = p.pair[1] * p.pair[1], pair = p.pair)\n",
+    );
+    for product in [flatppl_autodiff::jvp, flatppl_autodiff::vjp] {
+        let derivative = product(&module, &["p"]).unwrap();
+        let reparsed = lower(&flatppl_syntax::print(&derivative));
+        flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+    }
+}
+
+#[test]
 fn conditional_gradient_is_the_plain_chain_rule() {
     let module = lower(
         "
