@@ -1331,7 +1331,9 @@ impl<'a> Plan<'a> {
             head,
             Some(BuiltinId::Elementof | BuiltinId::External | BuiltinId::LoadData)
         ) {
-            if self.query.graph {
+            // A file-backed constant need not be materialized before differentiating.
+            // Explicitly promoted data have already been recognized at the input boundary.
+            if self.query.graph || head == Some(BuiltinId::LoadData) {
                 return Ok(Prepared::Known(false));
             }
             return Err(Error::new(

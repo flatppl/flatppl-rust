@@ -116,6 +116,33 @@ fn an_improper_prior_can_supply_a_proper_posterior_target() {
 }
 
 #[test]
+fn score_and_gradient_share_the_mixture_component_densities() {
+    let target = prepare(
+        "p ~ Uniform(unitinterval)
+counts(n, p) = iid(Binomial(n, p), 2)
+y ~ normalize(ksuperpose(counts, ones(3), indicesof(zeros(3)), p))
+posterior = bayesupdate(likelihoodof(kernelof(y, p), [1, 2]), lawof(record(p = p)))",
+        "posterior",
+    );
+    // Each observed count needs one density broadcast over the three possible sizes.
+    let source = target["source"].as_str().unwrap();
+    assert!(source.matches("Binomial").count() <= 2, "{source}");
+}
+
+#[test]
+fn a_fixed_rng_state_supports_pathwise_inference() {
+    let target = prepare(
+        "x ~ Normal(0.0, 1.0)
+a = rand(Normal(x, 1.0), rnginit(1))[1]
+y ~ Normal(a, 1.0)
+posterior = bayesupdate(likelihoodof(kernelof(y, x), 0.42), lawof(record(x = x)))",
+        "posterior",
+    );
+    let source = target["source"].as_str().unwrap();
+    assert_eq!(source.matches("rnginit(").count(), 1, "{source}");
+}
+
+#[test]
 fn ordinary_regression_and_eight_schools_use_the_selected_posterior() {
     let regression = prepare(
         include_str!("../../mathdoc/tests/fixtures/linear-regression.flatppl"),

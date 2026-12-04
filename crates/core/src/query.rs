@@ -45,10 +45,10 @@ pub fn is_inputs_binding(m: &Module, bid: BindingId) -> bool {
 /// Return every declared query input and every name on its alias chain. A promoted
 /// input replaces the original value, including a fixed or derived right-hand side.
 pub fn promoted_input_names(m: &Module) -> HashSet<Symbol> {
-    let Some((_, binding)) = m.bindings().find(|(_, b)| m.resolve(b.name) == "inputs") else {
+    let Some(inputs) = m.symbol("inputs").and_then(|name| m.binding_by_name(name)) else {
         return HashSet::new();
     };
-    abi_tuple_elems(m, binding.rhs)
+    abi_tuple_elems(m, m.binding(inputs).rhs)
         .into_iter()
         .filter_map(|elem| match m.node(elem) {
             Node::Ref(Ref {
