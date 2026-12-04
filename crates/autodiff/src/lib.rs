@@ -1,7 +1,7 @@
-//! Forward and reverse differentiation of an inferred, deterministic FlatPPL query.
+//! Forward and reverse differentiation on the typed FlatPPL graph.
 //!
-//! Use [`determinize_query`] to prepare the inferred model for [`gradient`].
-//! The returned module is ordinary FlatPDL.
+//! [`lower_graph_requests`] lowers language products within expressions.
+//! [`gradient`], [`jvp`] and [`vjp`] apply the same rules to a deterministic query.
 
 mod affine_scan;
 mod aggregate;

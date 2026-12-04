@@ -778,14 +778,8 @@ impl Module {
     /// Collect the local bindings and module aliases that `root`'s subtree
     /// references, including `functionof` / `kernelof` reification inputs.
     ///
-    /// [`Module::for_each_child`] deliberately excludes a `Call`'s
-    /// [`Inputs`](crate::Inputs) bucket, so a binding referenced only through a
-    /// `(name, %ref self <name>)` reification input, such as `g` in
-    /// `k = kernelof(pushfwd(f, g), …)`, would look unreferenced to a body-only
-    /// walk. This walk also scans each call's inputs, so it only makes
-    /// "referenced" more inclusive. A module alias counts as referenced through
-    /// any `%ref <alias> member`. Dead-binding sweeps, root-based pruning and
-    /// dependency edges all use it.
+    /// Reification boundaries can hold references outside the expression children.
+    /// Include these sources and imported module aliases when pruning bindings.
     pub fn collect_referenced_names(&self, root: NodeId, out: &mut HashSet<Symbol>) {
         use crate::node::Inputs;
         let mut pending = vec![root];

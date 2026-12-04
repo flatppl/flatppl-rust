@@ -60,7 +60,20 @@ outside that width refuses, and a computed integer beyond it wraps.
 
 ### Source differentiation
 
-Build the CLI with `--features autodiff` and request the derivative explicitly.
+Use `gradient`, `jvp` or `vjp` in a query. The usual `determinize` and
+`stablehlo` commands lower these expressions. Each selected variable cuts the
+derivative at that node.
+
+```flatppl
+x = elementof(reals)
+u = x * x
+inputs = x
+outputs = (value = u, slope = gradient(u, x).x)
+```
+
+At `x = 3.0` the query returns `(value = 9.0, slope = 6.0)`. The host
+supplies only `x`. To append derivatives to an existing query, build the CLI
+with `--features autodiff` and run the query transform.
 
 ```sh
 flatppl autodiff query.flatppl --wrt theta -o gradient.flatppl
@@ -68,8 +81,8 @@ flatppl autodiff query.flatppl --wrt theta -o gradient.flatppl
 
 Gradient mode requires one real scalar output. Repeat `--wrt` for each selected
 query input. Inputs can be real scalars, fixed-shape real arrays, records,
-fixed-row tables, or promoted fixed tuples of these. Each selected tuple
-position must support a derivative. Record and table derivatives contain the
+fixed-row tables, or promoted fixed tuples of these. Discrete tuple
+positions take shape-matched zeros. Record and table derivatives contain the
 real fields in declaration order. Arrays retain their shape and tables retain
 their row count. The result lists the original value followed by gradients in
 the requested order.
