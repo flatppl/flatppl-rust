@@ -459,6 +459,17 @@ impl Emitter<'_> {
         branch: impl FnOnce(&mut Self) -> Vec<Value>,
         retain_case: bool,
     ) -> Vec<Value> {
+        self.try_if_values(active, initial, retain_case, |e| Ok(branch(e)))
+            .expect("infallible matrix branch")
+    }
+
+    pub(super) fn try_if_values(
+        &mut self,
+        active: &Value,
+        initial: &[Value],
+        retain_case: bool,
+        branch: impl FnOnce(&mut Self) -> Result<Vec<Value>, EmitError>,
+    ) -> Result<Vec<Value>, EmitError> {
         assert!(
             !initial.is_empty(),
             "matrix branch requires an initial state"
@@ -491,11 +502,12 @@ impl Emitter<'_> {
         let saved_expanded = std::mem::take(&mut self.expanded);
         self.region_depth += 1;
         let result = branch(self);
-        assert_eq!(result.len(), initial.len(), "matrix branch state arity");
         self.region_depth -= 1;
         let body = std::mem::replace(&mut self.body, saved);
         self.pure_ops = saved_pure;
         self.expanded = saved_expanded;
+        let result = result?;
+        assert_eq!(result.len(), initial.len(), "branch state arity");
         let types = initial
             .iter()
             .map(|value| value.ty.render(self.dtype, value.elem))
@@ -523,7 +535,7 @@ impl Emitter<'_> {
             format!("{ssa}:{}", initial.len())
         };
         self.push(&format!("{assignment} = \"stablehlo.case\"({index}) ({{\n stablehlo.return {old} : {ty_list}\n}}, {{\n{body}\n stablehlo.return {new} : {ty_list}\n}}) : (tensor<i32>) -> {ty}"));
-        initial
+        Ok(initial
             .iter()
             .enumerate()
             .map(|(i, value)| {
@@ -538,6 +550,6 @@ impl Emitter<'_> {
                     ..value.clone()
                 }
             })
-            .collect()
+            .collect())
     }
 }
