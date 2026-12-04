@@ -932,6 +932,7 @@ dependencies = [
 name = "flatppl-host"
 version = "0.1.0"
 dependencies = [
+ "flatppl-autodiff",
  "flatppl-bundle",
  "flatppl-core",
  "flatppl-data",

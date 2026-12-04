@@ -31,6 +31,9 @@ fn mass_suffix(mass: Mass) -> &'static str {
 pub struct Module {
     interner: Interner,
     nodes: Arena<NodeId, Node>,
+    has_graph_ad: bool,
+    /// Reference handles for derivative boundaries, used when specializing local parameters.
+    derivative_boundaries: SecondaryMap<NodeId, Box<[NodeId]>>,
     bindings: Arena<BindingId, Binding>,
     /// Source / insertion order of bindings. FlatPPL is order-irrelevant; this is
     /// kept only for faithful round-tripping.
@@ -148,7 +151,50 @@ impl Module {
 
     /// Allocate an expression node, returning its handle.
     pub fn alloc(&mut self, node: Node) -> NodeId {
-        self.nodes.alloc(node)
+        let boundary = match &node {
+            Node::Call(call)
+                if matches!(
+                    call.head,
+                    CallHead::Builtin(crate::BuiltinId::Jvp | crate::BuiltinId::Vjp)
+                ) =>
+            {
+                match &call.inputs {
+                    Some(crate::Inputs::Spec(entries)) => Some(
+                        entries
+                            .iter()
+                            .map(|(_, r)| self.nodes.alloc(Node::Ref(*r)))
+                            .collect::<Box<[_]>>(),
+                    ),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if matches!(&node, Node::Call(call) if matches!(call.head, CallHead::Builtin(
+            crate::BuiltinId::Jvp | crate::BuiltinId::Vjp | crate::BuiltinId::Tangent
+            | crate::BuiltinId::Cotangent | crate::BuiltinId::Untangent
+            | crate::BuiltinId::TangentSet | crate::BuiltinId::CotangentSet)))
+        {
+            self.has_graph_ad = true;
+        }
+        let id = self.nodes.alloc(node);
+        if let Some(boundary) = boundary {
+            self.derivative_boundaries.insert(id, boundary);
+        }
+        id
+    }
+
+    /// Conservative constant-time gate for graph differentiation passes.
+    pub fn has_graph_ad(&self) -> bool {
+        self.has_graph_ad
+    }
+
+    /// Reference nodes corresponding to the ordered `Call.inputs` derivative boundary.
+    pub fn derivative_boundary_nodes(&self, id: NodeId) -> &[NodeId] {
+        self.derivative_boundaries
+            .get(id)
+            .map(|nodes| nodes.as_ref())
+            .unwrap_or_default()
     }
 
     /// Add a top-level binding (appends to source order; indexes it by name).
@@ -404,6 +450,15 @@ impl Module {
             Type::Scalar(st) => {
                 let _ = write!(out, "{st}");
             }
+            Type::Tangent(inner) | Type::Cotangent(inner) => {
+                out.push_str(if matches!(ty, Type::Tangent(_)) {
+                    "tangent<"
+                } else {
+                    "cotangent<"
+                });
+                self.write_type(out, inner);
+                out.push('>');
+            }
             Type::Array { shape, elem } => {
                 self.write_type(out, elem);
                 out.push('[');
@@ -554,9 +609,12 @@ impl Module {
         self.bindings().filter(|(_, b)| b.public)
     }
 
-    /// Visit the child sub-nodes of a node (delegates to [`Node::for_each_child`]).
-    pub fn for_each_child(&self, id: NodeId, f: impl FnMut(NodeId)) {
-        self.node(id).for_each_child(f);
+    /// Visit expression children and the reference handles of a derivative boundary.
+    pub fn for_each_child(&self, id: NodeId, mut f: impl FnMut(NodeId)) {
+        self.node(id).for_each_child(&mut f);
+        for &reference in self.derivative_boundary_nodes(id) {
+            f(reference);
+        }
     }
 
     /// Structural equality of two expression trees: same shape, same literals,
@@ -720,14 +778,8 @@ impl Module {
     /// Collect the local bindings and module aliases that `root`'s subtree
     /// references, including `functionof` / `kernelof` reification inputs.
     ///
-    /// [`Module::for_each_child`] deliberately excludes a `Call`'s
-    /// [`Inputs`](crate::Inputs) bucket, so a binding referenced only through a
-    /// `(name, %ref self <name>)` reification input, such as `g` in
-    /// `k = kernelof(pushfwd(f, g), …)`, would look unreferenced to a body-only
-    /// walk. This walk also scans each call's inputs, so it only makes
-    /// "referenced" more inclusive. A module alias counts as referenced through
-    /// any `%ref <alias> member`. Dead-binding sweeps, root-based pruning and
-    /// dependency edges all use it.
+    /// Reification boundaries can hold references outside the expression children.
+    /// Include these sources and imported module aliases when pruning bindings.
     pub fn collect_referenced_names(&self, root: NodeId, out: &mut HashSet<Symbol>) {
         use crate::node::Inputs;
         let mut pending = vec![root];

@@ -674,6 +674,7 @@ struct CallArgs {
     /// The span of each `named` entry's keyword. A bare boundary name has none.
     keyword_spans: Vec<Option<Span>>,
     reify: bool,
+    boundary_start: Option<usize>,
     /// For a reification, whether its boundary inputs so far were bare names
     /// (`Some(true)`) or keywords (`Some(false)`); spec §04 forbids mixing them.
     bare_boundaries: Option<bool>,
@@ -1087,7 +1088,10 @@ impl<'a> ExprParser<'a> {
                                      argument name (spec §05)"
                                 )));
                             }
-                            if call.reify && !call.positional.is_empty() {
+                            if call
+                                .boundary_start
+                                .is_some_and(|n| call.positional.len() >= n)
+                            {
                                 self.boundary_form(&mut call, false)?;
                             }
                             let token = &self.toks[self.pos];
@@ -1098,7 +1102,10 @@ impl<'a> ExprParser<'a> {
                             self.advance();
                             self.advance();
                             Some((key, Some(span)))
-                        } else if call.reify && !call.positional.is_empty() {
+                        } else if call
+                            .boundary_start
+                            .is_some_and(|n| call.positional.len() >= n)
+                        {
                             match (self.peek(), self.peek_at(1)) {
                                 (
                                     Some(TokenKind::Name(n)),
@@ -1186,6 +1193,15 @@ impl<'a> ExprParser<'a> {
                 if reify {
                     self.reify_frames.push(ReifyFrame::Explicit);
                 }
+                let boundary_start = match &target {
+                    CallTarget::Name(name) if self.names.bound.contains(name) => None,
+                    CallTarget::Name(name) | CallTarget::Builtin(name) => match name.as_str() {
+                        "functionof" | "kernelof" | "gradient" => Some(1),
+                        "jvp" | "vjp" => Some(2),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 work.push(ExprFrame::Call(CallArgs {
                     target,
                     start,
@@ -1193,6 +1209,7 @@ impl<'a> ExprParser<'a> {
                     named: Vec::new(),
                     keyword_spans: Vec::new(),
                     reify,
+                    boundary_start,
                     bare_boundaries: None,
                 }));
             }
@@ -1793,6 +1810,43 @@ impl<'a> ExprParser<'a> {
         named: Vec<NamedArg>,
         start: usize,
     ) -> Result<NodeId> {
+        if matches!(name, "gradient" | "jvp" | "vjp") {
+            let count = if name == "gradient" { 1 } else { 2 };
+            if positional.len() != count || named.is_empty() {
+                return Err(self.err_here(format!(
+                    "`{name}` needs {count} positional arguments and a nonempty named boundary"
+                )));
+            }
+            let mut entries = Vec::with_capacity(named.len());
+            for n in &named {
+                let Node::Ref(r) = self.module.node(n.value) else {
+                    return Err(self.err_here(format!(
+                        "`{name}` boundary input `{}` must name a graph node",
+                        self.module.resolve(n.name)
+                    )));
+                };
+                entries.push((n.name, *r));
+            }
+            let mut args = positional;
+            if name == "gradient" {
+                args.push(self.alloc_spanned(Node::Lit(Scalar::Real(1.0)), start));
+            }
+            let head = CallHead::bare(self.module, if name == "jvp" { "jvp" } else { "vjp" });
+            let product = self.alloc_spanned(
+                Node::Call(Call {
+                    head,
+                    args: args.into(),
+                    named: Box::new([]),
+                    inputs: Some(Inputs::Spec(entries.into())),
+                }),
+                start,
+            );
+            return Ok(if name == "gradient" {
+                self.builtin_call("untangent", vec![product], start)
+            } else {
+                product
+            });
+        }
         // Reification (spec §11 "Reified callables"): the single positional is
         // the reified output; boundary kwargs become the `%specinputs` entries
         // (each value must be a module binding or a placeholder — already

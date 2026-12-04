@@ -461,6 +461,8 @@ impl LoadedModule {
             preserve_rand_tuple: true,
             ..options.lowering_options()
         };
+        let differentiated = self.lower_expression_requests(&roots, &lowering, rules)?;
+        let typed = differentiated.as_ref();
         let mut lowered = match report.as_mut() {
             Some((reductions, trace)) => {
                 flatppl_determinizer::determinize_with_sampling_report_and_rules(
@@ -506,6 +508,46 @@ impl LoadedModule {
             );
         }
         Ok(lowered)
+    }
+
+    fn lower_expression_requests(
+        &self,
+        roots: &[flatppl_core::Symbol],
+        lowering: &flatppl_determinizer::LoweringOptions<'_>,
+        rules: &RulePolicy,
+    ) -> Result<std::borrow::Cow<'_, Module>, Diagnostic> {
+        let typed = &self.typed;
+        if !flatppl_autodiff::has_graph_requests(typed)
+            && !self
+                .bundle
+                .modules()
+                .any(flatppl_autodiff::has_graph_requests)
+        {
+            return Ok(std::borrow::Cow::Borrowed(typed));
+        }
+        let prepared = flatppl_determinizer::prepare_graph_requests(
+            typed,
+            &self.bundle,
+            Some(roots),
+            lowering,
+            rules,
+        )
+        .map_err(|error| {
+            Diagnostic::new("determinize", self.source_name(), error.reason).at(
+                typed,
+                Some(error.node),
+                self.source(),
+            )
+        })?;
+        flatppl_autodiff::lower_graph_requests(&prepared)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|error| {
+                Diagnostic::new("autodiff", self.source_name(), error.to_string()).at(
+                    typed,
+                    error.node,
+                    self.source(),
+                )
+            })
     }
 
     pub(crate) fn read_data(&self, source: &str) -> Result<Vec<u8>, String> {
@@ -613,18 +655,20 @@ impl Context {
             })
             .map(|(_, binding)| binding.name)
             .collect::<Vec<_>>();
+        let lowering = flatppl_determinizer::LoweringOptions {
+            disable_sufficient_statistics: true,
+            // Preparation reads the laws, and compiling its queries runs
+            // the lowered stage of their target.
+            disable_lowered_stage: true,
+            preserve_rand_tuple: true,
+            ..Default::default()
+        };
+        let typed = module.lower_expression_requests(&roots, &lowering, &RulePolicy::default())?;
         let lowered = flatppl_determinizer::determinize_with_options(
-            &module.typed,
+            &typed,
             &module.bundle,
             Some(&roots),
-            &flatppl_determinizer::LoweringOptions {
-                disable_sufficient_statistics: true,
-                // Preparation reads the laws, and compiling its queries runs
-                // the lowered stage of their target.
-                disable_lowered_stage: true,
-                preserve_rand_tuple: true,
-                ..Default::default()
-            },
+            &lowering,
         )
         .map_err(|error| fail(error.reason).at(&module.typed, Some(error.node), module.source()))?;
         let report = flatppl_determinizer::analyze_model(&lowered, data_inputs)
@@ -842,18 +886,21 @@ impl Context {
             .filter(|(_, b)| matches!(typed.resolve(b.name), "inputs" | "outputs"))
             .map(|(_, b)| b.name)
             .collect();
+        let lowering = flatppl_determinizer::LoweringOptions {
+            disable_sufficient_statistics: true,
+            // Preparation reads the laws, and compiling its queries runs
+            // the lowered stage of their target.
+            disable_lowered_stage: true,
+            preserve_rand_tuple: true,
+            ..Default::default()
+        };
+        let differentiated = module.lower_expression_requests(&roots, &lowering, rules)?;
+        let typed = differentiated.as_ref();
         let mut lowered = flatppl_determinizer::determinize_with_options_and_rules(
             typed,
             &module.bundle,
             Some(&roots),
-            &flatppl_determinizer::LoweringOptions {
-                disable_sufficient_statistics: true,
-                // Preparation reads the laws, and compiling its queries runs
-                // the lowered stage of their target.
-                disable_lowered_stage: true,
-                preserve_rand_tuple: true,
-                ..Default::default()
-            },
+            &lowering,
             rules,
         )
         .map_err(|e| fail(e.reason).at(typed, Some(e.node), module.source()))?;

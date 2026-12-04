@@ -1,7 +1,7 @@
-//! Forward and reverse differentiation of an inferred, deterministic FlatPPL query.
+//! Forward and reverse differentiation on the typed FlatPPL graph.
 //!
-//! Use [`determinize_query`] to prepare the inferred model for [`gradient`].
-//! The returned module is ordinary FlatPDL.
+//! [`lower_graph_requests`] lowers language products within expressions.
+//! [`gradient`], [`jvp`] and [`vjp`] apply the same rules to a deterministic query.
 
 mod affine_scan;
 mod aggregate;
@@ -12,6 +12,7 @@ mod beta_shape;
 mod callbacks;
 mod contract;
 mod cumulative;
+mod expressions;
 mod fixed_scan;
 mod gamma_shape;
 mod integral;
@@ -19,6 +20,7 @@ mod linalg;
 mod math;
 mod metric;
 mod particle;
+mod pathwise;
 mod probability_scan;
 mod record;
 mod recurrence;
@@ -27,10 +29,13 @@ mod source;
 mod special;
 mod spectral;
 mod table;
+mod tangent_sets;
 mod tensor;
 mod transforms;
 mod tuple;
 mod vector_scan;
+
+pub use expressions::{has_graph_requests, lower_graph_requests};
 
 use flatppl_core::CatalogueId;
 use flatppl_core::DistId;
@@ -160,7 +165,7 @@ pub fn prepare_source_with_options(
 /// no arguments may omit `inputs`. An empty selection returns just the primal.
 /// Each requested name must occur in `inputs`. Supported values include real
 /// scalars, fixed-shape real arrays, records, fixed-row tables, and promoted
-/// fixed tuples of these. A selected tuple needs a derivative at every position.
+/// fixed tuples of these. Discrete tuple positions have shape-matched zeros.
 /// Record and table derivatives retain the names and shapes of the real fields.
 /// All declared inputs are independent, including promoted fixed or derived
 /// bindings. The returned module preserves the input signature and replaces
@@ -234,7 +239,7 @@ pub fn jvp_with_options(
 }
 
 /// A derivative transform.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Mode {
     /// [`gradient`]
     Gradient,
@@ -334,11 +339,11 @@ fn run(
             if wrt.is_empty() {
                 Ok(Key::Node(node))
             } else {
-                query.key(module, node)
+                query.boundary.key(module, node)
             }
         })
         .collect::<Result<_, _>>()?;
-    let mut plan = Plan::new(module, &query, Some(&splines));
+    let mut plan = Plan::new(module, &query.boundary, Some(&splines));
     if !wrt.is_empty() {
         for &root in &roots {
             plan.visit(root, 0)?;
@@ -357,7 +362,7 @@ fn run(
     }
     let rules = rules::Rules::load(requests)?;
 
-    let mut emitter = Emitter::new(module, &query);
+    let mut emitter = Emitter::new(module, &query.boundary.inputs, Some(query.output));
     let seeds = match mode {
         Mode::Gradient => vec![real(&mut emitter.module, 1.0)],
         Mode::Vjp => query
@@ -367,12 +372,13 @@ fn run(
             .map(|(i, &output)| tensor::seed(&mut emitter, &format!("cotangent_{}", i + 1), output))
             .collect::<Result<Vec<_>, _>>()?,
         Mode::Jvp => query
+            .boundary
             .wrt
             .iter()
             .map(|input| {
                 tensor::seed(
                     &mut emitter,
-                    &format!("tangent_{}", input.name),
+                    &format!("tangent_{}", module.resolve(input.name)),
                     input.reference,
                 )
             })
@@ -391,11 +397,7 @@ fn run(
             emitter.define("inputs", signature);
         }
     }
-    let derived = if mode == Mode::Jvp {
-        forward(&mut emitter, &plan, &rules, &roots, &seeds)?
-    } else {
-        reverse(&mut emitter, &plan, &rules, &roots, &seeds, mode)?
-    };
+    let derived = plan.product(&mut emitter, &rules, &roots, &query.results, &seeds, mode)?;
     let mut values: Vec<_> = query
         .output_items
         .iter()
@@ -409,17 +411,20 @@ fn run(
     if mode == Mode::Jvp {
         let mut tangents = derived
             .into_iter()
-            .map(|(name, _, value)| emitter.define(&name, value))
+            .enumerate()
+            .map(|(index, value)| emitter.define(&format!("d_output_{}", index + 1), value))
             .collect::<Vec<_>>()
             .into_iter();
         for &node in &query.output_items {
-            if let Some(ty) = module.type_of(node).and_then(record::tangent_type) {
+            if let Some(ty) = module.type_of(node).and_then(query_output_tangent_type) {
                 values.push(group_tangents(&mut emitter.module, &ty, &mut tangents));
                 expected.push(ty);
             }
         }
     } else {
-        for (name, reference, value) in derived {
+        for (input, value) in query.boundary.wrt.iter().zip(derived) {
+            let name = format!("d_{}", module.resolve(input.name));
+            let reference = input.reference;
             values.push(emitter.define(&name, value));
             expected.push(
                 module
@@ -460,7 +465,6 @@ fn run(
     Ok(Some(emitter.module))
 }
 
-type Derived = Vec<(String, NodeId, NodeId)>;
 type Contributions = HashMap<Key, Vec<record::Cotangent>>;
 
 fn reverse(
@@ -470,17 +474,14 @@ fn reverse(
     roots: &[Key],
     seeds: &[NodeId],
     mode: Mode,
-) -> Result<Derived, Error> {
+) -> Result<Vec<NodeId>, Error> {
     let mut contributions = reverse_values(emitter, plan, rules, roots, seeds, mode)?;
     plan.query
         .wrt
         .iter()
-        .map(|input| {
-            let derivative = match contributions.remove(&Key::Input(input.binding)) {
-                Some(terms) => combine_contributions(emitter, input.reference, terms)?,
-                None => emitter.zero_like(input.reference)?,
-            };
-            Ok((format!("d_{}", input.name), input.reference, derivative))
+        .map(|input| match contributions.remove(&input.key) {
+            Some(terms) => combine_contributions(emitter, input.reference, terms),
+            None => emitter.zero_like(input.reference),
         })
         .collect()
 }
@@ -559,6 +560,8 @@ fn reverse_values(
                 scope.pullback(emitter, rules, slot, bar)?
             } else if batched_regression {
                 batched_regression::pullback(emitter, rules, step, slot, bar)?
+            } else if step.operator == Some(BuiltinId::Tuple) {
+                tuple::project(&mut emitter.module, bar, slot)
             } else {
                 let template = step.rule(rules, mode, slot)?;
                 template.instantiate(emitter, step, bar)?
@@ -595,26 +598,23 @@ fn forward(
     plan: &Plan<'_>,
     rules: &rules::Rules<'_>,
     roots: &[Key],
+    results: &[NodeId],
     seeds: &[NodeId],
-) -> Result<Derived, Error> {
+) -> Result<Vec<NodeId>, Error> {
     let tangents = plan
         .query
         .wrt
         .iter()
         .zip(seeds)
-        .map(|(input, &seed)| (Key::Input(input.binding), seed))
+        .map(|(input, &seed)| (input.key, seed))
         .collect();
     let tangents = forward_values(emitter, plan, rules, tangents)?;
     roots
         .iter()
-        .zip(&plan.query.results)
-        .enumerate()
-        .map(|(i, (key, &node))| {
-            let tangent = match tangents.get(key) {
-                Some(&tangent) => tangent,
-                None => emitter.zero_like(node)?,
-            };
-            Ok((format!("d_output_{}", i + 1), node, tangent))
+        .zip(results)
+        .map(|(key, &node)| match tangents.get(key) {
+            Some(&tangent) => Ok(tangent),
+            None => emitter.zero_like(node),
         })
         .collect()
 }
@@ -668,7 +668,10 @@ fn forward_values(
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
-        if matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table)) {
+        if matches!(
+            step.operator,
+            Some(BuiltinId::Record | BuiltinId::Table | BuiltinId::Tuple)
+        ) {
             let head = step.operator.ok_or_else(|| {
                 Error::new(Some(step.node), "missing record or table constructor")
             })?;
@@ -676,7 +679,11 @@ fn forward_values(
                 .targets
                 .iter()
                 .map(|target| target.and_then(|key| tangents.get(&key)).copied());
-            let tangent = record::construct_tangent(emitter, step.node, &step.args, fields, head)?;
+            let tangent = if head == BuiltinId::Tuple {
+                tuple::construct_tangent(emitter, step.node, &step.args, fields)?
+            } else {
+                record::construct_tangent(emitter, step.node, &step.args, fields, head)?
+            };
             let tangent = emitter.name_adjoint("_ad_tangent", tangent);
             tangents.insert(Key::Node(step.node), tangent);
             continue;
@@ -716,26 +723,35 @@ fn check_flatpdl(module: &Module, options: &LoweringOptions<'_>) -> Result<(), E
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Key {
     Input(BindingId),
+    Local(Symbol),
     Node(NodeId),
 }
 
-struct Query<'a> {
+#[derive(Default)]
+struct Boundary {
     inputs: HashSet<BindingId>,
+    wrt: Vec<Input>,
+    graph: bool,
+    selected_nodes: HashMap<NodeId, BindingId>,
+    passive: HashSet<NodeId>,
+}
+
+struct Query {
+    boundary: Boundary,
     input: Option<BindingId>,
     output: BindingId,
     output_items: Vec<NodeId>,
     results: Vec<NodeId>,
-    wrt: Vec<Input<'a>>,
 }
 
-struct Input<'a> {
-    name: &'a str,
-    binding: BindingId,
+struct Input {
+    name: Symbol,
+    key: Key,
     reference: NodeId,
 }
 
-impl<'a> Query<'a> {
-    fn read(module: &mut Cow<'_, Module>, wrt: &[&'a str], mode: Mode) -> Result<Self, Error> {
+impl Query {
+    fn read(module: &mut Cow<'_, Module>, wrt: &[&str], mode: Mode) -> Result<Self, Error> {
         let abi = |name| {
             module
                 .bindings()
@@ -793,12 +809,12 @@ impl<'a> Query<'a> {
             if !targets.insert(target) {
                 return Err(Error::new(Some(item), "duplicate binding in `inputs`"));
             }
-            names.insert(module.resolve(*name), (target, item));
+            names.insert(module.resolve(*name), (*name, target, item));
         }
         let mut selected = HashSet::new();
         let mut requested = Vec::with_capacity(wrt.len());
         for &name in wrt {
-            let &(target, item) = names.get(name).ok_or_else(|| {
+            let &(label, target, item) = names.get(name).ok_or_else(|| {
                 Error::new(None, format!("`{name}` is not a declared query input"))
             })?;
             if !selected.insert(target) {
@@ -816,22 +832,25 @@ impl<'a> Query<'a> {
                 ));
             }
             requested.push(Input {
-                name,
-                binding: target,
+                name: label,
+                key: Key::Input(target),
                 reference: item,
             });
         }
         let mut query = Self {
-            inputs: targets,
+            boundary: Boundary {
+                inputs: targets,
+                wrt: requested,
+                ..Boundary::default()
+            },
             input,
             output,
             output_items,
             results: Vec::new(),
-            wrt: requested,
         };
         let mut results = Vec::new();
         for &node in &query.output_items {
-            query.split_output(module, node, 0, &mut results)?;
+            query.boundary.split_output(module, node, 0, &mut results)?;
         }
         if results.is_empty() {
             return Err(Error::new(
@@ -842,7 +861,9 @@ impl<'a> Query<'a> {
         query.results = results;
         Ok(query)
     }
+}
 
+impl Boundary {
     fn split_output(
         &self,
         module: &mut Cow<'_, Module>,
@@ -858,7 +879,7 @@ impl<'a> Query<'a> {
                 let count = items.len();
                 let constructor = match self.key(module, node)? {
                     Key::Node(key) => graph::expect_call(module, key, BuiltinId::Tuple),
-                    Key::Input(_) => None,
+                    Key::Input(_) | Key::Local(_) => None,
                 };
                 let items = if let Some(call) = constructor {
                     call.args.clone()
@@ -894,6 +915,13 @@ impl<'a> Query<'a> {
                 "projection exceeds the expression depth limit",
             ));
         }
+        if let Node::Ref(Ref {
+            ns: RefNs::Local,
+            name,
+        }) = module.node(id)
+        {
+            return Ok(Key::Local(*name));
+        }
         let node = if let Node::Ref(Ref {
             ns: RefNs::SelfMod,
             name,
@@ -907,6 +935,9 @@ impl<'a> Query<'a> {
         } else {
             id
         };
+        if let Some(&binding) = self.selected_nodes.get(&node) {
+            return Ok(Key::Input(binding));
+        }
         if let Some(child) = self.project_constructor(module, node, depth)? {
             self.key_at(module, child, depth + 1)
         } else {
@@ -988,6 +1019,19 @@ fn build_abi(module: &mut Module, values: &[NodeId]) -> NodeId {
     }
 }
 
+// The existing host signature groups only the differentiable output positions.
+fn query_output_tangent_type(ty: &Type) -> Option<Type> {
+    if let Type::Tuple(items) = ty {
+        let mut active: Vec<_> = items.iter().filter_map(query_output_tangent_type).collect();
+        return match active.len() {
+            0 => None,
+            1 => active.pop(),
+            _ => Some(Type::Tuple(active.into())),
+        };
+    }
+    record::tangent_type(ty)
+}
+
 fn group_tangents(
     module: &mut Module,
     ty: &Type,
@@ -1033,7 +1077,7 @@ fn binding_target(module: &Module, id: NodeId, name: Symbol) -> Result<BindingId
 
 struct Plan<'a> {
     module: &'a Module,
-    query: &'a Query<'a>,
+    query: &'a Boundary,
     splines: Option<&'a HashMap<NodeId, NodeId>>,
     activity: HashMap<Key, bool>,
     steps: Vec<Step<'a>>,
@@ -1045,7 +1089,7 @@ struct Plan<'a> {
 impl<'a> Plan<'a> {
     fn new(
         module: &'a Module,
-        query: &'a Query<'a>,
+        query: &'a Boundary,
         splines: Option<&'a HashMap<NodeId, NodeId>>,
     ) -> Self {
         Self {
@@ -1057,6 +1101,22 @@ impl<'a> Plan<'a> {
             integrals: HashMap::new(),
             aggregates: HashMap::new(),
             batched_regressions: HashSet::new(),
+        }
+    }
+
+    fn product(
+        &self,
+        emitter: &mut Emitter,
+        rules: &rules::Rules<'_>,
+        roots: &[Key],
+        values: &[NodeId],
+        directions: &[NodeId],
+        mode: Mode,
+    ) -> Result<Vec<NodeId>, Error> {
+        if mode == Mode::Jvp {
+            forward(emitter, self, rules, roots, values, directions)
+        } else {
+            reverse(emitter, self, rules, roots, directions, mode)
         }
     }
 
@@ -1073,9 +1133,10 @@ impl<'a> Plan<'a> {
                 scope.plan.collect_rules(Mode::Jvp, requests);
                 continue;
             }
-            if (mode == Mode::Jvp
-                && (matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table))
-                    || step.op == "blockdiag literal"))
+            if step.operator == Some(BuiltinId::Tuple)
+                || (mode == Mode::Jvp
+                    && (matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table))
+                        || step.op == "blockdiag literal"))
                 || (mode != Mode::Jvp && step.record_access(self.module).is_some())
             {
                 continue;
@@ -1108,9 +1169,12 @@ impl<'a> Plan<'a> {
                         continue;
                     }
                     let prepared = match key {
-                        Key::Input(binding) => Prepared::Known(
-                            self.query.wrt.iter().any(|input| input.binding == binding),
-                        ),
+                        Key::Input(_) | Key::Local(_) => {
+                            Prepared::Known(self.query.wrt.iter().any(|input| input.key == key))
+                        }
+                        Key::Node(node) if self.query.passive.contains(&node) => {
+                            Prepared::Known(false)
+                        }
                         Key::Node(node) => {
                             if pending.contains(&key) {
                                 return Err(Error::new(Some(node), "cyclic derivative dependency"));
@@ -1188,7 +1252,36 @@ impl<'a> Plan<'a> {
     fn prepare_node(&mut self, node: NodeId, depth: usize) -> Result<Prepared<'a>, Error> {
         // The primal retains the original call and its runtime domain checks.
         // Differentiate the equivalent tensor expression only on this edge.
-        if let Some(&expanded) = self.splines.and_then(|splines| splines.get(&node)) {
+        let expanded = self.splines.and_then(|expansions| {
+            expansions.get(&node).copied().or_else(|| {
+                // In particular a sampled value is one projection of (value, RNG).
+                // Differentiate that value without constructing an RNG cotangent.
+                let Node::Call(call) = self.module.node(node) else {
+                    return None;
+                };
+                let base = match call.head.builtin()? {
+                    BuiltinId::Get0 => 0,
+                    BuiltinId::Get => 1,
+                    _ => return None,
+                };
+                let [value, index] = *call.args else {
+                    return None;
+                };
+                let Key::Node(value) = self.query.key(self.module, value).ok()? else {
+                    return None;
+                };
+                let tuple =
+                    graph::expect_call(self.module, *expansions.get(&value)?, BuiltinId::Tuple)?;
+                let Node::Lit(Scalar::Int(index)) = self.module.node(index) else {
+                    return None;
+                };
+                tuple
+                    .args
+                    .get(usize::try_from(index.checked_sub(base)?).ok()?)
+                    .copied()
+            })
+        });
+        if let Some(expanded) = expanded {
             let target = self.query.key(self.module, expanded)?;
             return Ok(Prepared::Step(Step {
                 node,
@@ -1236,6 +1329,9 @@ impl<'a> Plan<'a> {
             head,
             Some(BuiltinId::Elementof | BuiltinId::External | BuiltinId::LoadData)
         ) {
+            if self.query.graph {
+                return Ok(Prepared::Known(false));
+            }
             return Err(Error::new(
                 Some(node),
                 "a runtime value must be declared in `inputs`",
@@ -1450,8 +1546,10 @@ impl<'a> Plan<'a> {
             if (operator == Some(BuiltinId::Ifelse) && slot == 0)
                 || (linalg::is_eigen_projection(op) && slot == 1)
                 || (linalg::is_matexp_projection(op) && slot == 2)
-                || (matches!(operator, Some(BuiltinId::Record | BuiltinId::Table))
-                    && self.module.type_of(arg).is_some_and(record::is_passive))
+                || (matches!(
+                    operator,
+                    Some(BuiltinId::Record | BuiltinId::Table | BuiltinId::Tuple)
+                ) && self.module.type_of(arg).is_some_and(record::is_passive))
             {
                 targets.push(None);
                 continue;
@@ -1586,7 +1684,7 @@ fn bessel_range(module: &Module, node: NodeId, lower: f64, upper: f64) -> bool {
 
 fn density_args(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     node: NodeId,
 ) -> Option<(&'static str, Vec<NodeId>, Option<CatalogueId>)> {
     let named = |id, op: BuiltinId| module.const_ref(id) == Some(ConstRef::Builtin(op));
@@ -1841,7 +1939,7 @@ fn density_args(
 
 fn bernoulli_logit_args(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     rule: &str,
     args: &[NodeId],
     observation: NodeId,
@@ -1877,7 +1975,7 @@ fn bernoulli_logit_args(
 
 fn iid_dirichlet_args(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     score: NodeId,
     boxed_alpha: NodeId,
     observation: NodeId,
@@ -1905,7 +2003,7 @@ fn iid_dirichlet_args(
 
 fn uniform_interval(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     set: NodeId,
     batched: bool,
 ) -> Option<[NodeId; 2]> {
@@ -1978,6 +2076,7 @@ fn structural(op: &str) -> bool {
             | "cat"
             | "record"
             | "table"
+            | "tuple"
             | "record from table"
             | "table from record"
             | "addaxes"
@@ -2114,7 +2213,7 @@ impl<'a> Step<'a> {
 
         if matches!(
             self.op,
-            "record" | "table" | "record from table" | "table from record"
+            "record" | "table" | "tuple" | "record from table" | "table from record"
         ) && !self.broadcast
             && module
                 .type_of(self.node)
@@ -2122,8 +2221,10 @@ impl<'a> Step<'a> {
             && self.args.iter().all(|&arg| {
                 module.type_of(arg).is_some_and(|ty| {
                     record::is_differentiable(ty)
-                        || (matches!(self.operator, Some(BuiltinId::Record | BuiltinId::Table))
-                            && record::is_passive(ty))
+                        || (matches!(
+                            self.operator,
+                            Some(BuiltinId::Record | BuiltinId::Table | BuiltinId::Tuple)
+                        ) && record::is_passive(ty))
                 })
             })
         {
@@ -2312,6 +2413,7 @@ struct Emitter {
     names: HashMap<NodeId, Symbol>,
     suffix: usize,
     inline: bool,
+    numeric_terms: Option<HashMap<rules::NumericCall, NodeId>>,
     integral_log_weights: HashMap<NodeId, (NodeId, NodeId)>,
     vector_scans: HashMap<NodeId, vector_scan::Prepared>,
     vector_scan_bars: HashMap<NodeId, NodeId>,
@@ -2323,10 +2425,10 @@ struct Emitter {
 }
 
 impl Emitter {
-    fn new(module: &Module, query: &Query<'_>) -> Self {
+    fn new(module: &Module, inputs: &HashSet<BindingId>, output: Option<BindingId>) -> Self {
         let mut names = HashMap::new();
         for (id, binding) in module.bindings() {
-            if id != query.output && !query.inputs.contains(&id) {
+            if Some(id) != output && !inputs.contains(&id) {
                 names.entry(binding.rhs).or_insert(binding.name);
             }
         }
@@ -2335,6 +2437,7 @@ impl Emitter {
             names,
             suffix: 0,
             inline: false,
+            numeric_terms: None,
             integral_log_weights: HashMap::new(),
             vector_scans: HashMap::new(),
             vector_scan_bars: HashMap::new(),

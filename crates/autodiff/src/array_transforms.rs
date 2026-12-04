@@ -4,11 +4,11 @@ use flatppl_core::BuiltinId;
 use flatppl_core::graph;
 use flatppl_core::{Dim, Module, Node, NodeId, Type};
 
-use crate::{Emitter, Key, Query, Step, callbacks, contract, tensor};
+use crate::{Boundary, Emitter, Key, Step, callbacks, contract, tensor};
 
 pub(super) fn operands(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     op: Option<BuiltinId>,
     args: &[NodeId],
     node: NodeId,

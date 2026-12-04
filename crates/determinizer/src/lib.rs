@@ -10,11 +10,13 @@ mod disintegrate;
 mod driver;
 mod extras;
 mod free_draw;
+mod graph_calls;
 mod invert;
 mod jointchain;
 mod kernel;
 mod log_mass;
 mod marginal;
+mod pathwise;
 mod preparation;
 mod primitives;
 mod query_analysis;
@@ -31,7 +33,7 @@ pub use driver::{
     determinize_with_options, determinize_with_options_and_report,
     determinize_with_options_and_rules, determinize_with_options_report_and_rules,
     determinize_with_roots, determinize_with_sampling_report,
-    determinize_with_sampling_report_and_rules, lowered_stage,
+    determinize_with_sampling_report_and_rules, lowered_stage, prepare_graph_requests,
 };
 pub use flatppl_model_analysis::{
     AnalysisError, ConjugateMatch, ConjugateRowId, CoordinatePrecision, GroupPartition,
@@ -41,6 +43,7 @@ pub use flatppl_model_analysis::{
     ReductionReport, prepare_fixed_likelihood, prepare_fixed_likelihood_for_precision,
     sufficient_statistics, sufficient_statistics_for_target, sufficient_statistics_with_report,
 };
+pub use pathwise::pathwise_transport;
 
 pub use flatppl_model_analysis::posterior::gaussian_block::update as gaussian_posterior_block;
 pub use flatppl_model_analysis::posterior::{conjugate_product, conjugate_update};

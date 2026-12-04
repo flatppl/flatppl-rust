@@ -82,21 +82,31 @@ pub enum Variance {
 /// A call: a built-in operation or a user-defined callable application.
 ///
 /// The argument shape mirrors FlatPIR: positional `args`, `named` entries (which
-/// distinguish `%kwarg` / `%field` / `%assign`), and — for the reification
-/// constructs `functionof` / `kernelof` only — the [`Inputs`] list (spec §11
-/// "Reified callables"; the reified output expression is the single positional
-/// argument). The engine-internal ops `tuple_get` / `get_field` are ordinary
+/// distinguish `%kwarg` / `%field` / `%assign`), and the [`Inputs`] boundary list
+/// for `functionof`, `kernelof`, `jvp` and `vjp` (spec §11).
+/// Reifications have one positional output; derivative products have a value and direction.
+/// The engine-internal ops `tuple_get` / `get_field` are ordinary
 /// `Builtin` calls.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     pub head: CallHead,
     pub args: Box<[NodeId]>,
     pub named: Box<[NamedArg]>,
-    /// `Some` iff this call is a `functionof` / `kernelof` reification.
+    /// Boundary of a reification or derivative product.
     pub inputs: Option<Inputs>,
 }
 
-/// The input list of a reified callable (spec §11 "Reified callables"):
+impl Call {
+    /// Whether this call introduces a callable scope, rather than a derivative boundary.
+    pub fn is_reification(&self) -> bool {
+        matches!(
+            self.head,
+            CallHead::Builtin(BuiltinId::Functionof | BuiltinId::Kernelof)
+        ) && self.inputs.is_some()
+    }
+}
+
+/// The input list of a reified callable or derivative product (spec §11):
 /// the *cut* — which nodes become the callable's inputs, under which names.
 ///
 /// Entries are plain `(Symbol, Ref)` data, not child nodes: dependency analyses

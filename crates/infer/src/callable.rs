@@ -63,7 +63,9 @@ pub(crate) fn interface(inf: &Inferencer<'_, '_>, mut node: NodeId) -> Option<In
                 });
             }
             Node::Call(call) => {
-                if let Some(inputs) = &call.inputs {
+                if call.is_reification()
+                    && let Some(inputs) = &call.inputs
+                {
                     let (entries, ordered) = match inputs {
                         Inputs::Spec(entries) => (entries.as_ref(), true),
                         Inputs::Auto => (inf.auto_inputs_of(node)?, false),

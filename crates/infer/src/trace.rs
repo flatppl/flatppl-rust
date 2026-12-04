@@ -469,7 +469,7 @@ impl<'m, 's> Inferencer<'m, 's> {
                 self.module.for_each_child(id, |child| stack.push(child));
             }
         }
-        let callable = |i: usize| matches!(self.module.node(bindings[i].1), Node::Call(c) if c.inputs.is_some());
+        let callable = |i: usize| matches!(self.module.node(bindings[i].1), Node::Call(c) if c.is_reification());
         let mut reported = HashSet::new();
         for start in (0..bindings.len()).filter(|&i| callable(i)) {
             // A path back to `start` through the reference graph.
@@ -713,6 +713,7 @@ impl<'m, 's> Inferencer<'m, 's> {
                     }
                     c.extend(call.args.iter().copied());
                     c.extend(call.named.iter().map(|n| n.value));
+                    c.extend(self.module.derivative_boundary_nodes(id));
                     c
                 }
                 // Lit / Const / Hole / Axis / Ref(%local) carry no parametric leaves
@@ -948,9 +949,16 @@ impl<'m, 's> Inferencer<'m, 's> {
                                 work.push(Work::Enter(value));
                             }
                         }
-                        node => {
+                        expression => {
                             let start = work.len();
-                            node.for_each_child(|child| work.push(Work::Enter(child)));
+                            work.extend(
+                                self.module
+                                    .derivative_boundary_nodes(node)
+                                    .iter()
+                                    .copied()
+                                    .map(Work::Enter),
+                            );
+                            expression.for_each_child(|child| work.push(Work::Enter(child)));
                             work[start..].reverse();
                         }
                     }
@@ -1153,6 +1161,12 @@ impl<'m, 's> Inferencer<'m, 's> {
             .map(|(_, (_, p))| *p)
             .chain(args.iter().map(|(_, _, p)| *p))
             .chain(named.iter().map(|(_, _, _, p)| *p))
+            .chain(
+                self.module
+                    .derivative_boundary_nodes(id)
+                    .iter()
+                    .map(|&node| self.node_annotation(node).1),
+            )
             .fold(Phase::Fixed, join_phase);
 
         let callee = callee.map(|(n, tp)| (n, tp.0));

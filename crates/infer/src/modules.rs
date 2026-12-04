@@ -84,6 +84,10 @@ pub struct ModuleBundle {
 }
 
 impl ModuleBundle {
+    /// Resolved source modules, for passes that inspect features across imports.
+    pub fn modules(&self) -> impl Iterator<Item = &Module> {
+        self.by_id.values().map(Arc::as_ref)
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -240,6 +244,8 @@ fn map_type_symbols(ty: &Type, f: &mut dyn FnMut(Symbol) -> Symbol) -> Type {
             elem: Box::new(map_type_symbols(elem, f)),
         },
         Type::Record(fields) => Type::Record(map_fields(fields, f)),
+        Type::Tangent(inner) => Type::Tangent(Box::new(map_type_symbols(inner, f))),
+        Type::Cotangent(inner) => Type::Cotangent(Box::new(map_type_symbols(inner, f))),
         Type::Tuple(parts) => Type::Tuple(parts.iter().map(|t| map_type_symbols(t, f)).collect()),
         Type::Table { columns, nrows } => Type::Table {
             columns: map_fields(columns, f),
@@ -524,7 +530,7 @@ impl<'b> InferSession<'b> {
                         ns: flatppl_core::RefNs::Module(_),
                         ..
                     }) => return Some(()),
-                    Node::Call(c) if c.inputs.is_some() => return Some(()),
+                    Node::Call(c) if c.is_reification() => return Some(()),
                     _ => return None,
                 }
             }
@@ -916,14 +922,16 @@ fn resolve_standard(
 /// — the local machinery looks the body type up by node, but the body lives in
 /// the dependency's interner, so we read it here and ride it over in `Resolved`.
 ///
-/// **Mirror note:** the body-probe (`call.inputs.is_some()` + `args.first()`)
+/// **Mirror note:** the body-probe (`call.is_reification()` + `args.first()`)
 /// mirrors the identical probe in `ops::reified_body` (the single-module twin).
 /// If the probe shape ever changes there, update this function in lock-step.
 fn callable_body_result(dep: &Module, rhs: NodeId) -> Option<Type> {
     let Node::Call(call) = dep.node(rhs) else {
         return None;
     };
-    call.inputs.as_ref()?;
+    if !call.is_reification() {
+        return None;
+    }
     let body = *call.args.first()?;
     dep.type_of(body).cloned()
 }

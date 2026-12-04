@@ -1070,7 +1070,7 @@ fn subtree_capturing_reification_input(
     while let Some(id) = stack.pop() {
         match m.node(id) {
             Node::Call(c) => {
-                let entries: Vec<Ref> = match c.inputs.as_ref() {
+                let entries: Vec<Ref> = match c.inputs.as_ref().filter(|_| c.is_reification()) {
                     Some(Inputs::Spec(es)) => es.iter().map(|(_, r)| *r).collect(),
                     Some(Inputs::Auto) => m
                         .auto_inputs_of(id)
@@ -1682,10 +1682,12 @@ fn visit_boundary_refs(
                     stack.push((m.declared_binding_rhs(bid), scope));
                 }
             }
-            Node::Call(Call {
-                inputs: Some(inputs),
-                ..
-            }) => {
+            Node::Call(
+                call @ Call {
+                    inputs: Some(inputs),
+                    ..
+                },
+            ) if call.is_reification() => {
                 let entries: Vec<Ref> = match inputs {
                     Inputs::Spec(es) => es.iter().map(|(_, r)| *r).collect(),
                     Inputs::Auto => m

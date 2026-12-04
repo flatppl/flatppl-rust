@@ -1451,6 +1451,56 @@ fn load_and_infer(
     Ok((module, bundle, source))
 }
 
+#[cfg(any(feature = "determinize", feature = "stablehlo"))]
+fn lower_expression_requests<'a>(
+    module: &'a flatppl_core::Module,
+    bundle: &flatppl_infer::ModuleBundle,
+    roots: Option<&[flatppl_core::Symbol]>,
+    options: &flatppl_determinizer::LoweringOptions<'_>,
+    rules: &RulePolicy,
+) -> Result<std::borrow::Cow<'a, flatppl_core::Module>, Failure> {
+    if !flatppl_autodiff::has_graph_requests(module)
+        && !bundle.modules().any(flatppl_autodiff::has_graph_requests)
+    {
+        return Ok(std::borrow::Cow::Borrowed(module));
+    }
+    let abi_roots: Vec<_> = if roots.is_none()
+        && module
+            .public_bindings()
+            .any(|(_, b)| module.resolve(b.name) == "outputs")
+    {
+        module
+            .public_bindings()
+            .filter(|(_, b)| {
+                matches!(
+                    module.resolve(b.name),
+                    "inputs" | "outputs" | "flatppl_compat"
+                )
+            })
+            .map(|(_, b)| b.name)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let roots = roots.or_else(|| (!abi_roots.is_empty()).then_some(abi_roots.as_slice()));
+    let prepared =
+        flatppl_determinizer::prepare_graph_requests(module, bundle, roots, options, rules)
+            .map_err(|error| Failure::Refuse(error.reason))?;
+    flatppl_autodiff::lower_graph_requests(&prepared)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|error| ad_failure(&prepared, error))
+}
+
+#[cfg(any(feature = "determinize", feature = "stablehlo"))]
+fn ad_failure(module: &flatppl_core::Module, error: flatppl_autodiff::Error) -> Failure {
+    let site = error
+        .node
+        .and_then(|node| enclosing_binding(module, node))
+        .map(|name| format!(" in `{name}`"))
+        .unwrap_or_default();
+    Failure::Refuse(format!("autodiff: refuse{site}: {error}"))
+}
+
 /// Render a determiniser refusal so the reader can find it in their own model: the
 /// construct as the source spells it, the binding it sits in, and a `file:line:col`.
 ///
@@ -1577,6 +1627,7 @@ fn determinize_cmd(
         disable_lowered_stage: preparation.is_some(),
         ..Default::default()
     };
+    let module = lower_expression_requests(&module, &bundle, roots, &lowering, rules)?;
     let mut report = flatppl_determinizer::ReductionReport::default();
     let lowered = if explain_reductions && preparation.is_none() {
         flatppl_determinizer::determinize_with_options_report_and_rules(
@@ -1671,6 +1722,8 @@ fn autodiff_cmd(
     } else {
         Default::default()
     };
+    let surface =
+        lower_expression_requests(&surface, &bundle, None, &options, &RulePolicy::default())?;
     let mut lowered = flatppl_autodiff::determinize_query_with_options(&surface, &bundle, &options)
         .map_err(|e| Failure::Refuse(refuse_message(input, &source, &surface, &e)))?;
     load_fixed_data(&mut lowered, &resolver, input, &source, &surface)?;
@@ -1736,14 +1789,7 @@ fn differentiate(
         AdMode::Jvp => flatppl_autodiff::jvp_with_options,
         AdMode::Vjp => flatppl_autodiff::vjp_with_options,
     };
-    transform(module, &wrt, options).map_err(|error| {
-        let site = error
-            .node
-            .and_then(|node| enclosing_binding(module, node))
-            .map(|name| format!(" in `{name}`"))
-            .unwrap_or_default();
-        Failure::Refuse(format!("autodiff: refuse{site}: {error}"))
-    })
+    transform(module, &wrt, options).map_err(|error| ad_failure(module, error))
 }
 
 /// `flatppl stablehlo <in.flatppl> [--mode logdensity|sample] [-o out]` —
@@ -1824,6 +1870,7 @@ fn stablehlo_cmd(
             || preparation.is_some(),
         ..opts.lowering_options()
     };
+    let module = lower_expression_requests(&module, &bundle, roots.as_deref(), &lowering, rules)?;
     let mut report = flatppl_determinizer::ReductionReport::default();
     let lowered = if explain_reductions && preparation.is_none() {
         flatppl_determinizer::determinize_with_options_report_and_rules(

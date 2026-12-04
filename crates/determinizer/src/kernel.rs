@@ -255,7 +255,7 @@ pub(crate) fn has_free_local(m: &Module, root: NodeId) -> bool {
             return !bound.contains(name);
         }
         let declared: Vec<Symbol> = match m.node(id) {
-            Node::Call(c) => match c.inputs.as_ref() {
+            Node::Call(c) if c.is_reification() => match c.inputs.as_ref() {
                 Some(Inputs::Spec(entries)) => entries
                     .iter()
                     .filter(|(_, r)| r.ns == RefNs::Local)
@@ -493,6 +493,9 @@ fn shadows_name(m: &Module, id: NodeId, name: Symbol) -> bool {
     let Node::Call(c) = m.node(id) else {
         return false;
     };
+    if !c.is_reification() {
+        return false;
+    }
     match &c.inputs {
         Some(Inputs::Spec(entries)) => entries.iter().any(|(_, r)| r.name == name),
         Some(Inputs::Auto) => m
@@ -590,6 +593,11 @@ pub(crate) fn reduce_kernel_application_bound(
         return None;
     }
     let kernel = resolve_reified(m, callee)?;
+    // Differentiate in the callable's own independent inputs before its actual
+    // arguments can identify those inputs or introduce ancestor dependencies.
+    if contains_graph_request(m, kernel.body) {
+        return None;
+    }
     let absorbed = resolve_kernel(m, callee).is_some();
 
     let resolved = declared_body(m, kernel.body);
@@ -611,6 +619,55 @@ pub(crate) fn reduce_kernel_application_bound(
         .collect();
     body = substitute_admitted(m, body, &bound, mode, absorbed);
     Some(AppliedReification { body, bound })
+}
+
+pub(crate) fn contains_graph_request(m: &Module, root: NodeId) -> bool {
+    any_graph_request(m, root, |_| true)
+}
+
+pub(crate) fn any_graph_request(
+    m: &Module,
+    root: NodeId,
+    matches: impl Fn(NodeId) -> bool,
+) -> bool {
+    if !m.has_graph_ad() {
+        return false;
+    }
+    let mut pending = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        match m.node(node) {
+            Node::Call(call)
+                if matches!(
+                    call.head.builtin(),
+                    Some(
+                        BuiltinId::Jvp
+                            | BuiltinId::Vjp
+                            | BuiltinId::Tangent
+                            | BuiltinId::Cotangent
+                            | BuiltinId::Untangent
+                            | BuiltinId::TangentSet
+                            | BuiltinId::CotangentSet
+                    )
+                ) && matches(node) =>
+            {
+                return true;
+            }
+            Node::Ref(Ref {
+                ns: RefNs::SelfMod,
+                name,
+            }) => {
+                if let Some(binding) = m.binding_by_name(*name) {
+                    pending.push(m.binding(binding).rhs);
+                }
+            }
+            _ => m.for_each_child(node, |child| pending.push(child)),
+        }
+    }
+    false
 }
 
 /// A query may have pinned this draw already. Reification still denotes its

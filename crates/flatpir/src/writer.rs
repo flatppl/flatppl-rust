@@ -379,6 +379,8 @@ fn render_type(module: &Module, ty: &Type) -> String {
             )
         }
         Type::Record(fields) => format!("(%record {})", render_named_types(module, fields)),
+        Type::Tangent(inner) => format!("(%tangent {})", render_type(module, inner)),
+        Type::Cotangent(inner) => format!("(%cotangent {})", render_type(module, inner)),
         Type::Tuple(elems) => format!(
             "(%tuple {})",
             elems

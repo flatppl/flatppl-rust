@@ -3,11 +3,11 @@ use flatppl_core::DistId;
 use flatppl_core::graph;
 use flatppl_core::{Call, ConstRef, Module, NodeId};
 
-use crate::{Key, Query};
+use crate::{Boundary, Key};
 
 pub(super) fn args(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     call: &Call,
     op: Option<BuiltinId>,
 ) -> Option<(&'static str, Vec<NodeId>)> {

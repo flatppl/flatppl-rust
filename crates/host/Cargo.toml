@@ -13,6 +13,7 @@ flatppl-core = { path = "../core" }
 flatppl-syntax = { path = "../syntax" }
 flatppl-infer = { path = "../infer" }
 flatppl-determinizer = { path = "../determinizer" }
+flatppl-autodiff = { path = "../autodiff" }
 flatppl-stablehlo = { path = "../stablehlo" }
 flatppl-fileaccess = { path = "../fileaccess" }
 flatppl-pyhf = { path = "../pyhf" }

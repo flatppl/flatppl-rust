@@ -82,6 +82,10 @@ fn mismatched(expected: &Type, actual: &Type, strict: bool) -> bool {
         })
     };
     match (expected, actual) {
+        (Tangent(a), Tangent(b)) | (Cotangent(a), Cotangent(b)) => mismatched(a, b, true),
+        (Tangent(_) | Cotangent(_), other) | (other, Tangent(_) | Cotangent(_)) => {
+            !matches!(other, Deferred | Failed(_) | Any | Var(_))
+        }
         (Scalar(want), Scalar(have)) => strict && rank(have) > rank(want),
         (Scalar(_), Array { .. } | TVector { .. } | Record(_) | Tuple(_) | Table { .. }) => true,
         (Array { .. } | TVector { .. }, Scalar(_) | Record(_) | Tuple(_) | Table { .. }) => true,

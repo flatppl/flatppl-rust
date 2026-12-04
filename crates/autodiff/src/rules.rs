@@ -14,6 +14,32 @@ pub(super) type RuleKey<'a> = (&'static str, &'a str, usize, usize);
 
 pub(super) struct Rules<'a>(HashMap<RuleKey<'a>, Template>);
 
+/// Two templates can use the same coefficient for different directions.
+#[derive(Eq, PartialEq, Hash)]
+pub(super) struct NumericCall(BuiltinId, bool, Vec<Argument>);
+#[derive(Eq, PartialEq, Hash)]
+enum Argument {
+    Node(NodeId),
+    Binding(flatppl_core::Symbol),
+    Real(u64),
+    Integer(i64),
+}
+
+impl NumericCall {
+    fn new(module: &Module, op: BuiltinId, mapped: bool, args: &[NodeId]) -> Self {
+        let args = args
+            .iter()
+            .map(|&id| match module.node(id) {
+                Node::Lit(flatppl_core::Scalar::Real(x)) => Argument::Real(x.to_bits()),
+                Node::Lit(flatppl_core::Scalar::Int(x)) => Argument::Integer(*x),
+                Node::Ref(r) if r.ns == flatppl_core::RefNs::SelfMod => Argument::Binding(r.name),
+                _ => Argument::Node(id),
+            })
+            .collect();
+        Self(op, mapped, args)
+    }
+}
+
 pub(super) struct Template {
     dag: TermDag,
     root: TermId,
@@ -343,16 +369,31 @@ impl Template {
                     .iter()
                     .map(|id| self.emit(*id, emitter, values))
                     .collect::<Option<Vec<_>>>()?;
-                if values.pointwise
-                    || matches!(head.as_str(), "MapUnary" | "MapBinary" | "MapTernary")
+                let mapped = values.pointwise
+                    || matches!(head.as_str(), "MapUnary" | "MapBinary" | "MapTernary");
+                let key = emitter
+                    .numeric_terms
+                    .as_ref()
+                    .map(|_| NumericCall::new(&emitter.module, op, mapped, &children));
+                if let Some(node) = key
+                    .as_ref()
+                    .and_then(|k| emitter.numeric_terms.as_ref()?.get(k))
                 {
-                    tensor::broadcast(&mut emitter.module, op, &children)
-                } else if let (BuiltinId::Rowstack | BuiltinId::Colstack, [value]) =
-                    (op, children.as_slice())
-                {
-                    tensor::restack(emitter, *value, op == BuiltinId::Colstack)
+                    *node
                 } else {
-                    graph::call(&mut emitter.module, op, &children)
+                    let node = if mapped {
+                        tensor::broadcast(&mut emitter.module, op, &children)
+                    } else if let (BuiltinId::Rowstack | BuiltinId::Colstack, [value]) =
+                        (op, children.as_slice())
+                    {
+                        tensor::restack(emitter, *value, op == BuiltinId::Colstack)
+                    } else {
+                        graph::call(&mut emitter.module, op, &children)
+                    };
+                    if let (Some(key), Some(terms)) = (key, &mut emitter.numeric_terms) {
+                        terms.insert(key, node);
+                    }
+                    node
                 }
             }
             ("SpecialUnary" | "SpecialBinary" | "MapSpecialUnary", [member, operands @ ..]) => {

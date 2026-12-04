@@ -92,7 +92,7 @@ pub(super) fn share_broadcasts(m: &mut Module, lift_scopes: bool) -> bool {
 fn closed_numeric_candidates(m: &Module, order: &[NodeId]) -> Vec<bool> {
     let is_binder = |id| match m.node(id) {
         Node::Call(call) => {
-            call.inputs.is_some()
+            call.is_reification()
                 || matches!(call.head, CallHead::Builtin(h)
                     if matches!(h, BuiltinId::LogIntegral | BuiltinId::MassIntegral))
         }

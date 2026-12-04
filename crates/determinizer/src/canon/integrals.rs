@@ -110,7 +110,9 @@ fn scoped_integrals(m: &Module, roots: impl Iterator<Item = NodeId>) -> HashSet<
             }
             continue;
         }
-        if let Node::Call(c) = m.node(id) {
+        if let Node::Call(c) = m.node(id)
+            && c.is_reification()
+        {
             let entries = match &c.inputs {
                 Some(Inputs::Spec(entries)) => entries.as_ref(),
                 Some(Inputs::Auto) => m.auto_inputs_of(id).unwrap_or_default(),

@@ -786,6 +786,10 @@ impl<'m> Printer<'m> {
         };
         parts.push(PrintPiece::text("("));
         parts.push(PrintPiece::Flat(body));
+        for &arg in call.args.iter().skip(1) {
+            parts.push(PrintPiece::text(", "));
+            parts.push(PrintPiece::child(expr, arg, EXPR));
+        }
         if let Some(Inputs::Spec(entries)) = &call.inputs {
             for (name, r) in entries.iter() {
                 parts.push(PrintPiece::text(format!(
