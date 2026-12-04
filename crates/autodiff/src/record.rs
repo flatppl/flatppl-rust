@@ -16,7 +16,12 @@ type Fields = [(Symbol, Type)];
 pub(super) fn is_differentiable(ty: &Type) -> bool {
     match ty {
         Type::Record(fields) => fields_are_differentiable(fields),
-        Type::Tuple(items) => !items.is_empty() && items.iter().all(is_differentiable),
+        Type::Tuple(items) => {
+            items.iter().any(is_differentiable)
+                && items
+                    .iter()
+                    .all(|ty| is_differentiable(ty) || is_passive(ty))
+        }
         Type::Table {
             nrows: Dim::Static(_),
             ..
@@ -42,6 +47,7 @@ pub(super) fn is_passive(ty: &Type) -> bool {
     match ty {
         Type::Scalar(ScalarType::Integer | ScalarType::Boolean) => true,
         Type::Array { elem, .. } => is_passive(elem),
+        Type::Tuple(items) => !items.is_empty() && items.iter().all(is_passive),
         Type::Record(fields)
         | Type::Table {
             columns: fields, ..
@@ -51,28 +57,9 @@ pub(super) fn is_passive(ty: &Type) -> bool {
 }
 
 pub(super) fn tangent_type(ty: &Type) -> Option<Type> {
-    match ty {
-        Type::Record(fields) if is_differentiable(ty) => Some(Type::Record(
-            active_fields(fields)
-                .map(|(name, ty)| (*name, tangent_type(ty).unwrap()))
-                .collect(),
-        )),
-        Type::Table { columns, nrows } if is_differentiable(ty) => Some(Type::Table {
-            columns: active_fields(columns)
-                .map(|(name, ty)| (*name, tangent_type(ty).unwrap()))
-                .collect(),
-            nrows: *nrows,
-        }),
-        Type::Tuple(items) => {
-            let mut items: Vec<_> = items.iter().filter_map(tangent_type).collect();
-            match items.len() {
-                0 => None,
-                1 => items.pop(),
-                _ => Some(Type::Tuple(items.into())),
-            }
-        }
-        _ => is_differentiable(ty).then(|| ty.clone()),
-    }
+    is_differentiable(ty)
+        .then(|| ty.tangent_components())
+        .flatten()
 }
 
 pub(super) fn active_fields(fields: &Fields) -> impl Iterator<Item = &(Symbol, Type)> {

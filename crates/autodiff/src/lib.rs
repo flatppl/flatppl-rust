@@ -160,7 +160,7 @@ pub fn prepare_source_with_options(
 /// no arguments may omit `inputs`. An empty selection returns just the primal.
 /// Each requested name must occur in `inputs`. Supported values include real
 /// scalars, fixed-shape real arrays, records, fixed-row tables, and promoted
-/// fixed tuples of these. A selected tuple needs a derivative at every position.
+/// fixed tuples of these. Discrete tuple positions have shape-matched zeros.
 /// Record and table derivatives retain the names and shapes of the real fields.
 /// All declared inputs are independent, including promoted fixed or derived
 /// bindings. The returned module preserves the input signature and replaces
@@ -555,6 +555,8 @@ fn reverse_values(
                 scope.pullback(emitter, rules, slot, bar)?
             } else if batched_regression {
                 batched_regression::pullback(emitter, rules, step, slot, bar)?
+            } else if step.operator == Some(BuiltinId::Tuple) {
+                tuple::project(&mut emitter.module, bar, slot)
             } else {
                 let template = step.rule(rules, mode, slot)?;
                 template.instantiate(emitter, step, bar)?
@@ -661,7 +663,10 @@ fn forward_values(
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
-        if matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table)) {
+        if matches!(
+            step.operator,
+            Some(BuiltinId::Record | BuiltinId::Table | BuiltinId::Tuple)
+        ) {
             let head = step.operator.ok_or_else(|| {
                 Error::new(Some(step.node), "missing record or table constructor")
             })?;
@@ -669,7 +674,11 @@ fn forward_values(
                 .targets
                 .iter()
                 .map(|target| target.and_then(|key| tangents.get(&key)).copied());
-            let tangent = record::construct_tangent(emitter, step.node, &step.args, fields, head)?;
+            let tangent = if head == BuiltinId::Tuple {
+                tuple::construct_tangent(emitter, step.node, &step.args, fields)?
+            } else {
+                record::construct_tangent(emitter, step.node, &step.args, fields, head)?
+            };
             let tangent = emitter.name_adjoint("_ad_tangent", tangent);
             tangents.insert(Key::Node(step.node), tangent);
             continue;
@@ -1119,9 +1128,10 @@ impl<'a> Plan<'a> {
                 scope.plan.collect_rules(Mode::Jvp, requests);
                 continue;
             }
-            if (mode == Mode::Jvp
-                && (matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table))
-                    || step.op == "blockdiag literal"))
+            if step.operator == Some(BuiltinId::Tuple)
+                || (mode == Mode::Jvp
+                    && (matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table))
+                        || step.op == "blockdiag literal"))
                 || (mode != Mode::Jvp && step.record_access(self.module).is_some())
             {
                 continue;
@@ -1502,8 +1512,10 @@ impl<'a> Plan<'a> {
             if (operator == Some(BuiltinId::Ifelse) && slot == 0)
                 || (linalg::is_eigen_projection(op) && slot == 1)
                 || (linalg::is_matexp_projection(op) && slot == 2)
-                || (matches!(operator, Some(BuiltinId::Record | BuiltinId::Table))
-                    && self.module.type_of(arg).is_some_and(record::is_passive))
+                || (matches!(
+                    operator,
+                    Some(BuiltinId::Record | BuiltinId::Table | BuiltinId::Tuple)
+                ) && self.module.type_of(arg).is_some_and(record::is_passive))
             {
                 targets.push(None);
                 continue;
@@ -2166,7 +2178,7 @@ impl<'a> Step<'a> {
 
         if matches!(
             self.op,
-            "record" | "table" | "record from table" | "table from record"
+            "record" | "table" | "tuple" | "record from table" | "table from record"
         ) && !self.broadcast
             && module
                 .type_of(self.node)
@@ -2174,8 +2186,10 @@ impl<'a> Step<'a> {
             && self.args.iter().all(|&arg| {
                 module.type_of(arg).is_some_and(|ty| {
                     record::is_differentiable(ty)
-                        || (matches!(self.operator, Some(BuiltinId::Record | BuiltinId::Table))
-                            && record::is_passive(ty))
+                        || (matches!(
+                            self.operator,
+                            Some(BuiltinId::Record | BuiltinId::Table | BuiltinId::Tuple)
+                        ) && record::is_passive(ty))
                 })
             })
         {

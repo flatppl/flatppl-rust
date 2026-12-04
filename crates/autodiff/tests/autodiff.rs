@@ -269,6 +269,42 @@ outputs = (pair[1] * pair[2][1], pair[2][2])
 }
 
 #[test]
+fn mixed_tuple_inputs_keep_zero_slots_in_the_existing_query_abi() {
+    use flatppl_core::{ScalarType, Type};
+
+    let module = lower("p = (2.0, 4)\ninputs = p\noutputs = (2.0 * p[1], p[2])\n");
+    let real = Type::Scalar(ScalarType::Real);
+    let integer = Type::Scalar(ScalarType::Integer);
+    let cases = [
+        (
+            flatppl_autodiff::jvp(&module, &["p"]).unwrap(),
+            Type::Tuple(vec![real.clone(), integer.clone(), real.clone()].into()),
+        ),
+        (
+            flatppl_autodiff::vjp(&module, &["p"]).unwrap(),
+            Type::Tuple(
+                vec![
+                    real.clone(),
+                    integer,
+                    Type::Tuple(vec![real.clone(), real].into()),
+                ]
+                .into(),
+            ),
+        ),
+    ];
+    for (derivative, expected) in cases {
+        let output = derivative
+            .bindings()
+            .find(|(_, binding)| derivative.resolve(binding.name) == "outputs")
+            .unwrap()
+            .1
+            .rhs;
+        assert_eq!(derivative.type_of(output), Some(&expected));
+        lower(&flatppl_syntax::print(&derivative));
+    }
+}
+
+#[test]
 fn conditional_gradient_is_the_plain_chain_rule() {
     let module = lower(
         "

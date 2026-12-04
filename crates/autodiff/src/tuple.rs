@@ -4,7 +4,7 @@ use flatppl_core::BuiltinId;
 use flatppl_core::graph;
 use flatppl_core::{Module, Node, NodeId, Scalar, Type};
 
-use crate::{Emitter, record, tensor};
+use crate::{Emitter, Error, record, tensor};
 
 pub(super) fn access(module: &Module, args: &[NodeId], base: i64) -> bool {
     let [tuple, selector] = *args else {
@@ -43,7 +43,10 @@ pub(super) fn fill(
     items: &[Type],
     at: Option<(usize, NodeId)>,
 ) -> Option<NodeId> {
-    let values = items
+    let Type::Tuple(components) = Type::Tuple(items.into()).tangent_components()? else {
+        unreachable!()
+    };
+    let values = components
         .iter()
         .enumerate()
         .map(|(index, ty)| {
@@ -57,6 +60,35 @@ pub(super) fn fill(
         })
         .collect::<Option<Vec<_>>>()?;
     Some(graph::call(&mut emitter.module, BuiltinId::Tuple, &values))
+}
+
+pub(super) fn construct_tangent(
+    emitter: &mut Emitter,
+    primal: NodeId,
+    members: &[NodeId],
+    tangents: impl Iterator<Item = Option<NodeId>>,
+) -> Result<NodeId, Error> {
+    let Some(Type::Tuple(items)) = emitter.module.type_of(primal) else {
+        return Err(Error::new(Some(primal), "missing tuple constructor type"));
+    };
+    let Type::Tuple(components) = Type::Tuple(items.clone())
+        .tangent_components()
+        .ok_or_else(|| Error::new(Some(primal), "unsupported tuple derivative component"))?
+    else {
+        unreachable!()
+    };
+    let zero = crate::real(&mut emitter.module, 0.0);
+    let values = members
+        .iter()
+        .zip(components.iter())
+        .zip(tangents)
+        .map(|((&member, ty), tangent)| {
+            tangent
+                .or_else(|| tensor::fill_typed(emitter, zero, member, ty))
+                .ok_or_else(|| Error::new(Some(member), "cannot construct a tuple tangent zero"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(graph::call(&mut emitter.module, BuiltinId::Tuple, &values))
 }
 
 pub(super) fn add(emitter: &mut Emitter, items: &[Type], terms: &[NodeId]) -> NodeId {
