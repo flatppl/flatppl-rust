@@ -46,10 +46,20 @@ fn rewrite(module: &mut Module, node: NodeId, memo: &mut HashMap<NodeId, NodeId>
         return result;
     }
     let children = module.node(node).children();
-    let values: Vec<_> = children
+    let mut values: Vec<_> = children
         .iter()
         .map(|&child| rewrite(module, child, memo))
         .collect();
+    if matches!(module.node(node), Node::Call(call)
+        if call.head == CallHead::Builtin(BuiltinId::Ifelse) && values.len() == 3)
+        && !contains_draw(module, node)
+    {
+        for branch in &mut values[1..] {
+            if let Some(body) = factor_body(module, *branch) {
+                *branch = body;
+            }
+        }
+    }
     let result = if let Node::Call(call) = module.node(node)
         && matches!(call.head, CallHead::Builtin(BuiltinId::Functionof))
         && let Some(Inputs::Spec(formals)) = &call.inputs
@@ -68,11 +78,21 @@ fn rewrite(module: &mut Module, node: NodeId, memo: &mut HashMap<NodeId, NodeId>
 }
 
 fn factor_body(module: &mut Module, body: NodeId) -> Option<NodeId> {
+    // Stochastic nodes shared across scopes must still be named in their common
+    // outer scope. Their identity takes precedence over branch-local evaluation.
+    let guard_branches = !contains_draw(module, body);
     let mut uses = HashMap::new();
     let mut costs = HashMap::new();
     let mut order = Vec::new();
     uses.insert(body, 1usize);
-    let (size, _) = visit(module, body, &mut uses, &mut costs, &mut order)?;
+    let (size, _) = visit(
+        module,
+        body,
+        &mut uses,
+        &mut costs,
+        &mut order,
+        guard_branches,
+    )?;
     let shared_draw = uses
         .iter()
         .any(|(&node, &count)| count > 1 && crate::graph::draw_argument(module, node).is_some());
@@ -84,7 +104,7 @@ fn factor_body(module: &mut Module, body: NodeId) -> Option<NodeId> {
     let mut depths = HashMap::<NodeId, usize>::new();
     let mut printed: HashMap<NodeId, usize> = HashMap::new();
     for node in order {
-        let children = module.node(node).children();
+        let children = scoped_children(module, node, guard_branches);
         let values: Vec<_> = children.iter().map(|child| terms[child]).collect();
         let expression = if children == values {
             node
@@ -144,11 +164,15 @@ fn visit(
     uses: &mut HashMap<NodeId, usize>,
     costs: &mut HashMap<NodeId, (usize, bool)>,
     order: &mut Vec<NodeId>,
+    guard_branches: bool,
 ) -> Option<(usize, bool)> {
     if let Some(&info) = costs.get(&node) {
         return Some(info);
     }
-    let mut free_axis = matches!(module.node(node), Node::Axis(_));
+    let mut free_axis = matches!(module.node(node), Node::Axis(_))
+        || guard_branches
+            && matches!(module.node(node), Node::Call(call)
+            if call.head == CallHead::Builtin(BuiltinId::Ifelse));
     let mut size = 1usize;
     let Node::Call(call) = module.node(node) else {
         costs.insert(node, (size, free_axis));
@@ -158,9 +182,9 @@ fn visit(
     if call.inputs.is_some() {
         return None;
     }
-    for child in module.node(node).children() {
+    for child in scoped_children(module, node, guard_branches) {
         *uses.entry(child).or_default() += 1;
-        let (child_size, child_axis) = visit(module, child, uses, costs, order)?;
+        let (child_size, child_axis) = visit(module, child, uses, costs, order, guard_branches)?;
         size = size.saturating_add(child_size);
         free_axis |= child_axis;
     }
@@ -174,6 +198,34 @@ fn visit(
     costs.insert(node, (size, free_axis));
     order.push(node);
     Some((size, free_axis))
+}
+
+fn scoped_children(module: &Module, node: NodeId, guard_branches: bool) -> Vec<NodeId> {
+    // Branches are factored separately. Passing their shared work as an outer
+    // helper argument would evaluate an inactive branch before the condition.
+    if guard_branches
+        && matches!(module.node(node), Node::Call(call)
+        if call.head == CallHead::Builtin(BuiltinId::Ifelse))
+    {
+        Vec::new()
+    } else {
+        module.node(node).children()
+    }
+}
+
+fn contains_draw(module: &Module, root: NodeId) -> bool {
+    let mut pending = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if crate::graph::draw_argument(module, node).is_some() {
+            return true;
+        }
+        pending.extend(module.node(node).children());
+    }
+    false
 }
 
 fn free_locals(
@@ -307,5 +359,73 @@ mod tests {
                 .all(|diag| diag.severity != Severity::Error),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn shared_branch_work_stays_inside_its_condition() {
+        let mut module = flatppl_syntax::parse(
+            "f(x, y) = ifelse(y > 0.0, log(x), 0.0)\nx = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\noutputs = f(x, y)",
+        )
+        .unwrap();
+        let name = module.intern("f");
+        let binding = module.binding_by_name(name).unwrap();
+        let function = module.binding(binding).rhs;
+        let body = graph::expect_call(&module, function, BuiltinId::Functionof)
+            .unwrap()
+            .args[0];
+        let mut branches = graph::expect_call(&module, body, BuiltinId::Ifelse)
+            .unwrap()
+            .args
+            .to_vec();
+        for _ in 0..16 {
+            branches[1] = graph::call(&mut module, BuiltinId::Add, &[branches[1], branches[1]]);
+        }
+        let body = rebuild_with_children(&mut module, body, &branches);
+        let function = rebuild_with_children(&mut module, function, &[body]);
+        module.set_binding_rhs(binding, function);
+
+        factor_callables(&mut module);
+        let body = graph::expect_call(&module, module.binding(binding).rhs, BuiltinId::Functionof)
+            .unwrap()
+            .args[0];
+        assert!(graph::expect_call(&module, body, BuiltinId::Ifelse).is_some());
+        let source = flatppl_syntax::print(&module);
+        assert!(source.len() < 16_384);
+        let mut parsed = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut parsed);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diag| diag.severity != Severity::Error),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_draw_shared_across_a_branch_keeps_one_identity() {
+        let mut module = flatppl_syntax::parse(
+            "f(x, y) = draw(Normal(x, 1.0))\nx = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\noutputs = f(x, y)",
+        )
+        .unwrap();
+        let name = module.intern("f");
+        let binding = module.binding_by_name(name).unwrap();
+        let function = module.binding(binding).rhs;
+        let call = graph::expect_call(&module, function, BuiltinId::Functionof).unwrap();
+        let draw = call.args[0];
+        let Some(Inputs::Spec(formals)) = &call.inputs else {
+            unreachable!()
+        };
+        let formal = formals[1].1;
+        let y = module.alloc(Node::Ref(formal));
+        let zero = crate::real(&mut module, 0.0);
+        let condition = graph::call(&mut module, BuiltinId::Gt, &[y, zero]);
+        let branch = graph::call(&mut module, BuiltinId::Ifelse, &[condition, draw, zero]);
+        let body = graph::call(&mut module, BuiltinId::Add, &[branch, draw]);
+        let function = rebuild_with_children(&mut module, function, &[body]);
+        module.set_binding_rhs(binding, function);
+
+        factor_callables(&mut module);
+        let source = flatppl_syntax::print(&module);
+        assert_eq!(source.matches("draw(").count(), 1, "{source}");
     }
 }
