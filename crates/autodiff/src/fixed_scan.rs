@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use flatppl_core::graph::build_record;
 use flatppl_core::{
-    BindingId, Call, CallHead, Dim, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar, Symbol, Type,
+    BindingId, CallHead, Dim, Module, Node, NodeId, Ref, RefNs, Scalar, Symbol, Type,
 };
 
 use crate::{
@@ -164,9 +164,10 @@ impl Projection {
         let state_zero = self.carried(m, state_zero);
         let initial = self.carried(m, self.initial);
         let symbols = Fields::new(m, self.parameters.len());
-        let carry = local(m, "_ad_scan_reverse_carry");
-        let tick = local(m, "_ad_scan_reverse_index");
-        let context = local(m, "_ad_scan_reverse_context");
+        let mut inputs = Vec::new();
+        let carry = callbacks::callback_input(m, "ad_scan_reverse_carry", &mut inputs);
+        let tick = callbacks::callback_input(m, "ad_scan_reverse_index", &mut inputs);
+        let context = callbacks::callback_input(m, "ad_scan_reverse_context", &mut inputs);
 
         let context_fields = [
             (
@@ -234,7 +235,7 @@ impl Projection {
             m,
             &[(symbols.state, gradients[0]), (symbols.params, params)],
         );
-        let step = function(m, body, &[carry, tick, context]);
+        let step = callbacks::reify(m, body, inputs);
         let zero = crate::real(m, 0.0);
         let zeros: Vec<_> = symbols
             .parameters
@@ -281,9 +282,10 @@ impl Projection {
         let starting_tangent = self.carried(m, starting_tangent);
         let initial = self.carried(m, self.initial);
         let symbols = Fields::new(m, self.parameters.len());
-        let carry = local(m, "_ad_scan_forward_carry");
-        let time = local(m, "_ad_scan_forward_time");
-        let context = local(m, "_ad_scan_forward_context");
+        let mut inputs = Vec::new();
+        let carry = callbacks::callback_input(m, "ad_scan_forward_carry", &mut inputs);
+        let time = callbacks::callback_input(m, "ad_scan_forward_time", &mut inputs);
+        let context = callbacks::callback_input(m, "ad_scan_forward_context", &mut inputs);
         let zero = crate::real(m, 0.0);
         let dots: Vec<_> = (2..2 + self.parameters.len())
             .map(|i| tangent(i).unwrap_or(zero))
@@ -310,7 +312,7 @@ impl Projection {
         )?;
         let m = &mut emitter.module;
         let body = build_record(m, &[(symbols.state, primal), (symbols.tangent, result[0])]);
-        let function = function(m, body, &[carry, time, context]);
+        let function = callbacks::reify(m, body, inputs);
         let start = build_record(
             m,
             &[
@@ -655,33 +657,6 @@ fn field(module: &mut Module, record: NodeId, name: Symbol) -> NodeId {
 
 fn at(module: &mut Module, container: NodeId, selector: NodeId) -> NodeId {
     graph::call(module, BuiltinId::Get, &[container, selector])
-}
-
-fn local(module: &mut Module, name: &str) -> NodeId {
-    let name = module.intern(&format!("{name}_"));
-    module.alloc(Node::Ref(Ref {
-        ns: RefNs::Local,
-        name,
-    }))
-}
-
-fn function(module: &mut Module, body: NodeId, parameters: &[NodeId]) -> NodeId {
-    let parameters: Vec<_> = parameters
-        .iter()
-        .map(|&node| {
-            let Node::Ref(reference) = module.node(node) else {
-                unreachable!()
-            };
-            (reference.name, *reference)
-        })
-        .collect();
-    let name = flatppl_core::BuiltinId::Functionof;
-    module.alloc(Node::Call(Call {
-        head: CallHead::Builtin(name),
-        args: Box::new([body]),
-        named: Box::new([]),
-        inputs: Some(Inputs::Spec(parameters.into())),
-    }))
 }
 
 fn tuple(module: &mut Module, items: &[NodeId]) -> NodeId {
