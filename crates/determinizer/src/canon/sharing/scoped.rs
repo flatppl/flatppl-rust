@@ -89,7 +89,7 @@ pub(super) fn lift_broadcast(m: &mut Module, id: NodeId) -> Option<NodeId> {
 
 fn cell_children(m: &Module, id: NodeId) -> Vec<NodeId> {
     match m.node(id) {
-        Node::Call(c) if c.inputs.is_some() => Vec::new(),
+        Node::Call(c) if c.is_reification() => Vec::new(),
         node => node.children(),
     }
 }

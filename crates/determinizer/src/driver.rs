@@ -129,7 +129,25 @@ pub fn determinize_with_options_and_rules(
     options: &crate::LoweringOptions<'_>,
     rules: &RulePolicy,
 ) -> Result<Module, RefuseError> {
-    determinize_inner(m, bundle, roots, options, None, None, rules)
+    determinize_inner(m, bundle, roots, options, None, None, rules, false)
+}
+
+/// Lower measure queries before expression differentiation, preserving graph
+/// boundaries and draws until the derivative requests have consumed them.
+/// The returned graph still requires ordinary determinization after AD.
+pub fn prepare_graph_requests(
+    module: &Module,
+    bundle: &ModuleBundle,
+    roots: Option<&[Symbol]>,
+    options: &crate::LoweringOptions<'_>,
+    rules: &RulePolicy,
+) -> Result<Module, RefuseError> {
+    let options = crate::LoweringOptions {
+        disable_optimizations: true,
+        disable_sufficient_statistics: true,
+        ..*options
+    };
+    determinize_inner(module, bundle, roots, &options, None, None, rules, true)
 }
 
 /// Trace the actual lowering-time reductions without changing the result.
@@ -159,7 +177,7 @@ pub fn determinize_with_options_report_and_rules(
     report: &mut crate::ReductionReport,
     rules: &RulePolicy,
 ) -> Result<Module, RefuseError> {
-    determinize_inner(m, bundle, roots, options, Some(report), None, rules)
+    determinize_inner(m, bundle, roots, options, Some(report), None, rules, false)
 }
 
 /// Inspect source measures after dependency resolution and inference, before
@@ -201,6 +219,7 @@ pub fn determinize_with_sampling_report_and_rules(
         Some(reductions),
         Some(inspect),
         rules,
+        false,
     )
 }
 
@@ -215,6 +234,7 @@ struct SamplingInspection<'a> {
     refresh: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn determinize_inner(
     m: &Module,
     bundle: &ModuleBundle,
@@ -223,6 +243,7 @@ fn determinize_inner(
     mut report: Option<&mut crate::ReductionReport>,
     mut observer: Option<&mut dyn SamplingObserver>,
     rules: &RulePolicy,
+    graph_requests: bool,
 ) -> Result<Module, RefuseError> {
     let mut work = m.clone();
     let mut imports = crate::crossmodule::GraftState::default();
@@ -352,7 +373,7 @@ fn determinize_inner(
         }
 
         // Check for measure-layer nodes.
-        let target = find_measure_node(&work);
+        let target = find_measure_node(&work, graph_requests);
 
         match target {
             None => {
@@ -408,6 +429,14 @@ fn determinize_inner(
                 // rewrite, and before conformance, which the rewrite must pass.
                 if let Some(lowered) = lowered_stage(&work, options, rules) {
                     work = lowered;
+                }
+                if graph_requests {
+                    let _ = flatppl_infer::infer(&mut work);
+                    crate::graph_calls::specialize(&mut work);
+                    if let Some(roots) = roots {
+                        crate::canon::retain_reachable(&mut work, roots);
+                    }
+                    return Ok(work);
                 }
                 match crate::is_flatpdl_with_options(&work, options) {
                     Ok(()) => return Ok(work),
@@ -556,7 +585,7 @@ fn graft_application_callees(
 /// `rand(lawof(record(x = x)), rng)` query samples (and thereby legalises) the
 /// `x = draw(...)` binding it closes over, so it must fire before the
 /// source-order scan reaches that `draw` binding on its own and refuses it.
-fn find_measure_node(m: &Module) -> Option<(BindingId, NodeId)> {
+fn find_measure_node(m: &Module, graph_requests: bool) -> Option<(BindingId, NodeId)> {
     // `logdensityof` and `densityof` share the same query-first priority: a
     // `densityof(M, v)` pins latent draws exactly like `logdensityof(M, v)` does
     // (`densityof` lowers via the same core dispatch, wrapped in `exp`), so both
@@ -571,48 +600,57 @@ fn find_measure_node(m: &Module) -> Option<(BindingId, NodeId)> {
         ][..],
         &[BuiltinId::Rand][..],
     ] {
-        if let Some(hit) = find_op_node_in_scope(m, ops, true) {
+        if let Some(hit) = find_op_node_in_scope(m, ops, true, graph_requests) {
             return Some(hit);
         }
     }
-    if let Some(hit) = find_op_node(
+    if let Some(hit) = find_op_node_in_scope(
         m,
         &[
             BuiltinId::Logdensityof,
             BuiltinId::Densityof,
             BuiltinId::Totalmass,
         ],
+        false,
+        graph_requests,
     ) {
         return Some(hit);
     }
-    if let Some(hit) = find_op_node(m, &[BuiltinId::Rand]) {
+    if let Some(hit) = find_op_node_in_scope(m, &[BuiltinId::Rand], false, graph_requests) {
         return Some(hit);
     }
-    find_op_node(m, &[BuiltinId::LogIntervalMass])
-        .or_else(|| find_node(m, |id| is_measure_layer(m, id)))
+    find_op_node_in_scope(m, &[BuiltinId::LogIntervalMass], false, graph_requests).or_else(|| {
+        find_node_in_scope(m, false, graph_requests, |id| {
+            is_measure_layer(m, id)
+                && !(graph_requests && is_op(m, id, BuiltinId::Draw))
+                && !(graph_requests && crate::kernel::contains_graph_request(m, id))
+        })
+    })
 }
 
 /// Find the first node (outermost, BFS) whose builtin head is named one of
 /// `ops`, including broadcast density queries, scanning bindings in source order.
 fn find_op_node(m: &Module, ops: &[BuiltinId]) -> Option<(BindingId, NodeId)> {
-    find_op_node_in_scope(m, ops, false)
+    find_op_node_in_scope(m, ops, false, false)
 }
 
 fn find_op_node_in_scope(
     m: &Module,
     ops: &[BuiltinId],
     skip_reified: bool,
+    graph_requests: bool,
 ) -> Option<(BindingId, NodeId)> {
     let density_queries =
         ops.contains(&BuiltinId::Logdensityof) || ops.contains(&BuiltinId::Densityof);
-    find_node_in_scope(m, skip_reified, |id| {
-        matches!(m.node(id), Node::Call(c)
+    find_node_in_scope(m, skip_reified, false, |id| {
+        (matches!(m.node(id), Node::Call(c)
             if matches!(c.head, CallHead::Builtin(op) if ops.contains(&op)))
             || (density_queries
                 && crate::density::broadcast_query_head(m, id)
                     .is_some_and(|head| ops.contains(&head)))
             || (ops.contains(&BuiltinId::Totalmass)
-                && crate::density::integral::log_stable_interval_query(m, id).is_some())
+                && crate::density::integral::log_stable_interval_query(m, id).is_some()))
+            && (!graph_requests || !crate::kernel::contains_graph_request(m, id))
     })
 }
 
@@ -623,12 +661,13 @@ pub(crate) fn find_node(
     m: &Module,
     matches: impl Fn(NodeId) -> bool,
 ) -> Option<(BindingId, NodeId)> {
-    find_node_in_scope(m, false, matches)
+    find_node_in_scope(m, false, false, matches)
 }
 
 fn find_node_in_scope(
     m: &Module,
     skip_reified: bool,
+    skip_draws: bool,
     matches: impl Fn(NodeId) -> bool,
 ) -> Option<(BindingId, NodeId)> {
     let mut seen = vec![false; m.node_count()];
@@ -647,7 +686,10 @@ fn find_node_in_scope(
             if matches(id) {
                 return Some((bid, id));
             }
-            if skip_reified && matches!(m.node(id), Node::Call(c) if c.inputs.is_some()) {
+            if skip_reified && matches!(m.node(id), Node::Call(c) if c.is_reification()) {
+                continue;
+            }
+            if skip_draws && is_op(m, id, BuiltinId::Draw) {
                 continue;
             }
             m.for_each_child(id, |child| queue.push(child));
@@ -1321,7 +1363,7 @@ fn is_eliminable_measure_rhs(m: &Module, rhs: NodeId) -> bool {
 /// have been specialized. Its unresolved formal measure inputs are not queries
 /// of the enclosing module.
 fn is_reified_query(m: &Module, rhs: NodeId) -> bool {
-    if !matches!(m.node(rhs), Node::Call(c) if c.inputs.is_some()) {
+    if !matches!(m.node(rhs), Node::Call(c) if c.is_reification()) {
         return false;
     }
     let mut pending = vec![rhs];

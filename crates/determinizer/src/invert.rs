@@ -751,7 +751,7 @@ fn same_shape_broadcast_as_plain(
     let Node::Call(c) = m.node(node) else {
         return node;
     };
-    if c.inputs.is_some() {
+    if c.is_reification() {
         return node;
     }
     let children = m.node(node).children();

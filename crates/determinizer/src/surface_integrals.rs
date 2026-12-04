@@ -147,7 +147,7 @@ fn mass_expression(
             return Some(value);
         }
         match module.node(id) {
-            Node::Call(call) if call.inputs.is_some() => Some(id),
+            Node::Call(call) if call.is_reification() => Some(id),
             Node::Ref(reference) => substitutions
                 .iter()
                 .find(|(captured, _)| captured == reference)
@@ -207,7 +207,7 @@ fn captures(module: &Module, root: NodeId) -> Vec<(Ref, NodeId)> {
                     captures.push((*reference, id));
                 }
             }
-            Node::Call(call) if call.inputs.is_some() => {}
+            Node::Call(call) if call.is_reification() => {}
             node => node.for_each_child(|child| pending.push(child)),
         }
     }

@@ -148,7 +148,7 @@ fn captures(
                     result.push((capture, id));
                 }
             }
-            Node::Call(c) if c.inputs.is_some() => {}
+            Node::Call(c) if c.is_reification() => {}
             node => node.for_each_child(|child| stack.push(child)),
         }
     }
@@ -261,7 +261,7 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
                     pending.push(m.binding(binding).rhs);
                 }
             }
-            if !matches!(m.node(id), Node::Call(call) if call.inputs.is_some()) {
+            if !matches!(m.node(id), Node::Call(call) if call.is_reification()) {
                 pending.extend(m.node(id).children());
             }
         }
@@ -403,7 +403,7 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
                     };
                     matches.then_some(*value)
                 })
-                .or_else(|| matches!(m.node(id), Node::Call(c) if c.inputs.is_some()).then_some(id))
+                .or_else(|| matches!(m.node(id), Node::Call(c) if c.is_reification()).then_some(id))
         });
         let reify = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
         args[0] = m.alloc(Node::Call(Call {
@@ -444,7 +444,7 @@ fn expand_objects(
         return result;
     }
     memo.insert(id, id);
-    if matches!(m.node(id), Node::Call(c) if c.inputs.is_some()) {
+    if matches!(m.node(id), Node::Call(c) if c.is_reification()) {
         return id;
     }
     let resolved = resolve_ref_chain(m, id).0;
@@ -989,7 +989,7 @@ pub(crate) fn closed_function(
                 };
                 matches.then_some(*value)
             })
-            .or_else(|| matches!(m.node(id), Node::Call(c) if c.inputs.is_some()).then_some(id))
+            .or_else(|| matches!(m.node(id), Node::Call(c) if c.is_reification()).then_some(id))
     });
     let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let function = m.alloc(Node::Call(Call {

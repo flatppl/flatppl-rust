@@ -10,6 +10,7 @@ mod disintegrate;
 mod driver;
 mod extras;
 mod free_draw;
+mod graph_calls;
 mod invert;
 mod jointchain;
 mod kernel;
@@ -32,7 +33,7 @@ pub use driver::{
     determinize_with_options, determinize_with_options_and_report,
     determinize_with_options_and_rules, determinize_with_options_report_and_rules,
     determinize_with_roots, determinize_with_sampling_report,
-    determinize_with_sampling_report_and_rules, lowered_stage,
+    determinize_with_sampling_report_and_rules, lowered_stage, prepare_graph_requests,
 };
 pub use flatppl_model_analysis::{
     AnalysisError, ConjugateMatch, ConjugateRowId, CoordinatePrecision, GroupPartition,
