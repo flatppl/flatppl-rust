@@ -739,6 +739,10 @@ fn main() -> ExitCode {
                     flatppl_stablehlo::Dtype::F32
                 },
                 restrict_enzyme_compatible,
+                #[cfg(feature = "autodiff")]
+                source_derivative: !ad_wrt.is_empty(),
+                #[cfg(not(feature = "autodiff"))]
+                source_derivative: false,
                 check_parameters,
                 sufficient_statistics,
                 integration: numerical_integrals.then_some(flatppl_stablehlo::IntegrationOptions {
