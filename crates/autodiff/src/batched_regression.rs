@@ -7,7 +7,7 @@ use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CatalogueId, MemberId};
 use flatppl_core::{Dim, Module, Node, NodeId, Type};
 
-use crate::{Emitter, Error, Key, Mode, Query, Step, callbacks, contract, real, rules, tensor};
+use crate::{Boundary, Emitter, Error, Key, Mode, Step, callbacks, contract, real, rules, tensor};
 
 pub(super) fn rule(tag: CatalogueId) -> Option<(&'static str, &'static [&'static str])> {
     let CatalogueId::Member(MemberId::Regression(glm)) = tag else {
@@ -39,7 +39,7 @@ fn is_const(module: &Module, id: NodeId, op: BuiltinId) -> bool {
 
 pub(super) fn operands(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     node: NodeId,
 ) -> Option<(&'static str, Vec<NodeId>)> {
     if let Some(operands) = structural_operands(module, query, node) {
@@ -91,7 +91,7 @@ pub(super) fn operands(
 
 fn structural_operands(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     node: NodeId,
 ) -> Option<(&'static str, Vec<NodeId>)> {
     let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;

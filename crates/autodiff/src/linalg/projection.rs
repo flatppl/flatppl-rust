@@ -6,7 +6,7 @@ use flatppl_core::graph;
 use super::factorization::{field, guarded};
 use super::spectrum::{phase_separated, strict_extreme_mask};
 use super::*;
-use crate::{Key, Query};
+use crate::{Boundary, Key};
 
 pub(crate) fn is_eigen_projection(op: &str) -> bool {
     matches!(
@@ -17,7 +17,7 @@ pub(crate) fn is_eigen_projection(op: &str) -> bool {
 
 pub(crate) fn eigen_projection(
     m: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     broadcast: Option<(Option<BuiltinId>, &[NodeId])>,
 ) -> Option<(&'static str, Vec<NodeId>)> {
     let (part, [projected]) = broadcast? else {

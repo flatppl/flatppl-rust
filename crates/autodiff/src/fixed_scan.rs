@@ -14,8 +14,8 @@ use flatppl_core::{
 };
 
 use crate::{
-    Emitter, Error, Key, Mode, Plan, Query, REAL, Step, callbacks, combine_contributions,
-    forward_values, recurrence, reverse_values, rules, tensor,
+    Boundary, Emitter, Error, Input, Key, Mode, Plan, REAL, Step, callbacks, recurrence, rules,
+    tensor,
 };
 
 pub(super) const OP: &str = "fixed record scan projection";
@@ -427,14 +427,6 @@ impl Projection {
         };
         let mut module = emitter.module.clone();
         let originals: HashSet<_> = module.bindings().map(|(id, _)| id).collect();
-        let site = |name| {
-            module
-                .bindings()
-                .find(|(_, binding)| module.resolve(binding.name) == name)
-                .map(|(id, binding)| (id, binding.rhs))
-        };
-        let (inputs, old_input) = site("inputs").ok_or_else(refused)?;
-        let (outputs, old_output) = site("outputs").ok_or_else(refused)?;
         let first = tensor::int(&mut module, 1);
         let time = at(&mut module, self.sequence, first);
         // A tuple state enters as one argument per item.
@@ -460,16 +452,25 @@ impl Projection {
             .chain(self.parameters.iter().copied())
             .collect();
         let mut local = Vec::new();
-        let mut names = Vec::new();
+        let mut boundary = Boundary::default();
         for (i, arg) in base.into_iter().enumerate() {
-            let boundary = graph::call(&mut module, BuiltinId::Identity, &[arg]);
-            module.set_type(boundary, state_types.get(i).cloned().unwrap_or(REAL));
-            let value = recurrence::bind_value(&mut module, boundary, "_ad_scan_argument")
+            let argument = graph::call(&mut module, BuiltinId::Identity, &[arg]);
+            module.set_type(argument, state_types.get(i).cloned().unwrap_or(REAL));
+            let value = recurrence::bind_value(&mut module, argument, "_ad_scan_argument")
                 .ok_or_else(refused)?;
             let Node::Ref(reference) = module.node(value) else {
                 return Err(refused());
             };
-            names.push(module.resolve(reference.name).to_owned());
+            let name = reference.name;
+            let binding = module.binding_by_name(name).ok_or_else(refused)?;
+            boundary.inputs.insert(binding);
+            if i != arity {
+                boundary.wrt.push(Input {
+                    name,
+                    key: Key::Input(binding),
+                    reference: value,
+                });
+            }
             local.push(value);
         }
         let capture = if self.tuple_parameters {
@@ -509,62 +510,30 @@ impl Projection {
         } else {
             body
         };
-        let signature = graph::call(&mut module, BuiltinId::Tuple, &local);
-        module.set_binding_rhs(inputs, signature);
-        module.set_binding_rhs(outputs, body);
-        if let Some(diag) = flatppl_infer::infer(&mut module)
+        // The body is a scoped graph root, including when it has no module binding.
+        let (types, diagnostics) = flatppl_infer::infer_expression(&mut module, body, &[]);
+        if let Some(diag) = diagnostics
             .into_iter()
             .find(|d| d.severity == flatppl_infer::Severity::Error)
         {
             return Err(Error::new(Some(self.node), diag.message));
         }
-        let names: Vec<_> = names
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != arity)
-            .map(|(_, x)| x.as_str())
-            .collect();
-        let mode = match product {
-            Product::Forward(_) => Mode::Jvp,
-            Product::Reverse { .. } => Mode::Vjp,
-        };
-        let mut module = std::borrow::Cow::Owned(module);
-        let query = Query::read(&mut module, &names, mode)?;
-        let root = query.key(&module, body)?;
-        let mut plan = Plan::new(&module, &query, None);
+        for (node, ty) in types {
+            module.set_type(node, ty);
+        }
+        let root = boundary.key(&module, body)?;
+        let mut plan = Plan::new(&module, &boundary, None);
         plan.visit(root, 0)?;
+        let mut inner = Emitter::new(&module, &boundary.inputs, None);
+        inner.inline = true;
+        let (mode, directions) = match product {
+            Product::Forward(seeds) => (Mode::Jvp, self.spread(&mut inner.module, seeds)),
+            Product::Reverse { seed } => (Mode::Vjp, vec![seed]),
+        };
         let mut requests = BTreeSet::new();
         plan.collect_rules(mode, &mut requests);
         let rules = rules::Rules::load(requests)?;
-        let mut inner = Emitter::new(&module, &query);
-        inner.inline = true;
-        let derived = match product {
-            Product::Forward(seeds) => {
-                let seeds = self.spread(&mut inner.module, seeds);
-                let tangents = query
-                    .wrt
-                    .iter()
-                    .zip(&seeds)
-                    .map(|(input, &seed)| (Key::Input(input.binding), seed))
-                    .collect();
-                let result = forward_values(&mut inner, &plan, &rules, tangents)?;
-                vec![match result.get(&root) {
-                    Some(&result) => result,
-                    None => inner.zero_like(body)?,
-                }]
-            }
-            Product::Reverse { seed } => {
-                let mut result = reverse_values(&mut inner, &plan, &rules, &[root], &[seed], mode)?;
-                query
-                    .wrt
-                    .iter()
-                    .map(|input| match result.remove(&Key::Input(input.binding)) {
-                        Some(terms) => combine_contributions(&mut inner, input.reference, terms),
-                        None => inner.zero_like(input.reference),
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?
-            }
-        };
+        let derived = plan.product(&mut inner, &rules, &[root], &[body], &directions, mode)?;
         let actual: Vec<_> = self
             .spread(&mut inner.module, &state_time[..1])
             .into_iter()
@@ -611,8 +580,6 @@ impl Projection {
             let fields: Vec<_> = names.into_iter().zip(items).collect();
             derivative.insert(0, build_record(&mut inner.module, &fields));
         }
-        inner.module.set_binding_rhs(inputs, old_input);
-        inner.module.set_binding_rhs(outputs, old_output);
         let temporary: HashSet<_> = local
             .iter()
             .filter_map(|&arg| match module.node(arg) {

@@ -5,7 +5,7 @@ use flatppl_core::ConstRef;
 use flatppl_core::graph;
 
 use super::*;
-use crate::{Key, Query};
+use crate::{Boundary, Key};
 
 pub(crate) fn is_matexp_projection(op: &str) -> bool {
     matches!(op, "matexp real projection" | "matexp imag projection")
@@ -13,7 +13,7 @@ pub(crate) fn is_matexp_projection(op: &str) -> bool {
 
 pub(crate) fn matexp_projection(
     m: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     broadcast: Option<(Option<BuiltinId>, &[NodeId])>,
 ) -> Option<(&'static str, Vec<NodeId>)> {
     let (part, [projected]) = broadcast? else {

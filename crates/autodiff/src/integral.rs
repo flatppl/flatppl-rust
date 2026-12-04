@@ -5,7 +5,9 @@ use flatppl_core::graph;
 use flatppl_core::graph::{build_record, rebuild_with_children};
 use flatppl_core::{CallHead, Dim, Scalar, Type};
 
-use crate::{Emitter, Error, HashMap, HashSet, Key, Mode, Module, Node, NodeId, Plan, Query, Step};
+use crate::{
+    Boundary, Emitter, Error, HashMap, HashSet, Key, Mode, Module, Node, NodeId, Plan, Step,
+};
 use crate::{combine_contributions, forward_values, real, reverse_values, rules::Rules, tensor};
 
 pub(super) struct Scope<'a> {
@@ -73,7 +75,7 @@ pub(super) fn visit<'a>(
         }
     }
     for input in &outer.query.wrt {
-        let key = Key::Input(input.binding);
+        let key = input.key;
         if plan.activity.get(&key) == Some(&true) {
             outer.visit(key, depth + 1)?;
             targets.push(Some(key));
@@ -126,7 +128,7 @@ impl<'a> Scope<'a> {
             .wrt
             .iter()
             .filter_map(|input| {
-                let key = Key::Input(input.binding);
+                let key = input.key;
                 let terms = contributions.remove(&key)?;
                 Some(
                     combine_contributions(emitter, input.reference, terms)
@@ -584,7 +586,7 @@ fn substitute(module: &mut Module, id: NodeId, values: &mut HashMap<NodeId, Node
 
 fn find_cuts(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     body: NodeId,
     axes: &[[NodeId; 3]],
 ) -> Result<Breakpoints, Error> {
@@ -658,7 +660,7 @@ fn find_cuts(
 
 fn get_cut<'a>(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     indices: &mut HashMap<Key, usize>,
     breakpoints: &'a mut Breakpoints,
     value: NodeId,
@@ -678,7 +680,7 @@ fn get_cut<'a>(
 
 fn integrand_dependencies(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     coordinates: &HashSet<NodeId>,
     terms: &[NodeId],
 ) -> Result<(bool, bool), Error> {
@@ -691,8 +693,8 @@ fn integrand_dependencies(
             continue;
         }
         match query.key(module, term)? {
-            Key::Input(binding) => {
-                active |= query.wrt.iter().any(|input| input.binding == binding);
+            key @ (Key::Input(_) | Key::Local(_)) => {
+                active |= query.wrt.iter().any(|input| input.key == key);
             }
             Key::Node(node) => {
                 point |= coordinates.contains(&node);
