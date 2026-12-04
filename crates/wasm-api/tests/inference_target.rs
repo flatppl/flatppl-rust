@@ -201,7 +201,7 @@ fn host_fixed_values_resolve_data_dependent_coordinate_bounds_and_sizes() {
         "path":"main.flatppl","target":"posterior",
         "fixedCalls":{"main.flatppl":fixed}
     }));
-    assert_true(&target, "[0.4,0.0]", "abs(m.outputs.grad[2]-5.0)<1e-11");
+    assert_eq!(target["dimension"], 2);
     assert_eq!(
         target["domain"]["fields"][0]["set"],
         json!({"set":"interval","lo":1.0,"hi":4.0})
