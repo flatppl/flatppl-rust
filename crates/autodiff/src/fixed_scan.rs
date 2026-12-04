@@ -124,9 +124,12 @@ impl Projection {
             .and_then(|node| graph::expect_call(module, node, BuiltinId::Tuple));
         let parameters = tuple.map_or_else(|| vec![params], |call| call.args.to_vec());
         if parameters.is_empty()
-            || parameters
-                .iter()
-                .any(|&arg| module.type_of(arg) != Some(&REAL))
+            || parameters.iter().any(|&arg| {
+                !matches!(
+                    tensor::real_shape(module, arg),
+                    Some([] | [Dim::Static(1..)])
+                )
+            })
         {
             return None;
         }
@@ -159,6 +162,11 @@ impl Projection {
         bar: NodeId,
     ) -> Result<Vec<NodeId>, Error> {
         let state_zero = emitter.zero_like(self.initial)?;
+        let parameter_zeros: Vec<_> = self
+            .parameters
+            .iter()
+            .map(|&parameter| emitter.zero_like(parameter))
+            .collect::<Result<_, _>>()?;
         let primal_scan = emitter.primal(self.scan);
         let m = &mut emitter.module;
         let state_zero = self.carried(m, state_zero);
@@ -214,7 +222,7 @@ impl Projection {
         let time = at(m, context_times, tick);
         let args = parameter_fields(m, context_params, &symbols.parameters);
         let incoming = build_record(m, &incoming_fields);
-        let (_, gradients) = self.local_products(
+        let (_, gradients, guard) = self.local_products(
             emitter,
             &[state, time],
             &args,
@@ -235,12 +243,21 @@ impl Projection {
             m,
             &[(symbols.state, gradients[0]), (symbols.params, params)],
         );
+        let body = if let Some(condition) = guard {
+            let unchanged = build_record(
+                m,
+                &[(symbols.state, incoming), (symbols.params, carry_params)],
+            );
+            graph::call(m, BuiltinId::Ifelse, &[condition, body, unchanged])
+        } else {
+            body
+        };
         let step = callbacks::reify(m, body, inputs);
-        let zero = crate::real(m, 0.0);
         let zeros: Vec<_> = symbols
             .parameters
             .iter()
-            .map(|&name| (name, zero))
+            .copied()
+            .zip(parameter_zeros)
             .collect();
         let params_zero = build_record(m, &zeros);
         let start = build_record(
@@ -278,6 +295,12 @@ impl Projection {
             Some(node) => node,
             None => emitter.zero_like(self.initial)?,
         };
+        let dots: Vec<_> = (2..2 + self.parameters.len())
+            .map(|i| match tangent(i) {
+                Some(node) => Ok(node),
+                None => emitter.zero_like(self.parameters[i - 2]),
+            })
+            .collect::<Result<_, _>>()?;
         let m = &mut emitter.module;
         let starting_tangent = self.carried(m, starting_tangent);
         let initial = self.carried(m, self.initial);
@@ -286,10 +309,6 @@ impl Projection {
         let carry = callbacks::callback_input(m, "ad_scan_forward_carry", &mut inputs);
         let time = callbacks::callback_input(m, "ad_scan_forward_time", &mut inputs);
         let context = callbacks::callback_input(m, "ad_scan_forward_context", &mut inputs);
-        let zero = crate::real(m, 0.0);
-        let dots: Vec<_> = (2..2 + self.parameters.len())
-            .map(|i| tangent(i).unwrap_or(zero))
-            .collect();
         let params = named_parameters(m, &symbols.parameters, &self.parameters);
         let param_tangents = named_parameters(m, &symbols.parameters, &dots);
         let context_value = build_record(
@@ -303,7 +322,7 @@ impl Projection {
         let args = parameter_fields(m, params, &symbols.parameters);
         let mut seeds = vec![state_d];
         seeds.extend(parameter_fields(m, param_tangents, &symbols.parameters));
-        let (primal, result) = self.local_products(
+        let (primal, result, guard) = self.local_products(
             emitter,
             &[state, time],
             &args,
@@ -312,6 +331,12 @@ impl Projection {
         )?;
         let m = &mut emitter.module;
         let body = build_record(m, &[(symbols.state, primal), (symbols.tangent, result[0])]);
+        let body = if let Some(condition) = guard {
+            let unchanged = build_record(m, &[(symbols.state, state), (symbols.tangent, state_d)]);
+            graph::call(m, BuiltinId::Ifelse, &[condition, body, unchanged])
+        } else {
+            body
+        };
         let function = callbacks::reify(m, body, inputs);
         let start = build_record(
             m,
@@ -420,7 +445,7 @@ impl Projection {
         parameters: &[NodeId],
         scope: &[NodeId],
         product: Product<'_>,
-    ) -> Result<(NodeId, Vec<NodeId>), Error> {
+    ) -> Result<(NodeId, Vec<NodeId>, Option<NodeId>), Error> {
         let refused = || {
             Error::new(
                 Some(self.node),
@@ -457,7 +482,14 @@ impl Projection {
         let mut boundary = Boundary::default();
         for (i, arg) in base.into_iter().enumerate() {
             let argument = graph::call(&mut module, BuiltinId::Identity, &[arg]);
-            module.set_type(argument, state_types.get(i).cloned().unwrap_or(REAL));
+            let ty = state_types.get(i).cloned().unwrap_or_else(|| {
+                if i == arity {
+                    REAL
+                } else {
+                    module.type_of(arg).cloned().unwrap_or(REAL)
+                }
+            });
+            module.set_type(argument, ty);
             let value = recurrence::bind_value(&mut module, argument, "_ad_scan_argument")
                 .ok_or_else(refused)?;
             let Node::Ref(reference) = module.node(value) else {
@@ -496,6 +528,20 @@ impl Projection {
             0,
         )
         .ok_or_else(refused)?;
+        // A state-freezing branch must guard the complete local product. Masking
+        // its seed still evaluates the inactive update (and can create 0 * NaN).
+        let branches =
+            graph::expect_call(&module, body, BuiltinId::Ifelse).map(|call| call.args.to_vec());
+        let (body, guard) = match branches.as_deref() {
+            Some(&[condition, update, unchanged]) if unchanged == state => {
+                (update, Some(condition))
+            }
+            Some(&[condition, unchanged, update]) if unchanged == state => {
+                let active = graph::call(&mut module, BuiltinId::Lnot, &[condition]);
+                (update, Some(active))
+            }
+            _ => (body, None),
+        };
         // The derivative scans carry a record, so a tuple step result is read item by
         // item into one.
         let body = if self.items.is_some() {
@@ -571,6 +617,7 @@ impl Projection {
             .ok_or_else(refused)
         };
         let primal = rewrite(body)?;
+        let guard = guard.map(&mut rewrite).transpose()?;
         let mut derivative = derived
             .into_iter()
             .map(rewrite)
@@ -597,7 +644,7 @@ impl Projection {
         inner.module.retain_bindings(&retained);
         emitter.module = inner.module;
         emitter.folded.extend(inner.folded);
-        Ok((primal, derivative))
+        Ok((primal, derivative, guard))
     }
 }
 
