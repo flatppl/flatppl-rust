@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 flatppl-bundle = { path = "../bundle", features = ["source"] }
 flatppl-core = { path = "../core" }
+flatppl-coordinates = { path = "../coordinates" }
 flatppl-syntax = { path = "../syntax" }
 flatppl-infer = { path = "../infer" }
 flatppl-determinizer = { path = "../determinizer" }

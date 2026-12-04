@@ -11755,19 +11755,7 @@ fn set_call_valueset_at(
                 .unwrap_or(ValueSet::Unknown)
         }
         "interval" => {
-            let bound = |n: Option<&NodeId>| match n.map(|&n| inf.module.node(n).clone()) {
-                Some(Node::Lit(Scalar::Real(r))) => Some(r),
-                Some(Node::Lit(Scalar::Int(i))) => Some(i as f64),
-                Some(Node::Const(sym))
-                    if inf.module.const_of(sym) == Some(ConstRef::Builtin(BuiltinId::Inf)) =>
-                {
-                    Some(f64::INFINITY)
-                }
-                Some(Node::Call(neg)) if matches!(neg.head, CallHead::Builtin(BuiltinId::Neg)) => {
-                    bound_of(inf, neg.args.first().copied()).map(|b| -b)
-                }
-                _ => None,
-            };
+            let bound = |node: Option<&NodeId>| node.and_then(|&node| written_scalar(inf, node));
             match (bound(c.args.first()), bound(c.args.get(1))) {
                 (Some(lo), Some(hi)) => ValueSet::Interval(lo, hi),
                 _ => ValueSet::Unknown,
@@ -11888,20 +11876,6 @@ fn set_expr_valueset_at(
             inf.lookup_valueset(node)
         }
         _ => ValueSet::Unknown,
-    }
-}
-
-/// A literal numeric bound (used by the `interval` reader above for `neg`).
-fn bound_of(inf: &Inferencer<'_, '_>, node: Option<NodeId>) -> Option<f64> {
-    match node.map(|n| inf.module.node(n)) {
-        Some(Node::Lit(Scalar::Real(r))) => Some(*r),
-        Some(Node::Lit(Scalar::Int(i))) => Some(*i as f64),
-        Some(Node::Const(sym))
-            if inf.module.const_of(*sym) == Some(ConstRef::Builtin(BuiltinId::Inf)) =>
-        {
-            Some(f64::INFINITY)
-        }
-        _ => None,
     }
 }
 

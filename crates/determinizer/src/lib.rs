@@ -24,7 +24,9 @@ mod refuse;
 mod sample;
 mod stdfn;
 mod surface_integrals;
-pub use canon::{has_alias_chains, prepare_serialization, resolve_alias_chains};
+pub use canon::{
+    has_alias_chains, prepare_serialization, resolve_alias_chains, resolve_fixed_values,
+};
 pub use conformance::{is_flatpdl, is_flatpdl_with_options};
 pub use crossmodule::{Grafted, Import, graft_imports};
 pub use disintegrate::{rewrite_restrict, split_disintegrate};

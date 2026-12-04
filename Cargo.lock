@@ -857,6 +857,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flatppl-coordinates"
+version = "0.1.0"
+dependencies = [
+ "flatppl-core",
+ "serde",
+]
+
+[[package]]
 name = "flatppl-core"
 version = "0.1.0"
 dependencies = [
@@ -872,6 +880,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "csv",
+ "flatppl-core",
  "half",
  "serde",
  "serde_json",
@@ -934,6 +943,7 @@ version = "0.1.0"
 dependencies = [
  "flatppl-autodiff",
  "flatppl-bundle",
+ "flatppl-coordinates",
  "flatppl-core",
  "flatppl-data",
  "flatppl-determinizer",
@@ -1093,7 +1103,9 @@ version = "0.1.0"
 dependencies = [
  "flatppl-autodiff",
  "flatppl-bundle",
+ "flatppl-coordinates",
  "flatppl-core",
+ "flatppl-data",
  "flatppl-determinizer",
  "flatppl-fileaccess",
  "flatppl-formula",

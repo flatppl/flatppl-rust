@@ -6,34 +6,34 @@ use flatppl_core::{BuiltinId, Idx, Module, Node, NodeId, RefNs, Scalar};
 use flatppl_fileaccess::Location;
 use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
-struct Request {
-    source: String,
-    path: Option<String>,
+#[derive(Clone, Deserialize)]
+pub(crate) struct Request {
+    pub source: String,
+    pub path: Option<String>,
     #[serde(default)]
-    sources: HashMap<String, String>,
+    pub sources: HashMap<String, String>,
     #[serde(default)]
-    resolutions: BTreeMap<String, Edges>,
+    pub resolutions: BTreeMap<String, Edges>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
-struct Edges {
+pub(crate) struct Edges {
     #[serde(default)]
-    modules: HashMap<String, String>,
+    pub modules: HashMap<String, String>,
     #[serde(default)]
-    data: HashMap<String, String>,
+    pub data: HashMap<String, String>,
 }
 
 #[derive(Serialize)]
-struct Response {
-    source: String,
-    sources: BTreeMap<String, String>,
+pub(crate) struct Response {
+    pub source: String,
+    pub sources: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    resolutions: Option<BTreeMap<String, Edges>>,
+    pub resolutions: Option<BTreeMap<String, Edges>>,
 }
 
 #[derive(Serialize)]
-struct Failure {
+pub(crate) struct Failure {
     message: String,
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,8 +60,14 @@ pub fn expand_derivatives_str(input: &str) -> Result<String, String> {
     }
 }
 
-fn expand(request: &Request, path: &str) -> Result<Response, Failure> {
-    let mut root = flatppl_syntax::parse(&request.source)
+pub(crate) struct Resolved {
+    pub module: Module,
+    pub bundle: flatppl_infer::ModuleBundle,
+    pub data_keys: HashMap<String, String>,
+}
+
+pub(crate) fn resolve(request: &Request, path: &str) -> Result<Resolved, Failure> {
+    let root = flatppl_syntax::parse(&request.source)
         .map_err(|error| failure(path, &request.source, error.span, error.message))?;
     let modules = request
         .resolutions
@@ -98,6 +104,19 @@ fn expand(request: &Request, path: &str) -> Result<Response, Failure> {
         );
         bundle.insert(path, Arc::new(module));
     }
+    Ok(Resolved {
+        module: root,
+        bundle,
+        data_keys,
+    })
+}
+
+pub(crate) fn expand(request: &Request, path: &str) -> Result<Response, Failure> {
+    let Resolved {
+        module: mut root,
+        mut bundle,
+        data_keys,
+    } = resolve(request, path)?;
     let mut changed = BTreeMap::new();
     let mut resolutions = request.resolutions.clone();
     let mut added = false;
@@ -134,7 +153,7 @@ fn expand(request: &Request, path: &str) -> Result<Response, Failure> {
     })
 }
 
-fn register_data(
+pub(crate) fn register_data(
     module: &Module,
     path: &str,
     data_keys: &HashMap<String, String>,
@@ -347,7 +366,12 @@ fn rebase_data(
     }
 }
 
-fn failure(path: &str, source: &str, span: Option<(u32, u32)>, message: String) -> Failure {
+pub(crate) fn failure(
+    path: &str,
+    source: &str,
+    span: Option<(u32, u32)>,
+    message: String,
+) -> Failure {
     Failure {
         message,
         path: path.to_string(),
