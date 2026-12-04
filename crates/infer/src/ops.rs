@@ -21,6 +21,7 @@ use crate::rule::RuleStep::Ready;
 use crate::rule::{LocalTargets, RuleStep};
 use crate::trace::{Inferencer, join_phase};
 
+mod ad;
 mod pyhf;
 mod tilt;
 
@@ -72,7 +73,7 @@ pub(crate) fn call_rule(
     named: &[NamedInfo],
     joined: Phase,
 ) -> RuleStep<(Type, Phase)> {
-    let failed = if call.inputs.is_none() {
+    let failed = if !call.is_reification() {
         args.iter()
             .map(|(_, ty, _)| ty)
             .chain(named.iter().map(|(_, _, ty, _)| ty))
@@ -182,6 +183,9 @@ fn op_rule(
         .expect("user calls handled above")
         .to_string();
     let op = call.head.builtin();
+    if let Some(ty) = ad::call_type(inf, id, call, args, named) {
+        return Ready((ty, joined));
+    }
     if matches!(name.as_str(), "load_module" | "load_data")
         && let Some(source) = named_or_positional_node(inf.module, named, args, "source", 0)
         && let Some(value) = written_string(inf, source)
@@ -203,7 +207,7 @@ fn op_rule(
     // Reified callables (`functionof` / `kernelof`) — typed by their boundary
     // + body. The phase follows the CAPTURED ancestors, so the rule returns it
     // rather than assuming `%fixed`; see [`reification_type`].
-    if call.inputs.is_some()
+    if call.is_reification()
         && let Some(op) = op
     {
         return Ready(reification_type(inf, id, call, op, args));
@@ -2368,6 +2372,8 @@ fn non_measure_kind(t: &Type) -> Option<&'static str> {
         Type::Likelihood { .. } => Some("a likelihood"),
         Type::RngState => Some("an rng state"),
         Type::Module => Some("a module"),
+        Type::Tangent(_) => Some("a tangent"),
+        Type::Cotangent(_) => Some("a cotangent"),
     }
 }
 
@@ -4094,6 +4100,10 @@ fn set_element_type_at(
         Node::Call(c) => match c.head {
             flatppl_core::CallHead::Builtin(op) => match module.resolve(op).to_string().as_str() {
                 "interval" => Type::Scalar(ScalarType::Real),
+                "tangentset" | "cotangentset" => {
+                    let c = c.clone();
+                    ad::set_member(inf, &c)
+                }
                 "cartpow" => {
                     // `cartpow(S, size)` where `size` is an integer (1-D) or a
                     // vector of positive integers (multi-axis), §03 "Cartesian
@@ -5752,6 +5762,7 @@ fn unbound_parameter(
                     return Some(node);
                 }
                 pending.extend(inf.module.node(node).children());
+                pending.extend(inf.module.derivative_boundary_nodes(node));
             }
             _ => {}
         }
@@ -5800,7 +5811,7 @@ fn undeclared_placeholders(
                 continue;
             }
             Node::Call(c)
-                if c.inputs.is_some()
+                if c.is_reification()
                     && matches!(
                         c.head,
                         CallHead::Builtin(BuiltinId::Functionof | BuiltinId::Kernelof)
@@ -5811,7 +5822,7 @@ fn undeclared_placeholders(
             _ => {}
         }
         let start = pending.len();
-        module.node(id).for_each_child(|child| pending.push(child));
+        module.for_each_child(id, |child| pending.push(child));
         pending[start..].reverse();
     }
     found
@@ -5907,7 +5918,7 @@ fn captured_draws(
             // A `%local` placeholder is this reification's own input, and a
             // cross-module binding cannot be stochastic (see above).
             Node::Ref(_) => continue,
-            Node::Call(c) if c.inputs.is_some() => {
+            Node::Call(c) if c.is_reification() => {
                 let head_is =
                     |n: &str| matches!(c.head, CallHead::Builtin(h) if module.resolve(h) == n);
                 // `kernelof` absorbs its whole body; and a reification that
@@ -5959,6 +5970,7 @@ fn captured_draws(
                 .node(id)
                 .children()
                 .into_iter()
+                .chain(module.derivative_boundary_nodes(id).iter().copied())
                 .rev()
                 .map(|c| (c, scope)),
         );
@@ -7056,7 +7068,7 @@ fn reified_body(inf: &Inferencer<'_, '_>, mut node: NodeId) -> Option<NodeId> {
                 let binding = inf.module.binding_by_name(r.name)?;
                 node = inf.module.binding(binding).rhs;
             }
-            Node::Call(c) if c.inputs.is_some() => return c.args.first().copied(),
+            Node::Call(c) if c.is_reification() => return c.args.first().copied(),
             _ => return None,
         }
     }
@@ -7463,7 +7475,7 @@ pub(crate) fn local_reification(
                 let binding = inf.module.binding_by_name(r.name)?;
                 node = inf.module.binding(binding).rhs;
             }
-            Node::Call(c) if c.inputs.is_some() => return Some((node, *c.args.first()?)),
+            Node::Call(c) if c.is_reification() => return Some((node, *c.args.first()?)),
             Node::Call(c) if matches!(c.head, CallHead::User(_)) => {
                 node = crate::callable::forwarded_result(inf, node)?;
             }
@@ -7510,7 +7522,7 @@ fn collect_local_refs(inf: &Inferencer<'_, '_>, body: NodeId) -> HashMap<Symbol,
             }
             Node::Call(c) => {
                 let inner = match input_entries(inf, id) {
-                    Some(entries) if c.inputs.is_some() => {
+                    Some(entries) if c.is_reification() => {
                         let mut names = (*shadowed).clone();
                         names.extend(
                             entries
@@ -7527,6 +7539,12 @@ fn collect_local_refs(inf: &Inferencer<'_, '_>, body: NodeId) -> HashMap<Symbol,
                 }
                 stack.extend(c.args.iter().map(|&a| (a, Rc::clone(&inner))));
                 stack.extend(c.named.iter().map(|n| (n.value, Rc::clone(&inner))));
+                stack.extend(
+                    inf.module
+                        .derivative_boundary_nodes(id)
+                        .iter()
+                        .map(|&node| (node, Rc::clone(&inner))),
+                );
             }
             _ => {}
         }
@@ -8886,7 +8904,7 @@ enum SpecialArity {
 /// from the row and returns before this table is consulted, and duplicating the
 /// count here would give one rule two sources. `functionof` and `kernelof` are
 /// absent for a different reason: a reification is typed on the
-/// `call.inputs.is_some()` path, which returns above this check. `ksuperpose` is
+/// `call.is_reification()` path, which returns above this check. `ksuperpose` is
 /// absent for a third: [`ksuperpose_type`] already implements the same §04 rule
 /// with a message naming its two inputs, so a second copy here would report one
 /// defect twice in different words.
@@ -9743,6 +9761,8 @@ fn describe_seed(ty: &Type) -> String {
         Type::Record(fields) => format!("a {}-field record", fields.len()),
         Type::Table { columns, .. } => format!("a {}-column table", columns.len()),
         Type::Tuple(parts) => format!("a {}-component tuple", parts.len()),
+        Type::Tangent(_) => "a tangent".to_string(),
+        Type::Cotangent(_) => "a cotangent".to_string(),
         Type::RngState => "an RNG state".to_string(),
         Type::Module => "a module reference".to_string(),
         Type::Measure { .. } => "a measure".to_string(),
@@ -10217,6 +10237,8 @@ fn shape_mismatch(shape: ParamShape, ty: &Type) -> Option<String> {
         Type::Record(_) => "a record",
         Type::Tuple(_) => "a tuple",
         Type::Table { .. } => "a table",
+        Type::Tangent(_) => "a tangent",
+        Type::Cotangent(_) => "a cotangent",
         Type::Measure { .. } => "a measure",
         Type::Kernel { .. } => "a kernel",
         Type::Function { .. } => "a function",
@@ -10232,7 +10254,10 @@ fn shape_mismatch(shape: ParamShape, ty: &Type) -> Option<String> {
 pub(crate) fn first_failed(ty: &Type) -> Option<Type> {
     match ty {
         Type::Failed(_) => Some(ty.clone()),
-        Type::Array { elem, .. } | Type::TVector { elem, .. } => first_failed(elem),
+        Type::Array { elem, .. }
+        | Type::TVector { elem, .. }
+        | Type::Tangent(elem)
+        | Type::Cotangent(elem) => first_failed(elem),
         Type::Record(fields)
         | Type::Table {
             columns: fields, ..
@@ -11280,7 +11305,7 @@ pub(crate) fn call_valueset(
         return Ready(ValueSet::Unknown);
     };
     // Reifications are callables, not values.
-    if call.inputs.is_some() {
+    if call.is_reification() {
         return Ready(ValueSet::Unknown);
     }
     Ready(match op {
@@ -11293,6 +11318,12 @@ pub(crate) fn call_valueset(
         | BuiltinId::Zerosum
         | BuiltinId::Cartpow
         | BuiltinId::Cartprod => set_call_valueset(inf, call),
+        BuiltinId::TangentSet | BuiltinId::CotangentSet => {
+            let input = ad::set_input(inf.module, call);
+            set_expr_valueset(inf, input)
+                .free_tangent_set()
+                .unwrap_or(ValueSet::Unknown)
+        }
         // Parameters / loaded sets.
         BuiltinId::Elementof | BuiltinId::External => {
             set_expr_valueset(inf, args.first().map(|a| a.0))
@@ -11717,6 +11748,12 @@ fn set_call_valueset_at(
         return ValueSet::Unknown;
     };
     match inf.module.resolve(op).to_string().as_str() {
+        "tangentset" | "cotangentset" => {
+            let input = ad::set_input(inf.module, c);
+            set_expr_valueset(inf, input)
+                .free_tangent_set()
+                .unwrap_or(ValueSet::Unknown)
+        }
         "interval" => {
             let bound = |n: Option<&NodeId>| match n.map(|&n| inf.module.node(n).clone()) {
                 Some(Node::Lit(Scalar::Real(r))) => Some(r),
@@ -12236,7 +12273,7 @@ pub(crate) fn fill_mass(
     if mass != Mass::Deferred {
         return Type::Measure { domain, mass };
     }
-    if callee.is_some() || call.inputs.is_some() {
+    if callee.is_some() || call.is_reification() {
         // User calls (including applied §09 catalogue distribution references)
         // had their mass set at construction — a catalogue distribution carries
         // its `MassTag`-derived mass (Normalized/Finite) out of

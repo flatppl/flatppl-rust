@@ -256,7 +256,7 @@ fn applied_body(module: &Module, mut callee: NodeId) -> Option<NodeId> {
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
                 callee = module.binding(module.binding_by_name(r.name)?).rhs;
             }
-            Node::Call(c) if c.inputs.is_some() => return c.args.first().copied(),
+            Node::Call(c) if c.is_reification() => return c.args.first().copied(),
             _ => return None,
         }
     }
