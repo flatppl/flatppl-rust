@@ -1,6 +1,7 @@
 //! A tuple accumulator (§04 "Folds and scans") differentiates through the same
 //! loop-preserving reverse and forward scans as a record accumulator.
 use flatppl_autodiff::{determinize_query, gradient, jvp, vjp};
+use flatppl_core::{Idx, Inputs, Node, NodeId, RefNs};
 use flatppl_infer::{ModuleBundle, Severity};
 
 fn derivatives(source: &str) -> Vec<String> {
@@ -17,6 +18,20 @@ fn derivatives(source: &str) -> Vec<String> {
             let derivative = differentiate(&deterministic, &["a"]).unwrap();
             let text = flatppl_syntax::print(&derivative);
             let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+            for i in 0..reparsed.node_count() {
+                if let Node::Call(call) = reparsed.node(NodeId::from_usize(i))
+                    && let Some(Inputs::Spec(entries)) = &call.inputs
+                {
+                    for (label, reference) in entries {
+                        if reference.ns == RefNs::Local {
+                            assert_ne!(
+                                *label, reference.name,
+                                "placeholder used as an argument label"
+                            );
+                        }
+                    }
+                }
+            }
             let diagnostics = flatppl_infer::infer(&mut reparsed);
             assert!(
                 diagnostics.iter().all(|d| d.severity != Severity::Error),
@@ -43,7 +58,7 @@ outputs = sum(get(s, 1)) + sum(get(s, 2))
         // The derivative scans carry the items as one record; the tape reads the
         // tuple of sequences item by item.
         assert!(
-            text.contains("item1 = s[1], item2 = s[2]") || text.contains("_ad_scan_forward"),
+            text.contains("item1 = s[1], item2 = s[2]") || text.contains("ad_scan_forward"),
             "{text}"
         );
     }
