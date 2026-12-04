@@ -9806,7 +9806,11 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
     const MAX_ALIAS_HOPS: usize = 64;
     let mut node = node;
     let mut negate = false;
+    let mut promoted = None;
     for _ in 0..MAX_ALIAS_HOPS {
+        if inf.is_substituted(node) {
+            return None;
+        }
         let v = match inf.module.node(node) {
             Node::Lit(Scalar::Int(n)) => Some(*n as f64),
             Node::Lit(Scalar::Real(x)) => Some(*x),
@@ -9817,6 +9821,12 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
                 _ => return None,
             },
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
+                // The caller replaces the entire value at the query input boundary.
+                let inputs = promoted
+                    .get_or_insert_with(|| flatppl_core::query::promoted_input_names(inf.module));
+                if inputs.contains(&r.name) {
+                    return None;
+                }
                 let binding = inf.module.binding_by_name(r.name)?;
                 node = inf.module.binding(binding).rhs;
                 continue;
