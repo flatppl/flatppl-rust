@@ -103,6 +103,110 @@ pub(super) fn add_typed(emitter: &mut Emitter, ty: &Type, terms: &[NodeId]) -> N
     }
 }
 
+/// Erase structured derivative arithmetic into arithmetic on its real leaves.
+pub(super) fn lower_tangent_arithmetic(module: &mut Module, node: NodeId) -> Option<NodeId> {
+    let (Type::Tangent(components) | Type::Cotangent(components)) = module.type_of(node)? else {
+        return None;
+    };
+    let components = components.clone();
+    let Node::Call(call) = module.node(node) else {
+        return None;
+    };
+    let op = call.head.builtin()?;
+    if !matches!(
+        op,
+        BuiltinId::Add | BuiltinId::Sub | BuiltinId::Neg | BuiltinId::Mul
+    ) {
+        return None;
+    }
+    let args = call.args.to_vec();
+    let scalar = (op == BuiltinId::Mul)
+        .then(|| {
+            args.iter()
+                .position(|&arg| module.type_of(arg) == Some(&REAL))
+        })
+        .flatten();
+    Some(component_arithmetic(module, &components, op, &args, scalar))
+}
+
+fn component_arithmetic(
+    module: &mut Module,
+    ty: &Type,
+    op: BuiltinId,
+    args: &[NodeId],
+    scalar: Option<usize>,
+) -> NodeId {
+    if let Some((_, cell)) = array_of_arrays(ty) {
+        let mut entries = Vec::new();
+        let mut operands = Vec::new();
+        let children = args
+            .iter()
+            .enumerate()
+            .map(|(slot, &arg)| {
+                if Some(slot) == scalar {
+                    arg
+                } else {
+                    operands.push(arg);
+                    callbacks::callback_input(module, &format!("term_{slot}"), &mut entries)
+                }
+            })
+            .collect::<Vec<_>>();
+        let body = component_arithmetic(module, cell, op, &children, scalar);
+        let function = callbacks::reify(module, body, entries);
+        let args = std::iter::once(function)
+            .chain(operands)
+            .collect::<Vec<_>>();
+        return graph::call(module, BuiltinId::Broadcast, &args);
+    }
+    if let Type::Tuple(items) = ty {
+        let values = items
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| {
+                let children = args
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &arg)| {
+                        if Some(slot) == scalar {
+                            arg
+                        } else {
+                            crate::tuple::project(module, arg, index)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                component_arithmetic(module, ty, op, &children, scalar)
+            })
+            .collect::<Vec<_>>();
+        return graph::call(module, BuiltinId::Tuple, &values);
+    }
+    let (fields, head) = match ty {
+        Type::Record(fields) => (fields.to_vec(), BuiltinId::Record),
+        Type::Table { .. } => (crate::table::columns(ty).unwrap(), BuiltinId::Table),
+        _ => return graph::call(module, op, args),
+    };
+    let fields = fields
+        .iter()
+        .map(|(name, ty)| {
+            let children = args
+                .iter()
+                .enumerate()
+                .map(|(slot, &arg)| {
+                    if Some(slot) == scalar {
+                        arg
+                    } else {
+                        crate::record::project(module, arg, *name)
+                    }
+                })
+                .collect::<Vec<_>>();
+            (
+                *name,
+                component_arithmetic(module, ty, op, &children, scalar),
+            )
+        })
+        .collect::<Vec<_>>();
+    crate::record::build_named(module, head, &fields)
+}
+
 pub(super) fn numeric_shape(module: &Module, node: NodeId) -> Option<&[Dim]> {
     const INTEGER: Type = Type::Scalar(ScalarType::Integer);
     match module.type_of(node)? {

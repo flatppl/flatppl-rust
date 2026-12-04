@@ -12,6 +12,7 @@ mod beta_shape;
 mod callbacks;
 mod contract;
 mod cumulative;
+mod expressions;
 mod fixed_scan;
 mod gamma_shape;
 mod integral;
@@ -19,6 +20,7 @@ mod linalg;
 mod math;
 mod metric;
 mod particle;
+mod pathwise;
 mod probability_scan;
 mod record;
 mod recurrence;
@@ -27,10 +29,13 @@ mod source;
 mod special;
 mod spectral;
 mod table;
+mod tangent_sets;
 mod tensor;
 mod transforms;
 mod tuple;
 mod vector_scan;
+
+pub use expressions::{has_graph_requests, lower_graph_requests};
 
 use flatppl_core::CatalogueId;
 use flatppl_core::DistId;
@@ -1247,7 +1252,36 @@ impl<'a> Plan<'a> {
     fn prepare_node(&mut self, node: NodeId, depth: usize) -> Result<Prepared<'a>, Error> {
         // The primal retains the original call and its runtime domain checks.
         // Differentiate the equivalent tensor expression only on this edge.
-        if let Some(&expanded) = self.splines.and_then(|splines| splines.get(&node)) {
+        let expanded = self.splines.and_then(|expansions| {
+            expansions.get(&node).copied().or_else(|| {
+                // In particular a sampled value is one projection of (value, RNG).
+                // Differentiate that value without constructing an RNG cotangent.
+                let Node::Call(call) = self.module.node(node) else {
+                    return None;
+                };
+                let base = match call.head.builtin()? {
+                    BuiltinId::Get0 => 0,
+                    BuiltinId::Get => 1,
+                    _ => return None,
+                };
+                let [value, index] = *call.args else {
+                    return None;
+                };
+                let Key::Node(value) = self.query.key(self.module, value).ok()? else {
+                    return None;
+                };
+                let tuple =
+                    graph::expect_call(self.module, *expansions.get(&value)?, BuiltinId::Tuple)?;
+                let Node::Lit(Scalar::Int(index)) = self.module.node(index) else {
+                    return None;
+                };
+                tuple
+                    .args
+                    .get(usize::try_from(index.checked_sub(base)?).ok()?)
+                    .copied()
+            })
+        });
+        if let Some(expanded) = expanded {
             let target = self.query.key(self.module, expanded)?;
             return Ok(Prepared::Step(Step {
                 node,
@@ -2042,6 +2076,7 @@ fn structural(op: &str) -> bool {
             | "cat"
             | "record"
             | "table"
+            | "tuple"
             | "record from table"
             | "table from record"
             | "addaxes"
@@ -2378,6 +2413,7 @@ struct Emitter {
     names: HashMap<NodeId, Symbol>,
     suffix: usize,
     inline: bool,
+    numeric_terms: Option<HashMap<rules::NumericCall, NodeId>>,
     integral_log_weights: HashMap<NodeId, (NodeId, NodeId)>,
     vector_scans: HashMap<NodeId, vector_scan::Prepared>,
     vector_scan_bars: HashMap<NodeId, NodeId>,
@@ -2401,6 +2437,7 @@ impl Emitter {
             names,
             suffix: 0,
             inline: false,
+            numeric_terms: None,
             integral_log_weights: HashMap::new(),
             vector_scans: HashMap::new(),
             vector_scan_bars: HashMap::new(),

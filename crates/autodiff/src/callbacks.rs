@@ -15,10 +15,29 @@ use crate::{Query, affine_scan, metric, probability_scan, recurrence, tensor};
 
 pub(super) fn legalize(
     module: &Module,
-    query: &Query<'_>,
+    query: &Query,
 ) -> Option<(Module, HashMap<NodeId, NodeId>)> {
     // Avoid cloning the arena when no supported expansion occurs.
-    if !(0..module.node_count()).any(|index| {
+    if !has_expansions(module) {
+        return None;
+    }
+    let mut module = module.clone();
+    let mut walker = Walker {
+        module: &mut module,
+        visited: HashSet::new(),
+        rewritten: HashMap::new(),
+        splines: HashMap::new(),
+        inputs: &query.boundary.inputs,
+        originals: Vec::new(),
+    };
+    walker.binding(query.output, 0);
+    let changed = !walker.originals.is_empty() || !walker.splines.is_empty();
+    let splines = walker.splines;
+    changed.then_some((module, splines))
+}
+
+pub(super) fn has_expansions(module: &Module) -> bool {
+    (0..module.node_count()).any(|index| {
         let id = NodeId::from_usize(index);
         if [BuiltinId::Metricsum, BuiltinId::Reduce, BuiltinId::Scan]
             .iter()
@@ -36,22 +55,33 @@ pub(super) fn legalize(
                 graph::expect_call(module, head, BuiltinId::Functionof).is_some()
                     || matches!(module.const_ref(head), Some(ConstRef::Builtin(op)) if cumulative(op))
             })
-    }) {
-        return None;
-    }
-    let mut module = module.clone();
+    })
+}
+
+/// Expose callback bodies for a graph product. Active boundaries can differ between
+/// requests; keep each binding's original value for the next traversal.
+pub(super) fn expand_graph(
+    module: &mut Module,
+    root: NodeId,
+    inputs: &HashSet<BindingId>,
+) -> HashMap<NodeId, NodeId> {
     let mut walker = Walker {
-        module: &mut module,
+        module,
+        inputs,
         visited: HashSet::new(),
         rewritten: HashMap::new(),
         splines: HashMap::new(),
-        inputs: &query.inputs,
-        changed: false,
+        originals: Vec::new(),
     };
-    walker.binding(query.output, 0);
-    let changed = walker.changed || !walker.splines.is_empty();
-    let splines = walker.splines;
-    changed.then_some((module, splines))
+    walker.expression(root, 0);
+    for (binding, original) in walker.originals {
+        walker.module.set_binding_rhs(binding, original);
+    }
+    walker
+        .rewritten
+        .retain(|original, expanded| original != expanded);
+    walker.rewritten.extend(walker.splines);
+    walker.rewritten
 }
 
 struct Walker<'a> {
@@ -60,7 +90,7 @@ struct Walker<'a> {
     rewritten: HashMap<NodeId, NodeId>,
     splines: HashMap<NodeId, NodeId>,
     inputs: &'a HashSet<BindingId>,
-    changed: bool,
+    originals: Vec<(BindingId, NodeId)>,
 }
 
 impl Walker<'_> {
@@ -70,7 +100,7 @@ impl Walker<'_> {
             let replacement = self.expression(root, depth);
             if replacement != root {
                 self.module.set_binding_rhs(binding, replacement);
-                self.changed = true;
+                self.originals.push((binding, root));
             }
         }
     }
