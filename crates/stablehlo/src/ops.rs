@@ -1870,8 +1870,6 @@ fn lower_convolution(
         let zero = e.convert(&zero, target);
         return Ok(e.axes_view(&zero, e.axes_of(&v)));
     }
-    // Bound the temporary window matrix; small real CPU convolutions can
-    // share one contraction and its adjoint instead of separate slice sums.
     if e.target() == crate::Target::Cpu
         && v.elem == ElemKind::Real
         && kernel.elem == ElemKind::Real
@@ -1879,6 +1877,14 @@ fn lower_convolution(
         && e.batch_rank(&kernel) == 0
         && k.checked_mul(length).is_some_and(|cells| cells <= 4096)
     {
+        if head == "conv" {
+            kernel = e.reverse(&kernel, &[0]);
+        }
+        // The native convolution also computes both adjoints without
+        // materializing all overlapping windows.
+        if *k >= 8 && length >= 8 {
+            return Ok(e.valid_correlation(&v, &kernel, *n, *k));
+        }
         let windows = (0..*k)
             .map(|i| {
                 let mut start = vec![0; vdims.len()];
@@ -1889,9 +1895,6 @@ fn lower_convolution(
             })
             .collect::<Vec<_>>();
         let matrix = e.vector(&windows);
-        if head == "conv" {
-            kernel = e.reverse(&kernel, &[(kdims.len() - 1) as u64]);
-        }
         return Ok(e.row_matrix_product(&kernel, &matrix));
     }
     let mut sum = None;
