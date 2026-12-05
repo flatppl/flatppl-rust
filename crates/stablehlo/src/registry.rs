@@ -3176,8 +3176,8 @@ fn geometric_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, Emi
 }
 
 /// `logC(k + r - 1, k) = lgamma(k + r) - lgamma(r) - lgamma(k + 1)`, the negative
-/// binomial count coefficient, as `-log(k + r) - log B(r, k + 1)`. The three
-/// log-gammas grow with `k + r` while their difference stays small.
+/// binomial count coefficient. Use `-log(k + r) - log B(r, k + 1)` when the
+/// individual log-gammas are too large to subtract accurately.
 fn log_count_choose(e: &mut Emitter, k: &Value, r: &Value) -> Value {
     // At zero counts the coefficient is exactly one for every shape.
     // Differentiating the log-beta expression there cancels terms of order 1/r.
@@ -3189,11 +3189,51 @@ fn log_count_choose(e: &mut Emitter, k: &Value, r: &Value) -> Value {
     }
     let one = e.scalar(1.0);
     let k_plus_one = e.add(k, &one);
-    let log_beta = e.log_beta(r, &k_plus_one);
-    let k_plus_r = e.add(k, r);
-    let log_k_plus_r = e.log(&k_plus_r);
-    let neg_log_k_plus_r = e.neg(&log_k_plus_r);
-    e.sub(&neg_log_k_plus_r, &log_beta)
+    let general = |e: &mut Emitter| {
+        let log_beta = e.log_beta(r, &k_plus_one);
+        let k_plus_r = e.add(k, r);
+        let log_k_plus_r = e.log(&k_plus_r);
+        let neg_log_k_plus_r = e.neg(&log_k_plus_r);
+        e.sub(&neg_log_k_plus_r, &log_beta)
+    };
+    if e.target() != crate::Target::Cpu
+        || !matches!(e.dtype(), Dtype::F64)
+        || r.ty != MlirTy::Scalar
+        || e.fixed_scalar_at(r, 0).is_some()
+        || !e
+            .constant_reals(k)
+            .is_some_and(|ks| !ks.is_empty() && ks.iter().all(|&k| k.is_finite() && k >= 8.0))
+    {
+        return general(e);
+    }
+
+    // At fixed t = k+1, the ratio Gamma(t+d)/Gamma(t), d = r-1, cancels
+    // the leading Stirling terms before rounding. Both arguments are >= 8.
+    // For 1 <= r <= 128 the shared lgamma(r) stays below 492. Above that
+    // use log beta to avoid cancellation as the shape increases.
+    let limit = e.scalar(128.0);
+    let large = e.compare("GT", r, &limit);
+    let bounded = e.select(&large, &one, r);
+    let fast = e.native_products(|e| {
+        let d = e.sub(&bounded, &one);
+        let total = e.add(&k_plus_one, &d);
+        let half = e.scalar(0.5);
+        let total_minus_half = e.sub(&total, &half);
+        let fraction = e.div(&d, &k_plus_one);
+        let log_ratio = e.log1p(&fraction);
+        let shift = e.mul(&total_minus_half, &log_ratio);
+        let shift = e.sub(&shift, &d);
+        let end = e.log_gamma_correction(&total);
+        let start = e.log_gamma_correction(&k_plus_one);
+        let correction = e.sub(&end, &start);
+        let shift = e.add(&shift, &correction);
+        let log_base = e.log(&k_plus_one);
+        let leading = e.mul(&d, &log_base);
+        let ratio = e.add(&leading, &shift);
+        let normalization = e.lgamma(&bounded);
+        e.sub(&ratio, &normalization)
+    });
+    e.matrix_if_for_reverse(&large, &fast, general)
 }
 
 fn score_with_zero_count(e: &mut Emitter, k: &Value, zero_score: &Value, score: &Value) -> Value {

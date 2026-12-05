@@ -37,6 +37,31 @@ fn evaluates_logit(line: &str) -> bool {
 }
 
 #[test]
+fn fixed_negative_binomial_counts_share_the_shape_normalizer() {
+    let source = "k=[8,15]\na=elementof(cartpow(posreals,2))\nr=elementof(posreals)\n\
+        inputs=(a,r)\noutputs=logdensityof(NegativeBinomial2.(a,r),k)";
+    let guarded = |ir: &str| ir.contains("\"stablehlo.case\"");
+    assert!(guarded(&emit(source, Dtype::F64)));
+    for fallback in [
+        source.replace("[8,15]", "[7,15]"),
+        source.replace("NegativeBinomial2.(a,r)", "NegativeBinomial2.(a,9.0)"),
+        source.replace("inputs=(a,r)", "inputs=(a,r,k)"),
+        source.replace("r=elementof(posreals)", "r=elementof(cartpow(posreals,2))"),
+    ] {
+        assert!(!guarded(&emit(&fallback, Dtype::F64)));
+    }
+    assert!(!guarded(&emit(source, Dtype::F32)));
+    let gpu = EmitOptions {
+        dtype: Dtype::F64,
+        target: flatppl_stablehlo::Target::Gpu,
+        ..Default::default()
+    };
+    assert!(!guarded(
+        &flatppl_stablehlo::emit(&model(source), Mode::LogDensity, &gpu).unwrap()
+    ));
+}
+
+#[test]
 fn repeated_fixed_designs_gather_only_occupied_bernoulli_logits() {
     let base = "b=elementof(reals)\nx=rowstack([[1,2,1],[2,1,2]])\n\
         y=rowstack([[1,0,1],[1,0,0]])\ninputs=b\n\
