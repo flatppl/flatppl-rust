@@ -133,9 +133,7 @@ fn differentiates_incomplete_tails_in_the_integration_limit() {
             assert!(diagnostics.iter().all(|d| d.severity != Severity::Error));
             let deterministic = determinize_query(&module, &ModuleBundle::new()).unwrap();
             gradient(&deterministic, &["x"]).unwrap_or_else(|error| panic!("{function}: {error}"));
-            if family != "gamma" {
-                assert!(gradient(&deterministic, &["a"]).is_err(), "{function}");
-            }
+            gradient(&deterministic, &["a"]).unwrap();
             if family == "gamma" {
                 check_gamma_shape(&deterministic, &function);
             }

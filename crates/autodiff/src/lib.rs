@@ -366,6 +366,7 @@ fn run(
     let rules = rules::Rules::load(requests)?;
 
     let mut emitter = Emitter::new(module, &query.boundary.inputs, Some(query.output));
+    emitter.numerical_integrals = options.numerical_integrals;
     let seeds = match mode {
         Mode::Gradient => vec![real(&mut emitter.module, 1.0)],
         Mode::Vjp => query
@@ -2445,6 +2446,7 @@ struct Emitter {
     suffix: usize,
     inline: bool,
     numeric_terms: Option<HashMap<rules::NumericCall, NodeId>>,
+    numerical_integrals: bool,
     integral_log_weights: HashMap<NodeId, (NodeId, NodeId)>,
     vector_scans: HashMap<NodeId, vector_scan::Prepared>,
     vector_scan_bars: HashMap<NodeId, NodeId>,
@@ -2469,6 +2471,7 @@ impl Emitter {
             suffix: 0,
             inline: false,
             numeric_terms: None,
+            numerical_integrals: false,
             integral_log_weights: HashMap::new(),
             vector_scans: HashMap::new(),
             vector_scan_bars: HashMap::new(),
