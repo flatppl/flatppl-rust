@@ -142,7 +142,7 @@
       (Unary "expm1" (LogCdfSafeDelta))) (Real 0.0)) :ruleset pullbacks)
 
 ; Differentiate regularized tails with respect to their integration limit.
-; Shape derivatives use opt-in numerical integration of the gamma score.
+; Gamma shape derivatives use differentiated series and continued fractions.
 (rewrite (Pullback "gammainc" 2 0) (GammaShape) :ruleset pullbacks)
 (rewrite (Pullback "gammaincc" 2 0) (GammaShape) :ruleset pullbacks)
 (rewrite (Pullback "log_gammainc" 2 0) (GammaShape) :ruleset pullbacks)

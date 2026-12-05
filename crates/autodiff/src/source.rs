@@ -81,10 +81,27 @@ fn rewrite(module: &mut Module, node: NodeId, memo: &mut HashMap<NodeId, NodeId>
     result
 }
 
+/// Preserve sharing in a generated numerical update before contextual inference.
+/// The body is a single callback scope: its variable arguments are placeholders,
+/// and nested reifications are left to ordinary final source factoring.
+pub(super) fn numeric_body(module: &mut Module, body: NodeId) -> NodeId {
+    factor_body_with_limit(module, body, &mut HashMap::new(), 0, true).unwrap_or(body)
+}
+
 fn factor_body(
     module: &mut Module,
     body: NodeId,
     memo: &mut HashMap<NodeId, NodeId>,
+) -> Option<NodeId> {
+    factor_body_with_limit(module, body, memo, EXPANDED_BODY_LIMIT, false)
+}
+
+fn factor_body_with_limit(
+    module: &mut Module,
+    body: NodeId,
+    memo: &mut HashMap<NodeId, NodeId>,
+    expanded_limit: usize,
+    numeric: bool,
 ) -> Option<NodeId> {
     // Stochastic nodes shared across scopes must still be named in their common
     // outer scope. Their identity takes precedence over branch-local evaluation.
@@ -96,7 +113,7 @@ fn factor_body(
     let shared_draw = uses
         .iter()
         .any(|(&node, &count)| count > 1 && crate::graph::draw_argument(module, node).is_some());
-    if size <= EXPANDED_BODY_LIMIT && !shared_draw {
+    if size <= expanded_limit && !shared_draw {
         return None;
     }
     // A strict use in this scope makes an expression available to its branches
@@ -172,8 +189,12 @@ fn factor_body(
         free_locals(module, result, &mut captures, &mut HashSet::new());
         if captures.iter().any(|name| values.contains_key(name)) {
             // This body moves into a new definition, outside the caller's walk.
-            let body = rewrite(module, result, memo);
-            result = bind(module, body, &values, captures);
+            let body = if numeric {
+                result
+            } else {
+                rewrite(module, result, memo)
+            };
+            result = bind(module, body, &values, captures, numeric);
         }
     }
     Some(result)
@@ -255,6 +276,7 @@ fn bind(
     body: NodeId,
     values: &HashMap<flatppl_core::Symbol, NodeId>,
     captures: BTreeSet<flatppl_core::Symbol>,
+    numeric: bool,
 ) -> NodeId {
     let formals: Vec<_> = captures
         .iter()
@@ -276,25 +298,7 @@ fn bind(
         named: Box::new([]),
         inputs: Some(Inputs::Spec(formals.into())),
     }));
-    let mut suffix = module.node_count();
-    let name = loop {
-        let name = module.intern(&format!("_ad_callback_{suffix}"));
-        if module.binding_by_name(name).is_none() {
-            break name;
-        }
-        suffix += 1;
-    };
-    module.add_binding(Binding {
-        name,
-        rhs: body,
-        doc: None,
-        public: false,
-        synthetic: false,
-    });
-    let function = module.alloc(Node::Ref(Ref {
-        ns: RefNs::SelfMod,
-        name,
-    }));
+    let function = named_callback(module, body);
     let actuals: Vec<_> = captures
         .into_iter()
         .map(|name| {
@@ -308,11 +312,48 @@ fn bind(
             }
         })
         .collect();
+    if numeric {
+        // A singleton broadcast applies the helper using only FlatPDL ops.
+        // Its arguments/results are numeric scalars or fixed numeric arrays.
+        let mut arguments = vec![function];
+        arguments.extend(
+            actuals
+                .into_iter()
+                .map(|value| flatppl_core::graph::call(module, BuiltinId::Vector, &[value])),
+        );
+        let application = flatppl_core::graph::call(module, BuiltinId::Broadcast, &arguments);
+        let first = module.alloc(Node::Lit(flatppl_core::Scalar::Int(1)));
+        return flatppl_core::graph::call(module, BuiltinId::Get, &[application, first]);
+    }
     module.alloc(Node::Call(Call {
         head: CallHead::User(function),
         args: actuals.into(),
         named: Box::new([]),
         inputs: None,
+    }))
+}
+
+/// Name a completed callback whose only variable dependencies are its formals.
+/// Keeping nested callbacks out of the parent DAG lets its own sharing pass run.
+pub(super) fn named_callback(module: &mut Module, function: NodeId) -> NodeId {
+    let mut suffix = module.node_count();
+    let name = loop {
+        let name = module.intern(&format!("_ad_callback_{suffix}"));
+        if module.binding_by_name(name).is_none() {
+            break name;
+        }
+        suffix += 1;
+    };
+    module.add_binding(Binding {
+        name,
+        rhs: function,
+        doc: None,
+        public: false,
+        synthetic: false,
+    });
+    module.alloc(Node::Ref(Ref {
+        ns: RefNs::SelfMod,
+        name,
     }))
 }
 
@@ -359,6 +400,40 @@ mod tests {
                 .all(|diag| diag.severity != Severity::Error),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn numeric_sharing_preserves_callback_parameters_in_flatpdl() {
+        let mut module =
+            flatppl_syntax::parse("f(p) = p\na = elementof(reals)\ninputs = a\noutputs = f(a)")
+                .unwrap();
+        let name = module.intern("f");
+        let binding = module.binding_by_name(name).unwrap();
+        let mut inputs = Vec::new();
+        let mut value = crate::callbacks::callback_input(&mut module, "parameter", &mut inputs);
+        for _ in 0..16 {
+            value = graph::call(&mut module, BuiltinId::Add, &[value, value]);
+        }
+        let value = numeric_body(&mut module, value);
+        let function = crate::callbacks::reify(&mut module, value, inputs);
+        module.set_binding_rhs(binding, function);
+        let diagnostics = flatppl_infer::infer(&mut module);
+        assert!(
+            diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "{diagnostics:?}"
+        );
+        let mut deterministic =
+            crate::determinize_query(&module, &flatppl_infer::ModuleBundle::new()).unwrap();
+        crate::prepare_source(&mut deterministic);
+        let source = flatppl_syntax::print(&deterministic);
+        assert!(source.len() < 16_384);
+        let mut reparsed = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut reparsed);
+        assert!(
+            diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "{diagnostics:?}"
+        );
+        crate::determinize_query(&reparsed, &flatppl_infer::ModuleBundle::new()).unwrap();
     }
 
     #[test]
