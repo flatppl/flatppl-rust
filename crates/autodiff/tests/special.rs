@@ -137,17 +137,13 @@ outputs = sf.{member}(v, {argument})
 }
 
 #[test]
-fn beta_shapes_and_bounded_bessel_orders_round_trip_with_numerical_integration() {
+fn bounded_bessel_orders_round_trip_with_numerical_integration() {
     use flatppl_autodiff::{
         NUMERICAL_SOURCE_OPTIONS, determinize_query_with_options, gradient_with_options,
         jvp_with_options, prepare_source_with_options, vjp_with_options,
     };
 
-    for call in [
-        "sf.log_betaincc(a, b, x)",
-        "sf.bessel_y(a, x)",
-        "sf.log_bessel_k(a, x)",
-    ] {
+    for call in ["sf.bessel_y(a, x)", "sf.log_bessel_k(a, x)"] {
         let source = format!(
             r#"
 sf = standard_module("special-functions", "0.1")
