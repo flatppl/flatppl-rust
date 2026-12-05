@@ -268,3 +268,23 @@ fn an_extreme_index_is_out_of_range_not_an_overflow() {
         );
     }
 }
+
+#[test]
+fn data_shape_observer_resolves_grid_counts_at_shape_level() {
+    let source = "data=load_data(\"data.json\",cartprod(cases=cartpow(nonnegintegers,5)))\n\
+                  n=lengthof(data.cases)-1\nx=linspace(-1.0,1.0,n)\ne=extlinspace(-1.0,1.0,n)";
+    let shaped = ir_at(source, Level::Shape);
+    assert!(
+        shaped.contains("(%bind x (%meta ((%array 1 (4) (%scalar real))"),
+        "{shaped}"
+    );
+    assert!(
+        shaped.contains("(%bind e (%meta ((%array 1 (6) (%scalar real))"),
+        "{shaped}"
+    );
+    let typed = ir_at(source, Level::Type);
+    assert!(
+        typed.contains("(%bind x (%meta ((%array 1 (%dynamic) (%scalar real))"),
+        "{typed}"
+    );
+}
