@@ -5053,6 +5053,41 @@ impl<'m> Emitter<'m> {
         Ok(value)
     }
 
+    /// Evaluate a transformed density at safe coordinates and retain its
+    /// runtime diagnostics only where the physical chart image is valid.
+    pub fn lower_chart_density(
+        &mut self,
+        id: NodeId,
+        bind_score_inputs: impl FnOnce(&mut Self, &Value),
+    ) -> Result<Value, EmitError> {
+        let id = self.resolve_ref_one(id);
+        let Some(call) = flatppl_core::graph::expect_call(self.m, id, BuiltinId::Ifelse) else {
+            return self.lower_node(id);
+        };
+        let &[predicate, score, outside] = call.args.as_ref() else {
+            return self.lower_node(id);
+        };
+        // The score must not reuse an overflowing chart operation from the
+        // predicate. Its reverse pass uses the re-bound, finite coordinates.
+        let outer = self.memo.clone();
+        let valid = self.lower_node(predicate)?;
+        let rejected = self.lower_node(outside)?;
+        let clear = self.int_value_const(0);
+        let prior = self.runtime_status.take();
+        self.memo = outer;
+        bind_score_inputs(self, &valid);
+        let value = self.lower_node(score)?;
+        let status = self
+            .runtime_status
+            .take()
+            .map(|s| self.select(&valid, &s, &clear));
+        self.runtime_status = match (prior, status) {
+            (Some(a), Some(b)) => Some(self.merge_runtime_status(&a, &b)),
+            (a, b) => a.or(b),
+        };
+        Ok(self.select(&valid, &value, &rejected))
+    }
+
     /// Lower a guarded compact likelihood without evaluating its inactive arm.
     /// The ordinary `ifelse` continues to lower eagerly with `stablehlo.select`.
     pub(crate) fn lower_likelihood_choice(

@@ -10,6 +10,8 @@ pub struct Chart {
     pub constrain: String,
     pub unconstrain: String,
     pub log_det: String,
+    /// Predicate on the finite physical image used to evaluate a transformed density.
+    pub valid_image: String,
     size: u32,
     free_size: u32,
     scalar: bool,
@@ -105,6 +107,11 @@ fn record_chart(
         constrain: format!("record({})", join(|c| &c.constrain)),
         unconstrain: format!("record({})", join(|c| &c.unconstrain)),
         log_det: sum(fields.iter().map(|(_, c)| c.log_det.clone())),
+        valid_image: fields
+            .iter()
+            .map(|(_, c)| format!("({})", c.valid_image))
+            .collect::<Vec<_>>()
+            .join(" && "),
         // Record products concatenate fields, never tensor slices.
         size: 0,
         free_size: 0,
@@ -196,6 +203,7 @@ fn correlation_chart(domain: &Domain, point: &str) -> Result<Chart, String> {
             inverse.join(", ")
         ),
         log_det: sum(determinants.into_iter()),
+        valid_image: format!("lall(isfinite.({point})) && lall(diag({point}) .> 0.0)"),
         size,
         free_size,
         scalar: false,
@@ -225,17 +233,21 @@ impl Domain {
     }
 
     pub fn chart(&self, point: &str) -> Result<Chart, String> {
-        let scalar =
-            |domain: String, constrain: String, unconstrain: String, log_det: String| Chart {
-                domain,
-                free: "reals".into(),
-                constrain,
-                unconstrain,
-                log_det,
-                size: 1,
-                free_size: 1,
-                scalar: true,
-            };
+        let scalar = |domain: String,
+                      constrain: String,
+                      unconstrain: String,
+                      log_det: String,
+                      valid_image: String| Chart {
+            domain,
+            free: "reals".into(),
+            constrain,
+            unconstrain,
+            log_det,
+            valid_image,
+            size: 1,
+            free_size: 1,
+            scalar: true,
+        };
         let positive_log_det =
             || format!("logdensityof(pushfwd(log, Lebesgue(posreals)), {point})");
         match self {
@@ -244,6 +256,7 @@ impl Domain {
                 point.into(),
                 point.into(),
                 "0.0".into(),
+                format!("isfinite({point})"),
             )),
             Self::Complexes => Ok(Chart {
                 domain: "complexes".into(),
@@ -251,6 +264,7 @@ impl Domain {
                 constrain: format!("complex({point}[1], {point}[2])"),
                 unconstrain: format!("[real({point}), imag({point})]"),
                 log_det: "0.0".into(),
+                valid_image: format!("isfinite(real({point})) && isfinite(imag({point}))"),
                 size: 1,
                 free_size: 2,
                 scalar: true,
@@ -265,6 +279,11 @@ impl Domain {
                 format!("exp({point})"),
                 format!("log({point})"),
                 positive_log_det(),
+                if matches!(self, Self::PosReals) {
+                    format!("{point} > 0.0 && isfinite({point})")
+                } else {
+                    format!("isfinite({point})")
+                },
             )),
             Self::UnitInterval => Self::Interval {
                 lo: crate::Bound(0.0),
@@ -303,7 +322,15 @@ impl Domain {
                         )
                     }
                 };
-                Ok(scalar(domain, forward, inverse, log_det))
+                Ok(scalar(
+                    domain,
+                    forward,
+                    inverse,
+                    log_det,
+                    // Closed intervals retain their stable log determinant even
+                    // when a finite coordinate rounds onto a finite endpoint.
+                    format!("isfinite({point})"),
+                ))
             }
             Self::CartPow { of, shape } => {
                 let shape = shape
@@ -326,6 +353,7 @@ impl Domain {
                         free: format!("cartpow({}, {rows})", row.free),
                         constrain: map_rows(&row.constrain),
                         unconstrain: map_rows(&row.unconstrain),
+                        valid_image: format!("lall({})", map_rows(&row.valid_image)),
                         log_det: if row.log_det == "0.0" {
                             "0.0".into()
                         } else {
@@ -353,14 +381,16 @@ impl Domain {
                             "joinblocks(broadcast(z -> addaxes([real(z), imag(z)], {rank}, 0), addaxes({point}, 0, 1)))"
                         ),
                         log_det: "0.0".into(),
+                        valid_image: format!(
+                            "lall(isfinite.(real.({point}))) && lall(isfinite.(imag.({point})))"
+                        ),
                         size,
                         free_size: size.checked_mul(2).ok_or("coordinate size overflows")?,
                         scalar: false,
                     });
                 }
-                let cell = of.chart("_")?;
+                let cell = of.chart("coordinate")?;
                 if !cell.scalar {
-                    let cell = of.chart("coordinate")?;
                     let lift = |expression: &str| {
                         format!("broadcast(coordinate -> {expression}, {point})")
                     };
@@ -369,6 +399,7 @@ impl Domain {
                         free: format!("cartpow({}, [{dims}])", cell.free),
                         constrain: lift(&cell.constrain),
                         unconstrain: lift(&cell.unconstrain),
+                        valid_image: format!("lall({})", lift(&cell.valid_image)),
                         log_det: if cell.log_det == "0.0" {
                             "0.0".into()
                         } else {
@@ -384,10 +415,10 @@ impl Domain {
                     });
                 }
                 let lift = |expression: &str| {
-                    if expression == "_" {
+                    if expression == "coordinate" {
                         point.into()
                     } else {
-                        format!("broadcast(fn({expression}), {point})")
+                        format!("broadcast(coordinate -> {expression}, {point})")
                     }
                 };
                 Ok(Chart {
@@ -395,6 +426,7 @@ impl Domain {
                     free: format!("cartpow(reals, [{dims}])"),
                     constrain: lift(&cell.constrain),
                     unconstrain: lift(&cell.unconstrain),
+                    valid_image: format!("lall({})", lift(&cell.valid_image)),
                     log_det: if cell.log_det == "0.0" {
                         "0.0".into()
                     } else {
@@ -424,6 +456,15 @@ impl Domain {
                     constrain: forward,
                     unconstrain: inverse,
                     log_det,
+                    valid_image: if *n == 1 {
+                        format!("lall(isfinite.({point}))")
+                    } else {
+                        format!(
+                            "lall(isfinite.({point})) && lall({} .> {})",
+                            vector_range(point, 2, *n),
+                            vector_range(point, 1, n - 1)
+                        )
+                    },
                     size: *n,
                     free_size: *n,
                     scalar: false,
@@ -435,6 +476,7 @@ impl Domain {
                 constrain: format!("cat({point}, [-sum({point})])"),
                 unconstrain: vector_range(point, 1, n - 1),
                 log_det: "0.0".into(),
+                valid_image: format!("lall(isfinite.({point}))"),
                 size: *n,
                 free_size: n - 1,
                 scalar: false,
@@ -462,7 +504,7 @@ impl Domain {
                 };
                 let head = vector_range(point, 1, n - 1);
                 // Sum positive tails rather than subtract prefixes from one:
-                // a valid interior point can have a prefix that rounds to one.
+                // a valid valid_image point can have a prefix that rounds to one.
                 let tail = vector_select(point, (2..=*n).rev());
                 let remaining_tail = vector_select(&format!("(cumsum({tail}))"), (1..*n).rev());
                 // Centered stick-breaking. The reference is coordinate Lebesgue,
@@ -477,6 +519,10 @@ impl Domain {
                     free: format!("cartpow(reals, {})", n - 1),
                     constrain: format!("cat({breaks} .* {before}, [({remaining})[{}]])", n - 1),
                     unconstrain: format!("log.({head}) .- log.({remaining_tail}) .+ [{offsets}]"),
+                    // A tiny simplex weight may round to zero while both the
+                    // physical query and the free-coordinate log determinant
+                    // still have finite values and derivatives.
+                    valid_image: format!("lall(isfinite.({point}))"),
                     log_det: format!(
                         "sum({} .+ [{counts}] .* {})",
                         log_sig(&z),
@@ -570,6 +616,11 @@ impl Domain {
                             .join(", ")
                     ),
                     log_det: sum(parts.iter().map(|p| p.1.log_det.clone())),
+                    valid_image: parts
+                        .iter()
+                        .map(|p| format!("({})", p.2.valid_image))
+                        .collect::<Vec<_>>()
+                        .join(" && "),
                     size: start - 1,
                     free_size: free_start - 1,
                     scalar: false,

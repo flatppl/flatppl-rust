@@ -141,6 +141,7 @@ pub struct LoadedModule {
     bundle: ModuleBundle,
     data: Arc<Mutex<HashMap<String, DataSource>>>,
     shared_normal_scale_score: Option<Arc<LoadedModule>>,
+    chart_density: bool,
 }
 
 /// Data preparation and scoring queries with an explicit summary boundary.
@@ -378,8 +379,17 @@ impl LoadedModule {
             None
         };
         match split {
-            Some(prepared) => emit_prepared(prepared, typed, options, batch, rules),
-            None => emit_query(lowered, Some(typed), options, batch, rules),
+            Some(prepared) => {
+                emit_prepared(prepared, typed, options, batch, rules, self.chart_density)
+            }
+            None => emit_query(
+                lowered,
+                Some(typed),
+                options,
+                batch,
+                rules,
+                self.chart_density,
+            ),
         }
         .map_err(|e| locate("stablehlo", e.node, e.msg))
     }
@@ -1033,7 +1043,8 @@ impl Context {
         let domain = typed
             .valueset_of(rhs)
             .ok_or_else(|| fail("the input has no known domain".into()))?;
-        let chart = Domain::of(typed, domain)
+        let domain = Domain::of(typed, domain);
+        let chart = domain
             .chart_with_correlation_factors("point", correlation_factors)
             .map_err(fail)?;
         let registered = loop {
@@ -1044,18 +1055,27 @@ impl Context {
             }
         };
         self.register(&registered, module)?;
-        let correction = if logdensity {
-            format!(" + ({})", chart.log_det)
+        let output = if logdensity {
+            let image = domain
+                .chart_with_correlation_factors("image", correlation_factors)
+                .map_err(fail)?;
+            format!(
+                "ifelse({}, _model.outputs + ({}), -inf)",
+                image.valid_image, chart.log_det
+            )
         } else {
-            String::new()
+            "_model.outputs".to_string()
         };
         let source = format!(
             "flatppl_compat = \"0.1\"\npoint = elementof({})\n\
-             _model = load_module(\"{registered}\", {name} = {})\n\
-             inputs = point\noutputs = _model.outputs{correction}\n",
+             image = {}\n_model = load_module(\"{registered}\", {name} = image)\n\
+             inputs = point\noutputs = {output}\n",
             chart.free, chart.constrain,
         );
-        let unconstrained = self.parse(&source, None, None)?;
+        let mut unconstrained = self.parse(&source, None, None)?;
+        Arc::get_mut(&mut unconstrained)
+            .expect("newly instantiated chart")
+            .chart_density = logdensity;
         let make = |domain: &str, expression: &str| {
             format!(
                 "flatppl_compat = \"0.1\"\npoint = elementof({domain})\ninputs = point\noutputs = {expression}\n"
@@ -1356,6 +1376,7 @@ impl Context {
             bundle,
             data: self.data.clone(),
             shared_normal_scale_score: None,
+            chart_density: false,
         }))
     }
 

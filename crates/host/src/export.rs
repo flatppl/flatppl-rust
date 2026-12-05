@@ -83,6 +83,7 @@ pub fn emit_query(
     options: &EmitOptions,
     batch: Option<&BatchSpec>,
     rules: &RulePolicy,
+    chart_density: bool,
 ) -> Result<Export, EmitError> {
     let dtype = options.dtype;
     flatppl_determinizer::is_flatpdl_with_options(&module, &options.lowering_options()).map_err(
@@ -221,9 +222,29 @@ pub fn emit_query(
     let tensorize = emitter
         .can_tensorize_call(&results.iter().map(|leaf| leaf.node).collect::<Vec<_>>())
         && arguments.iter().all(|leaf| !matches!(leaf.ty, MlirTy::Key));
+    let lower =
+        |emitter: &mut Emitter<'_>, node, values: &HashMap<InputPath, Value>, paths: &mut _| {
+            if !chart_density {
+                return emitter.lower_node(node);
+            }
+            emitter.lower_chart_density(node, |e, valid| {
+                // Select a finite free point before differentiating the chart.
+                // Prepared summaries keep their original values.
+                let mut safe_inputs = values.clone();
+                let zero = e.scalar(0.0);
+                for leaf in &arguments {
+                    let path = input_path(&module, leaf.node, &roots, paths).unwrap();
+                    if module.resolve(path.0) == declared[0].0 {
+                        let value = safe_inputs.get_mut(&path).unwrap();
+                        *value = e.select(valid, value, &zero);
+                    }
+                }
+                bind_inputs(e, &module, &roots, paths, &safe_inputs, &declared, &inputs);
+            })
+        };
     let mut returned = Vec::new();
     for leaf in &results {
-        let value = emitter.lower_node(leaf.node)?;
+        let value = lower(&mut emitter, leaf.node, &values, &mut paths)?;
         if value.ty != leaf.ty || value.elem != leaf.elem {
             return Err(EmitError::at(
                 leaf.node,
@@ -268,7 +289,7 @@ pub fn emit_query(
             results
                 .iter()
                 .map(|leaf| {
-                    let value = e.lower_node(leaf.node)?;
+                    let value = lower(&mut e, leaf.node, &bound, &mut paths)?;
                     let value = e.batch_output(&value, batch);
                     let mut expected = batch.shape.iter().copied().map(Some).collect::<Vec<_>>();
                     match &leaf.ty {
@@ -322,8 +343,9 @@ pub(crate) fn emit_prepared(
     options: &EmitOptions,
     batch: Option<&BatchSpec>,
     rules: &RulePolicy,
+    chart_density: bool,
 ) -> Result<Export, EmitError> {
-    let preparation = emit_query(prepared.preparation, None, options, None, rules)?;
+    let preparation = emit_query(prepared.preparation, None, options, None, rules, false)?;
     let outputs = match &preparation.output {
         Schema::Tuple { items } => items.as_slice(),
         single => std::slice::from_ref(single),
@@ -332,7 +354,14 @@ pub(crate) fn emit_prepared(
     if !preparation.inputs.is_empty() || outputs.len() != summaries.len() {
         return Err(EmitError::whole("invalid fixed-data preparation signature"));
     }
-    let mut score = emit_query(prepared.score, Some(source), options, batch, rules)?;
+    let mut score = emit_query(
+        prepared.score,
+        Some(source),
+        options,
+        batch,
+        rules,
+        chart_density,
+    )?;
     let declared = score
         .inputs
         .len()
