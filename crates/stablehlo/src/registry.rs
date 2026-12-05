@@ -3179,13 +3179,27 @@ fn geometric_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, Emi
 /// binomial count coefficient, as `-log(k + r) - log B(r, k + 1)`. The three
 /// log-gammas grow with `k + r` while their difference stays small.
 fn log_count_choose(e: &mut Emitter, k: &Value, r: &Value) -> Value {
+    // At zero counts the coefficient is exactly one for every shape.
+    // Differentiating the log-beta expression there cancels terms of order 1/r.
+    let fixed = e
+        .constant_real(k)
+        .or_else(|| e.constant_int(k).map(|n| n as f64));
+    if fixed == Some(0.0) {
+        return e.constant_like(0.0, r);
+    }
     let one = e.scalar(1.0);
     let k_plus_one = e.add(k, &one);
     let log_beta = e.log_beta(r, &k_plus_one);
     let k_plus_r = e.add(k, r);
     let log_k_plus_r = e.log(&k_plus_r);
     let neg_log_k_plus_r = e.neg(&log_k_plus_r);
-    e.sub(&neg_log_k_plus_r, &log_beta)
+    let value = e.sub(&neg_log_k_plus_r, &log_beta);
+    if fixed.is_some() {
+        return value;
+    }
+    let zero = e.scalar(0.0);
+    let at_zero = e.compare("EQ", k, &zero);
+    e.select(&at_zero, &zero, &value)
 }
 
 /// For large shapes and counts, the combinatorial and probability terms nearly
