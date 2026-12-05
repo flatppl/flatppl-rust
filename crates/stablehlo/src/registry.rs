@@ -3193,13 +3193,14 @@ fn log_count_choose(e: &mut Emitter, k: &Value, r: &Value) -> Value {
     let k_plus_r = e.add(k, r);
     let log_k_plus_r = e.log(&k_plus_r);
     let neg_log_k_plus_r = e.neg(&log_k_plus_r);
-    let value = e.sub(&neg_log_k_plus_r, &log_beta);
-    if fixed.is_some() {
-        return value;
-    }
+    e.sub(&neg_log_k_plus_r, &log_beta)
+}
+
+fn score_with_zero_count(e: &mut Emitter, k: &Value, zero_score: &Value, score: &Value) -> Value {
+    // At k = 0 only the shape term remains in either parameterization.
     let zero = e.scalar(0.0);
-    let at_zero = e.compare("EQ", k, &zero);
-    e.select(&at_zero, &zero, &value)
+    let positive = e.compare("GT", k, &zero);
+    e.select(&positive, score, zero_score)
 }
 
 /// For large shapes and counts, the combinatorial and probability terms nearly
@@ -3284,6 +3285,7 @@ fn negative_binomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Va
         let centered = concentrated_negative_binomial(e, &a, &k, &rate);
         e.select(&large, &centered, &score)
     };
+    let score = score_with_zero_count(e, v, &alpha_log_ratio, &score);
     Ok(outside_count_support(e, &supported, &score))
 }
 
@@ -3315,6 +3317,7 @@ fn negative_binomial2_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<V
 
     let t3 = e.add(&t2, &k_log_ratio_mu);
     let score = e.add(&t3, &psi_log_ratio_psi);
+    let score = score_with_zero_count(e, v, &psi_log_ratio_psi, &score);
     Ok(outside_count_support(e, &supported, &score))
 }
 
