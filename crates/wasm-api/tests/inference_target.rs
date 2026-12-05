@@ -107,6 +107,32 @@ fn powers_of_coupled_domains_keep_nested_variate_structure() {
 }
 
 #[test]
+fn conditioned_targets_use_the_marginal_support() {
+    let source = r#"
+s ~ Exponential(1.0)
+y ~ Normal(0.0, s)
+joint_model = lawof(record(s = s, y = y))
+K, prior = disintegrate(["y"], joint_model)
+updated = bayesupdate(likelihoodof(K, record(y = 1.0)), prior)
+conditioned = restrict(joint_model, record(y = 1.0))
+"#;
+    for name in ["updated", "conditioned"] {
+        let target = prepare(source, name);
+        assert_eq!(
+            target["domain"]["fields"],
+            json!([{"name":"s","set":{"set":"nonnegreals"}}])
+        );
+        // For q = log(s), the likelihood's 1/s cancels the Jacobian.
+        // log p(q, y=1) = -s - 1/(2s²) - log(2π)/2.
+        assert_true(
+            &target,
+            "[-log(2.0)]",
+            "land(abs(m.outputs.value+2.5+log(2.0*pi)/2.0)<1e-12,land(abs(m.outputs.grad[1]-3.5)<1e-12,abs(u.outputs[1]+log(2.0))<1e-12))",
+        );
+    }
+}
+
+#[test]
 fn an_improper_prior_can_supply_a_proper_posterior_target() {
     let target = prepare(
         "a=elementof(reals)\ny~Normal(a,2.0)\nK=kernelof(y,a)\nposterior=bayesupdate(likelihoodof(K,3.0),Lebesgue(cartprod(a=reals)))",
