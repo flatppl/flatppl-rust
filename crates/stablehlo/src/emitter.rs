@@ -4904,6 +4904,13 @@ impl<'m> Emitter<'m> {
         }
     }
 
+    /// Read the source expression only when neither it nor its reference already
+    /// has a value, including a promoted input or a mapped callback argument.
+    pub(crate) fn unbound_node(&self, id: NodeId) -> Option<&'m Node> {
+        let rhs = self.resolve_ref_one(id);
+        (!self.memo.contains_key(&id) && !self.memo.contains_key(&rhs)).then(|| self.m.node(rhs))
+    }
+
     /// The key [`Emitter::bind_column`] and [`Emitter::column_arg`] share: the
     /// end of `id`'s ref chain. A promoted input keeps its references, so an
     /// aliased one (`inputs = (D)`, `D = data`) still reads through `D`.
