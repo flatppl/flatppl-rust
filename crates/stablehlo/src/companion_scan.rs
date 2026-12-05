@@ -55,7 +55,8 @@ impl Emitter<'_> {
         let k = vector_length(&initial)?;
         // Dense doubling is cubic in the number of steps. Keep the CPU and
         // long histories on their serial recurrence, and bound GPU code/data.
-        if !(2..=128).contains(&n) || !(1..=32).contains(&k) || vector_length(&weights)? != k {
+        // Tiny reverse-mode loops already unroll more cheaply than this solve.
+        if !(8..=128).contains(&n) || !(1..=32).contains(&k) || vector_length(&weights)? != k {
             return None;
         }
         let inputs = flatppl_core::query::promoted_input_names(self.m)
@@ -99,13 +100,15 @@ impl Emitter<'_> {
             .map(|index| index.to_string())
             .collect::<Vec<_>>();
         let count = n * (k + n);
+        let ty = MlirTy::Ranked(vec![Some(count)]);
+        let text = ty.render(self.dtype, ElemKind::Int);
         let ssa = self.pure(format!(
-            "stablehlo.constant dense<[{}]> : tensor<{count}xi64>",
+            "stablehlo.constant dense<[{}]> : {text}",
             indices.join(", ")
         ));
         let indices = Value {
             ssa,
-            ty: MlirTy::Ranked(vec![Some(count)]),
+            ty,
             elem: ElemKind::Int,
         };
         let band = self.gather_axis(&padded, &indices, 0, 0);
