@@ -276,3 +276,15 @@ fn named_and_hydrated_bounds_choose_the_same_bounded_chart() {
         "{response}"
     );
 }
+
+#[test]
+fn data_shape_derived_grid_prepares_a_numeric_gradient() {
+    let target = prepare(
+        "data=[1.0,2.0,3.0]\nn=lengthof(data)\n\
+         a=elementof(reals)\nx=linspace(-1.0,1.0,n-1)\nz=a.*x\ny~Normal(z[1],1.0)\n\
+         K=kernelof(y,a)\nposterior=bayesupdate(likelihoodof(K,0.0),joint(a=Normal(0.0,1.0)))",
+        "posterior",
+    );
+    assert_eq!(target["dimension"], 1);
+    assert_true(&target, "[0.4]", "abs(m.outputs.grad[1]+0.8)<1e-12");
+}

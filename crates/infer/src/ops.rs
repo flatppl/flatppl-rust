@@ -1172,7 +1172,7 @@ fn op_rule(
         // or DomainMap) are declared in catalogue.ron and lowered here.
         // Distribution constructors (Sig::Distribution rows) are also dispatched here.
         // Structural ops above cannot be expressed in ResultSig and stay as code.
-        _ => match op.and_then(|op| function_result(inf.module, op, args)) {
+        _ => match op.and_then(|op| function_result(inf, op, args)) {
             Some(ty) => ty,
             None => match op.and_then(|op| distribution_domain(inf, op, args, named)) {
                 Some(domain) => Type::Measure {
@@ -8008,7 +8008,7 @@ fn broadcast_type(
                 "cross" if structural => cross_type(inf, id, &cells),
                 "conv" | "crosscorr" if structural => convolution_type(inf, id, &op_name, &cells),
                 _ => op_id
-                    .and_then(|op| function_result(inf.module, op, &cells))
+                    .and_then(|op| function_result(inf, op, &cells))
                     .unwrap_or(Type::Deferred),
             };
             if matches!(inner, Type::Failed(_)) {
@@ -8091,7 +8091,7 @@ fn broadcast_type(
             | "round",
             _,
         ) => op_id
-            .and_then(|op| function_result(inf.module, op, &cells))
+            .and_then(|op| function_result(inf, op, &cells))
             .unwrap_or(Type::Deferred),
         // The comparisons and the logical connectives, whose per-cell result is a
         // boolean whatever the cell kinds were (their catalogue rows all declare
@@ -10877,11 +10877,7 @@ fn arg_name_check(
 ///
 /// `arg_scalar` is built from the inferred positional argument types so that
 /// `RealOrComplexOfArg` and `DomainMap` sigs can read the call-site scalar kind.
-fn function_result(
-    module: &mut flatppl_core::Module,
-    op: BuiltinId,
-    args: &[ArgInfo],
-) -> Option<Type> {
+fn function_result(inf: &mut Inferencer<'_, '_>, op: BuiltinId, args: &[ArgInfo]) -> Option<Type> {
     use crate::catalogue::{LowerCtx, Sig, lower};
     use std::cell::RefCell;
 
@@ -10901,11 +10897,16 @@ fn function_result(
             elem: Box::new(Type::Scalar(ScalarType::Integer)),
         });
     }
+    // A computed point count is a shape demand, just like zeros/iid. Keep
+    // the current inference scope and level when resolving it: literal-only
+    // catalogue lowering would erase a known shape before differentiation.
+    let grid_size = matches!(op, BuiltinId::Linspace | BuiltinId::Extlinspace)
+        .then(|| args.get(2).map_or(Dim::Dynamic, |a| resolve_dim(inf, a.0)));
     // `ResultSig::Record` interns field-name Symbols into the module. Behind a
     // RefCell so the `intern` closure is a `Fn` (not `FnMut`), coexisting with
     // the immutable arg accessors. This is the one live function-row lower path,
     // so it gets the real interner (other sites use `no_intern`).
-    let module = RefCell::new(module);
+    let module = RefCell::new(&mut *inf.module);
     let ctx = LowerCtx {
         arg_scalar: &|i| match arg_ty(args, i) {
             Some(Type::Scalar(s)) => Some(*s),
@@ -10917,7 +10918,11 @@ fn function_result(
             _ => Dim::Dynamic,
         },
         arg_type: &|i| arg_ty(args, i).cloned(),
-        written_size: &|i| literal_size(&module.borrow(), args, i),
+        written_size: &|i| {
+            grid_size
+                .filter(|_| i == 2)
+                .unwrap_or_else(|| literal_size(&module.borrow(), args, i))
+        },
         written_integer: &|i| {
             args.get(i)
                 .and_then(|(node, _, _)| crate::fixed_int_value(&mut module.borrow_mut(), *node))
