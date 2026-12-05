@@ -77,3 +77,25 @@ fn callback_cannot_change_state_shape() {
     let err = lower_and_emit(src).expect_err("different state shapes must be refused");
     assert!(err.contains("scan: step changes the state type"), "{err}");
 }
+
+#[test]
+fn guarded_scan_skips_segments_only_after_its_state_freezes() {
+    for (update, frozen) in [
+        ("ifelse(s < limit, s + x, s)", true),
+        ("ifelse(s >= limit, s, s + x)", true),
+        ("ifelse(x < limit, s + x, s)", false),
+        ("ifelse(s < limit, s + x, s - 1.0)", false),
+    ] {
+        let source = format!(
+            "q = elementof(reals)\nstep(s, x, limit) = {update}\n\
+             history = scan(step, q, linspace(0.2, 0.8, 35), q * q)\n\
+             inputs = q\noutputs = sum(history)"
+        );
+        let ir = lower_and_emit(&source).expect("emit guarded scan");
+        assert_eq!(ir.contains("\"stablehlo.case\""), frozen, "{update}\n{ir}");
+        let fills_tail = ir
+            .lines()
+            .any(|line| line.contains("stablehlo.compare GE,") && line.contains("tensor<35xi"));
+        assert_eq!(fills_tail, frozen, "{update}\n{ir}");
+    }
+}

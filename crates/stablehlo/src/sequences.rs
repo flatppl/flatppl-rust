@@ -7,6 +7,9 @@ use flatppl_core::Call;
 use super::batching::tensor;
 use super::*;
 
+#[path = "guarded_scan.rs"]
+mod guarded_scan;
+
 enum SequenceOutputs<'a> {
     Full,
     Terminal,
@@ -999,6 +1002,21 @@ impl Emitter<'_> {
                 .iter()
                 .map(|v| v.ty.render(self.dtype, v.elem))
                 .collect::<Vec<_>>();
+            // Short scans have little work to recover from a frozen suffix.
+            let guard = if n > 16
+                && !reduce
+                && !self.host_batch
+                && self.region_depth == 0
+                && self.broadcast_frame.is_empty()
+                && self.call_frame.is_empty()
+                && self.runtime_batch_rank == 0
+                && !keys.iter().any(|&key| key)
+                && state.values.iter().all(|v| self.batch_rank(v) == 0)
+            {
+                self.scan_freeze_guard(body, &entries)
+            } else {
+                None
+            };
             let advance = |e: &mut Self,
                            args: &[Value],
                            index: &Value|
@@ -1110,33 +1128,48 @@ impl Emitter<'_> {
                 }
                 Ok(next)
             };
-            // The loop counts blocks from zero for Enzyme's reverse-pass tapes.
-            // A short tail executes only the remaining callbacks, in order.
             let steps = n - first;
-            let mut results = self.try_while_loop(
-                &inits,
-                &types,
-                |e, args| {
-                    let limit = e.int_value_const((steps / width) as i64);
-                    e.compare("LT", &args[0], &limit)
-                },
-                |e, args| {
-                    let index = if width == 1 {
-                        args[0].clone()
-                    } else {
-                        let width = e.int_value_const(width as i64);
-                        e.mul(&args[0], &width)
-                    };
-                    let mut result = block(e, args, &index, width)?;
-                    let one = e.int_value_const(1);
-                    result[0] = e.add(&args[0], &one);
-                    Ok(result)
-                },
-            )?;
-            if !steps.is_multiple_of(width) {
-                let tail = self.int_value_const((steps - steps % width) as i64);
-                results = block(self, &results, &tail, steps % width)?;
-            }
+            let guarded = match guard {
+                Some((predicate, active)) => {
+                    let mut guard_entries = vec![entries[0]];
+                    let mut guard_types = vec![state_type.clone()];
+                    if let Some(&held) = entries.get(2) {
+                        guard_entries.push(held);
+                        guard_types.push(item_types[1].clone());
+                    }
+                    self.guarded_scan_segments(
+                        &inits,
+                        &types,
+                        steps,
+                        width,
+                        |e, args| {
+                            let mut args = vec![state.with_values(&args[start..out_start])];
+                            args.extend(seqs[1..].iter().cloned());
+                            let value = e
+                                .call_components(predicate, &guard_entries, &args, &guard_types)?
+                                .tensor(predicate)?;
+                            Ok(if active { value } else { e.not(&value) })
+                        },
+                        block,
+                    )
+                }
+                None => None,
+            };
+            let results = if let Some(mut rows) = guarded {
+                if terminal {
+                    return Ok(Components::flat(None, vec![rows[start].clone()]));
+                }
+                for (offset, &leaf) in histories.iter().enumerate() {
+                    rows[out_start + offset] = self.fill_frozen_scan_tail(
+                        &rows[out_start + offset],
+                        &rows[start + leaf],
+                        &rows[0],
+                    );
+                }
+                rows
+            } else {
+                self.scan_blocks(&inits, &types, 0..steps, width, &block)?
+            };
             if terminal {
                 let buffer = &results[out_start];
                 let limits: Vec<_> = shape(&buffer.ty).iter().map(|dim| dim.unwrap()).collect();
