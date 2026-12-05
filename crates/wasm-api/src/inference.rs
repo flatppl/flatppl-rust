@@ -348,6 +348,10 @@ fn coordinate_domain(
                 .map_err(|error| error.to_string())?;
     }
     flatppl_determinizer::resolve_fixed_values(&mut metadata);
+    // Choose the chart from the marginal measure, whose draws retain their
+    // supports after structural disintegration or restriction (§06).
+    flatppl_determinizer::desugar_restrict_and_disintegrate(&mut metadata)
+        .map_err(|error| error.reason)?;
     let diagnostics = flatppl_infer::infer(&mut metadata);
     if let Some(error) = diagnostics
         .into_iter()
