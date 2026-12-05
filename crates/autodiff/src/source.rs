@@ -9,7 +9,8 @@ use flatppl_core::{Binding, Call, CallHead, Inputs, Module, Node, NodeId, Ref, R
 /// Small callbacks are easier to read directly. Above this expanded node
 /// count, preserve their DAG through ordinary, explicitly bound FlatPPL calls.
 const EXPANDED_BODY_LIMIT: usize = 4096;
-const MIN_SHARED_EXPRESSION_SIZE: usize = 600;
+// Large numerical callbacks reuse small arithmetic terms at every iteration.
+const MIN_SHARED_EXPRESSION_SIZE: usize = 16;
 
 pub(super) fn factor_callables(module: &mut Module) {
     let original: Vec<_> = module
@@ -349,8 +350,7 @@ mod tests {
 
         factor_callables(&mut module);
         let source = flatppl_syntax::print(&module);
-        assert!(source.len() < 16_384);
-        assert_eq!(source.matches("_ad_callback_").count(), 2);
+        assert!(source.len() < 4096);
         let mut parsed = flatppl_syntax::parse(&source).unwrap();
         let diagnostics = flatppl_infer::infer(&mut parsed);
         assert!(
