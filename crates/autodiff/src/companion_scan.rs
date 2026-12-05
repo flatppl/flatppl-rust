@@ -1,73 +1,19 @@
 //! Products of a companion-matrix recurrence. Each step shifts the state left
 //! and appends the current input times a fixed linear functional of the state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use flatppl_core::BuiltinId;
 use flatppl_core::graph::{build_record, call};
-use flatppl_core::{BindingId, Dim, Module, Node, NodeId, Ref, Symbol};
+use flatppl_core::{Module, Node, NodeId, Ref, Symbol};
 
 use crate::affine_scan::{function_of, lag, placeholder};
-use crate::vector_scan::{contiguous_rows, field, pointwise, positional, reference, row};
-use crate::{Emitter, Error, Key, Step, callbacks, real, recurrence, tensor};
+use crate::vector_scan::{field, positional, row};
+use crate::{Emitter, Error, Key, Step, real, tensor};
 
 pub(super) const OP: &str = "companion scan";
 
-pub(super) fn operands(
-    m: &Module,
-    inputs: &HashSet<BindingId>,
-    node: NodeId,
-) -> Option<[NodeId; 3]> {
-    let &[function, initial, items, weights] = positional(m, node, BuiltinId::Scan)? else {
-        return None;
-    };
-    let (steps, width) = tensor::nested_vector(m, node)?;
-    if tensor::real_shape(m, items)? != [Dim::Static(steps)]
-        || tensor::real_shape(m, initial)? != [Dim::Static(width)]
-        || tensor::real_shape(m, weights)? != [Dim::Static(width)]
-    {
-        return None;
-    }
-    let (body, formals) = recurrence::callback(m, inputs, function)?;
-    let &[state, item, parameter] = formals.as_slice() else {
-        return None;
-    };
-    let last = match positional(m, body, BuiltinId::Cat) {
-        Some(&[shift, last]) => {
-            let &[old, indices] = positional(m, shift, BuiltinId::Get)? else {
-                return None;
-            };
-            let indices = callbacks::resolve_unpromoted(m, inputs, indices)?;
-            if !reference(m, old, state) || !contiguous_rows(m, inputs, indices, width - 1) {
-                return None;
-            }
-            last
-        }
-        None if width == 1 => body,
-        _ => return None,
-    };
-    let &[tail] = positional(m, last, BuiltinId::Vector)? else {
-        return None;
-    };
-    let &[left, right] = positional(m, tail, BuiltinId::Mul)? else {
-        return None;
-    };
-    let weighted = if reference(m, left, item) {
-        right
-    } else if reference(m, right, item) {
-        left
-    } else {
-        return None;
-    };
-    let &[inner] = positional(m, weighted, BuiltinId::Sum)? else {
-        return None;
-    };
-    let &[a, b] = pointwise(m, inner, BuiltinId::Mul)? else {
-        return None;
-    };
-    let matches = |a, b| reference(m, a, state) && reference(m, b, parameter);
-    (matches(a, b) || matches(b, a)).then_some([initial, items, weights])
-}
+pub(super) use flatppl_optimise::companion_scan_operands as operands;
 
 fn previous_states(emitter: &mut Emitter, step: &Step<'_>, steps: u32) -> NodeId {
     let initial = emitter.primal(step.args[0]);

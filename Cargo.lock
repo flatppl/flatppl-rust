@@ -807,6 +807,7 @@ dependencies = [
  "flatppl-core",
  "flatppl-determinizer",
  "flatppl-infer",
+ "flatppl-optimise",
  "flatppl-syntax",
 ]
 
