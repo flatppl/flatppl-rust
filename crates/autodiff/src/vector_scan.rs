@@ -116,19 +116,19 @@ pub(super) fn operands(
     Some([initial, matrix, emissions])
 }
 
-fn positional(module: &Module, node: NodeId, op: BuiltinId) -> Option<&[NodeId]> {
+pub(super) fn positional(module: &Module, node: NodeId, op: BuiltinId) -> Option<&[NodeId]> {
     let call = graph::expect_call(module, node, op)?;
     call.named.is_empty().then_some(&call.args)
 }
 
-fn pointwise(module: &Module, node: NodeId, op: BuiltinId) -> Option<&[NodeId]> {
+pub(super) fn pointwise(module: &Module, node: NodeId, op: BuiltinId) -> Option<&[NodeId]> {
     positional(module, node, op).or_else(|| {
         let (&head, args) = positional(module, node, BuiltinId::Broadcast)?.split_first()?;
         (module.const_ref(head) == Some(ConstRef::Builtin(op))).then_some(args)
     })
 }
 
-fn reference(module: &Module, node: NodeId, formal: Ref) -> bool {
+pub(super) fn reference(module: &Module, node: NodeId, formal: Ref) -> bool {
     matches!(module.node(node), Node::Ref(reference) if *reference == formal)
 }
 
@@ -151,7 +151,7 @@ fn terminal_index(module: &Module, inputs: &HashSet<BindingId>, node: NodeId) ->
     literal(source)
 }
 
-fn contiguous_rows(
+pub(super) fn contiguous_rows(
     module: &Module,
     inputs: &HashSet<BindingId>,
     sequence: NodeId,
@@ -164,13 +164,17 @@ fn contiguous_rows(
                 .zip(2..)
                 .all(|(&cell, row)| integer(module, cell, row));
     }
-    let Some([indices, offset]) = pointwise(module, sequence, BuiltinId::Add) else {
+    let Some(&[left, right]) = pointwise(module, sequence, BuiltinId::Add) else {
         return false;
     };
-    if !integer(module, *offset, 1) {
+    let indices = if integer(module, right, 1) {
+        left
+    } else if integer(module, left, 1) {
+        right
+    } else {
         return false;
-    }
-    let Some(indices) = callbacks::resolve_unpromoted(module, inputs, *indices) else {
+    };
+    let Some(indices) = callbacks::resolve_unpromoted(module, inputs, indices) else {
         return false;
     };
     let Some([source]) = positional(module, indices, BuiltinId::Indicesof) else {
@@ -413,12 +417,12 @@ fn constant(module: &mut Module, op: BuiltinId) -> NodeId {
     module.alloc(Node::Const(symbol))
 }
 
-fn row(module: &mut Module, array: NodeId, index: NodeId) -> NodeId {
+pub(super) fn row(module: &mut Module, array: NodeId, index: NodeId) -> NodeId {
     let all = constant(module, BuiltinId::All);
     graph::call(module, BuiltinId::Get, &[array, index, all])
 }
 
-fn field(module: &mut Module, value: NodeId, name: flatppl_core::Symbol) -> NodeId {
+pub(super) fn field(module: &mut Module, value: NodeId, name: flatppl_core::Symbol) -> NodeId {
     let name = module.resolve(name).into();
     let key = module.alloc(Node::Lit(Scalar::Str(name)));
     graph::call(module, BuiltinId::Get, &[value, key])

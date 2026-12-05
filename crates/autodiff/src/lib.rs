@@ -10,6 +10,7 @@ mod array_transforms;
 mod batched_regression;
 mod beta_shape;
 mod callbacks;
+mod companion_scan;
 mod contract;
 mod cumulative;
 mod expansion;
@@ -528,6 +529,18 @@ fn reverse_values(
         }
         let bar = combine_contributions(emitter, step.node, terms)?;
         let bar = emitter.name_adjoint("_ad_bar", bar);
+        if step.op == companion_scan::OP {
+            let bars = companion_scan::pullback(emitter, step, bar)?;
+            for (target, contribution) in step.targets.iter().zip(bars) {
+                if let Some(target) = target.filter(|key| plan.activity[key]) {
+                    contributions
+                        .entry(target)
+                        .or_default()
+                        .push(record::Cotangent::Whole(contribution));
+                }
+            }
+            continue;
+        }
         if step.op == fixed_scan::OP {
             let projection =
                 fixed_scan::Projection::read(plan.module, &plan.query.inputs, step.node)
@@ -646,6 +659,11 @@ fn forward_values(
                 fixed_scan::Projection::read(plan.module, &plan.query.inputs, step.node)
                     .ok_or_else(|| Error::new(Some(step.node), "missing projected scan"))?;
             let tangent = projection.pushforward(emitter, step, &tangents)?;
+            tangents.insert(Key::Node(step.node), tangent);
+            continue;
+        }
+        if step.op == companion_scan::OP {
+            let tangent = companion_scan::pushforward(emitter, step, &tangents)?;
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
@@ -1124,7 +1142,7 @@ impl<'a> Plan<'a> {
 
     fn collect_rules(&self, mode: Mode, requests: &mut BTreeSet<rules::RuleKey<'a>>) {
         for step in &self.steps {
-            if step.op == fixed_scan::OP {
+            if matches!(step.op, fixed_scan::OP | companion_scan::OP) {
                 continue;
             }
             if let Some(scope) = self.integrals.get(&step.node) {
@@ -1447,6 +1465,10 @@ impl<'a> Plan<'a> {
             && let Some(args) = vector_scan::operands(self.module, &self.query.inputs, node)
         {
             (vector_scan::OP, args.to_vec(), false)
+        } else if head == Some(BuiltinId::Scan)
+            && let Some(args) = companion_scan::operands(self.module, &self.query.inputs, node)
+        {
+            (companion_scan::OP, args.to_vec(), false)
         } else if head == Some(BuiltinId::Scan)
             && let Some(args) = probability_scan::args(self.module, &self.query.inputs, &call.args)
         {
