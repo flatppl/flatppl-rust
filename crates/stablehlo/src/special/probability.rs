@@ -579,7 +579,8 @@ impl Emitter<'_> {
                 let converged = e.compare("LE", &diff, &tolerance);
                 let done = e.compare("NE", &state[4], &zero);
                 let keep = e.or(&done, &converged);
-                let h = e.select(&done, &state[3], &h);
+                // At a positive integer shape a, a-n first vanishes at n=a.
+                // Subsequent factors can still contribute to the shape tangent.
                 let flag = e.convert(&keep, ElemKind::Real);
                 vec![b, c, d, h, flag]
             },
