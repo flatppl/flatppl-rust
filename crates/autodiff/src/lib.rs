@@ -1701,6 +1701,11 @@ fn special_op(module: &Module, callee: NodeId) -> Option<&'static str> {
 
 fn bessel_range(module: &Module, node: NodeId, lower: f64, upper: f64) -> bool {
     use flatppl_core::ValueSet;
+    match module.node(graph::resolve_ref(module, node).0) {
+        Node::Lit(Scalar::Real(value)) => return (lower..=upper).contains(value),
+        Node::Lit(Scalar::Int(value)) => return (lower..=upper).contains(&(*value as f64)),
+        _ => {}
+    }
     match module.valueset_of(node) {
         Some(ValueSet::Interval(lo, hi)) => lower <= *lo && *lo <= *hi && *hi <= upper,
         Some(ValueSet::UnitInterval) => lower <= 0.0 && 1.0 <= upper,
@@ -2167,10 +2172,10 @@ impl<'a> Step<'a> {
                 );
             }
             if slot == 0 && matches!(self.op, "bessel_k" | "bessel_k_scaled" | "log_bessel_k") {
-                return Error::new(Some(self.node), "Bessel K order differentiation requires numerical integration and inferred order in [-16, 16] and argument in [0.125, 64]");
+                return Error::new(Some(self.node), "Bessel K order differentiation requires inferred order in [-16, 16] and argument in [20, 64] or, with numerical integration, [0.125, 64]");
             }
             if slot == 0 && self.op == "bessel_y" {
-                return Error::new(Some(self.node), "Bessel Y order differentiation requires numerical integration and inferred order in [-16, 16] and argument in [0.125, 64]");
+                return Error::new(Some(self.node), "Bessel Y order differentiation requires inferred order in [-16, 16] and argument in [20, 64] or, with numerical integration, [0.125, 64]");
             }
             if slot == 0 && self.op == "log_bessel_i" {
                 return Error::new(Some(self.node), "log Bessel I order differentiation requires inferred order in [0, 16] and argument in [0.125, 4]");

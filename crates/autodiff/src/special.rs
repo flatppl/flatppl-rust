@@ -108,6 +108,131 @@ pub(super) fn bessel_order(
     graph::call(module, BuiltinId::Complex, &[re, im])
 }
 
+// DLMF 10.17.1, 10.17.5 and 10.40.2. Differentiate the large-argument
+// expansions through a₃₂/x³² for |ν| <= 16 and x >= 20. The product rule
+// remains regular when a coefficient vanishes at half-integer order.
+pub(super) fn bessel_asymptotic_order(
+    module: &mut Module,
+    order: NodeId,
+    x: NodeId,
+    member: &str,
+) -> NodeId {
+    use crate::callbacks::{callback_input, reify};
+    use BuiltinId as B;
+    use graph::call;
+
+    let hankel = member == "bessel_y";
+    let zero = real(module, 0.0);
+    let one = real(module, 1.0);
+    let first = tensor::int(module, 1);
+    let second = tensor::int(module, 2);
+    let pairs = tensor::int(module, 16);
+    let zeros = call(module, B::Zeros, &[pairs]);
+    let indices = call(module, B::Indicesof, &[zeros]);
+    let reverse = call(module, B::Reverse, &[indices]);
+
+    // Y has coefficients sin(phase), cos(phase), -sin(phase), -cos(phase), …
+    // Each pair changes sign. K has unit coefficients throughout.
+    let half_pi = real(module, std::f64::consts::FRAC_PI_2);
+    let (params, initial) = if hankel {
+        let quarter_pi = real(module, std::f64::consts::FRAC_PI_4);
+        let offset = call(module, B::Mul, &[half_pi, order]);
+        let phase = call(module, B::Sub, &[x, offset]);
+        let phase = call(module, B::Sub, &[phase, quarter_pi]);
+        let sin = call(module, B::Sin, &[phase]);
+        let cos = call(module, B::Cos, &[phase]);
+        let dsin = call(module, B::Mul, &[half_pi, cos]);
+        let dsin = call(module, B::Neg, &[dsin]);
+        let dcos = call(module, B::Mul, &[half_pi, sin]);
+        let params = call(module, B::Tuple, &[order, x, sin, dsin, cos, dcos]);
+        (params, call(module, B::Tuple, &[sin, dsin]))
+    } else {
+        let params = call(module, B::Tuple, &[order, x]);
+        (params, call(module, B::Tuple, &[one, zero]))
+    };
+
+    let mut formals = Vec::new();
+    let state = callback_input(module, "expansion", &mut formals);
+    let pair = callback_input(module, "pair", &mut formals);
+    let context = callback_input(module, "parameters", &mut formals);
+    let nu = call(module, B::Get, &[context, first]);
+    let z = call(module, B::Get, &[context, second]);
+    let value = call(module, B::Get, &[state, first]);
+    let slope = call(module, B::Get, &[state, second]);
+    let (sin, cos) = if hankel {
+        let [s, ds, c, dc] = [3, 4, 5, 6].map(|i| {
+            let i = tensor::int(module, i);
+            call(module, B::Get, &[context, i])
+        });
+        ([s, ds], [c, dc])
+    } else {
+        ([one, zero], [one, zero])
+    };
+    let even = call(module, B::Mul, &[pair, second]);
+    let odd = call(module, B::Sub, &[even, first]);
+    let sign = if hankel { B::Sub } else { B::Add };
+    let tail = bessel_horner(module, nu, z, even, cos, [value, slope], sign);
+    let next = bessel_horner(module, nu, z, odd, sin, tail, B::Add);
+    let step = call(module, B::Tuple, &next);
+    let step = reify(module, step, formals);
+    let states = call(module, B::Scan, &[step, initial, reverse, params]);
+    let slopes = call(module, B::Get, &[states, second]);
+    let slope = call(module, B::Get, &[slopes, pairs]);
+    if member == "log_bessel_k" {
+        let values = call(module, B::Get, &[states, first]);
+        let value = call(module, B::Get, &[values, pairs]);
+        return call(module, B::Divide, &[slope, value]);
+    }
+    let norm = if hankel {
+        real(module, std::f64::consts::FRAC_2_PI)
+    } else {
+        half_pi
+    };
+    let factor = call(module, B::Divide, &[norm, x]);
+    let factor = call(module, B::Sqrt, &[factor]);
+    let scaled = call(module, B::Mul, &[factor, slope]);
+    if member == "bessel_k" {
+        let neg = call(module, B::Neg, &[x]);
+        let decay = call(module, B::Exp, &[neg]);
+        call(module, B::Mul, &[decay, scaled])
+    } else {
+        scaled
+    }
+}
+
+// One Horner step with r = (4ν² - (2k-1)²)/(8kx) and ∂r/∂ν = ν/(kx).
+fn bessel_horner(
+    module: &mut Module,
+    nu: NodeId,
+    x: NodeId,
+    k: NodeId,
+    [base, dbase]: [NodeId; 2],
+    [value, slope]: [NodeId; 2],
+    sign: BuiltinId,
+) -> [NodeId; 2] {
+    use BuiltinId as B;
+    use graph::call;
+    let [one, two, four, eight] = [1, 2, 4, 8].map(|i| tensor::int(module, i));
+    let kx = call(module, B::Mul, &[k, x]);
+    let denom = call(module, B::Mul, &[eight, kx]);
+    let odd = call(module, B::Mul, &[two, k]);
+    let odd = call(module, B::Sub, &[odd, one]);
+    let odd_sq = call(module, B::Mul, &[odd, odd]);
+    let nu_sq = call(module, B::Mul, &[nu, nu]);
+    let four_nu_sq = call(module, B::Mul, &[four, nu_sq]);
+    let numerator = call(module, B::Sub, &[four_nu_sq, odd_sq]);
+    let ratio = call(module, B::Divide, &[numerator, denom]);
+    let dratio = call(module, B::Divide, &[nu, kx]);
+    let product = call(module, B::Mul, &[ratio, value]);
+    let direct = call(module, B::Mul, &[dratio, value]);
+    let indirect = call(module, B::Mul, &[ratio, slope]);
+    let derivative = call(module, B::Add, &[direct, indirect]);
+    [
+        call(module, sign, &[base, product]),
+        call(module, sign, &[dbase, derivative]),
+    ]
+}
+
 pub(super) fn bessel_k_order(
     module: &mut Module,
     order: NodeId,
