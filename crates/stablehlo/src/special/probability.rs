@@ -540,8 +540,9 @@ impl Emitter<'_> {
         let log_p = self.select(&xs_positive, &log_p, &minus_infinity);
 
         let xc = self.max(&x, &threshold);
-        let b = self.add(&xc, &one);
-        let b = self.sub(&b, &a);
+        // Keep the unit when xc and a coincide beyond unit precision.
+        let b = self.sub(&xc, &a);
+        let b = self.add(&b, &one);
         let inverse = self.div(&one, &b);
         let c = self.scalar(match self.dtype {
             Dtype::F32 => 1e30,
