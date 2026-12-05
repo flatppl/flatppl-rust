@@ -117,3 +117,15 @@ fn float32_companion_indices_use_the_emitted_integer_width() {
     assert!(ir.contains(": tensor<304xi32>"), "{ir}");
     assert!(!ir.contains(": tensor<304xi64>"), "{ir}");
 }
+
+#[test]
+fn a_transposed_coefficient_vector_keeps_its_outer_product() {
+    let source = "seed=elementof(cartpow(reals,3))\nx=elementof(cartpow(reals,16))\n\
+         w=elementof(cartpow(reals,3))\n\
+         step(s,t,p)=cat(s[[2,3]],[t*sum(s*p)])\n\
+         states=scan(step,seed,x,transpose(w))\nlast(s)=s[3]\n\
+         inputs=(seed,x,w)\noutputs=last.(states)";
+    let ir = emit_source(source, Target::Gpu, Dtype::F64);
+    assert!(ir.contains("stablehlo.while"), "{ir}");
+    assert!(ir.contains("tensor<3x3xf64>"), "{ir}");
+}

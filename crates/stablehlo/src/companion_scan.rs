@@ -22,7 +22,13 @@ impl Emitter<'_> {
         let &[function, initial, items, weights] = call.args.as_ref() else {
             return None;
         };
-        if !call.named.is_empty() {
+        // Transposed vectors share the physical shape but have different products.
+        if !call.named.is_empty()
+            || ![initial, weights].into_iter().all(|node| {
+                matches!(self.type_of(node), Some(Type::Array { elem, .. })
+                    if matches!(elem.as_ref(), Type::Scalar(flatppl_core::ScalarType::Real)))
+            })
+        {
             return None;
         }
         let (body, entries) = self.callable_parts(project).ok()?;
