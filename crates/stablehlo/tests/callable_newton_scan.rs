@@ -32,6 +32,10 @@ fn callable_newton_with_nested_scans_emits_for_both_targets_and_precisions() {
 }
 
 fn lower_and_emit(src: &str) -> Result<String, String> {
+    lower_and_emit_target(src, Target::Cpu)
+}
+
+fn lower_and_emit_target(src: &str, target: Target) -> Result<String, String> {
     let mut model = flatppl_syntax::parse(src).map_err(|e| format!("{e:?}"))?;
     let _ = flatppl_infer::infer(&mut model);
     let roots = [model.intern("inputs"), model.intern("outputs")];
@@ -42,8 +46,41 @@ fn lower_and_emit(src: &str) -> Result<String, String> {
         &flatppl_stablehlo::LOWERING_OPTIONS,
     )
     .map_err(|e| e.reason)?;
-    flatppl_stablehlo::emit(&lowered, Mode::LogDensity, &EmitOptions::default())
-        .map_err(|e| e.to_string())
+    flatppl_stablehlo::emit(
+        &lowered,
+        Mode::LogDensity,
+        &EmitOptions {
+            target,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn gpu_freeze_guards_enclose_the_remaining_segments() {
+    let source = "q=elementof(reals)\n\
+        step(s,x,p)=ifelse(s.value < p, record(value=s.value+x, count=s.count+1.0), s)\n\
+        history=scan(step,record(value=q,count=0.0),linspace(0.1,0.2,100),q*q)\n\
+        inputs=q\noutputs=(history.value,history.count)";
+    let depths = |target| {
+        let ir = lower_and_emit_target(source, target).expect("emit freezing record scan");
+        let mut depth = 0;
+        let mut cases = Vec::new();
+        for line in ir.lines() {
+            if line.contains("\"stablehlo.case\"") {
+                cases.push(depth);
+            }
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        }
+        cases
+    };
+    let cpu = depths(Target::Cpu);
+    let gpu = depths(Target::Gpu);
+    assert!(cpu.len() >= 3, "{cpu:?}");
+    assert!(cpu.iter().all(|depth| *depth == cpu[0]), "{cpu:?}");
+    assert_eq!(cpu.len(), gpu.len());
+    assert!(gpu.windows(2).all(|pair| pair[0] < pair[1]), "{gpu:?}");
 }
 
 #[test]
@@ -91,11 +128,35 @@ fn guarded_scan_skips_segments_only_after_its_state_freezes() {
              history = scan(step, q, linspace(0.2, 0.8, 35), q * q)\n\
              inputs = q\noutputs = sum(history)"
         );
-        let ir = lower_and_emit(&source).expect("emit guarded scan");
-        assert_eq!(ir.contains("\"stablehlo.case\""), frozen, "{update}\n{ir}");
-        let fills_tail = ir
-            .lines()
-            .any(|line| line.contains("stablehlo.compare GE,") && line.contains("tensor<35xi"));
-        assert_eq!(fills_tail, frozen, "{update}\n{ir}");
+        for target in [Target::Cpu, Target::Gpu] {
+            let ir = lower_and_emit_target(&source, target).expect("emit guarded scan");
+            assert_eq!(ir.contains("\"stablehlo.case\""), frozen, "{update}\n{ir}");
+            let fills_tail = ir
+                .lines()
+                .any(|line| line.contains("stablehlo.compare GE,") && line.contains("tensor<35xi"));
+            assert_eq!(fills_tail, frozen, "{update}\n{ir}");
+        }
+    }
+}
+
+#[test]
+fn checked_scan_keeps_the_ordinary_status_carry() {
+    for update in [
+        "ifelse(s<p.limit,s+p.values[p.index],s)",
+        "ifelse(s<p.values[p.index],s+0.1,s)",
+    ] {
+        let source = format!(
+            "q=elementof(integers)\n\
+            step(s,x,p)={update}\n\
+            p=record(limit=4.0,values=[0.1,0.2],index=q)\n\
+            history=scan(step,0.0,linspace(0.1,0.2,100),p)\n\
+            inputs=q\noutputs=sum(history)"
+        );
+        for target in [Target::Cpu, Target::Gpu] {
+            let ir = lower_and_emit_target(&source, target).expect("emit checked scan");
+            assert!(ir.contains("stablehlo.while"), "{ir}");
+            assert!(!ir.contains("\"stablehlo.case\""), "{ir}");
+            assert!(ir.contains("flatppl.runtime_status"), "{ir}");
+        }
     }
 }

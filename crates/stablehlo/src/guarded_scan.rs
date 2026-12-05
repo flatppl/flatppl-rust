@@ -1,4 +1,5 @@
 use super::*;
+use crate::Target;
 use std::ops::Range;
 
 impl Emitter<'_> {
@@ -56,35 +57,76 @@ impl Emitter<'_> {
         let mut trial = self.clone();
         let status = trial.runtime_status.take();
         let unmapped = std::mem::take(&mut trial.runtime_unmapped_check);
-        let mut values = inits.to_vec();
+        let mut segments = Vec::new();
         let mut begin = 0;
         let mut end = width.max(4).min(steps);
         while begin < steps {
-            let active = guard(&mut trial, &values).ok()?;
-            if active.ty != MlirTy::Scalar || active.elem != ElemKind::Bool {
-                return None;
-            }
-            values = trial
-                .try_if_values(&active, &values, false, |e| {
-                    let mut args = values.clone();
-                    args[0] = e.int_value_const(0);
-                    let mut out = e.scan_blocks(&args, types, begin..end, width, &block)?;
-                    out[0] = e.int_value_const(end as i64);
-                    Ok(out)
-                })
-                .ok()?;
-            // A checked callback may also produce a region-local runtime
-            // status. The ordinary scan transports that additional result.
-            if trial.runtime_status.is_some() || trial.runtime_unmapped_check {
-                return None;
-            }
+            segments.push(begin..end);
             begin = end;
             end = end.saturating_mul(4).min(steps);
+        }
+        let values = if trial.target == Target::Gpu {
+            trial
+                .nested_guarded_scan_segments(inits, types, &segments, width, &guard, &block)
+                .ok()?
+        } else {
+            let mut values = inits.to_vec();
+            for range in segments {
+                let active = guard(&mut trial, &values).ok()?;
+                if active.ty != MlirTy::Scalar || active.elem != ElemKind::Bool {
+                    return None;
+                }
+                values = trial
+                    .try_if_values(&active, &values, false, |e| {
+                        let mut args = values.clone();
+                        args[0] = e.int_value_const(0);
+                        let mut out = e.scan_blocks(&args, types, range.clone(), width, &block)?;
+                        out[0] = e.int_value_const(range.end as i64);
+                        Ok(out)
+                    })
+                    .ok()?;
+                if trial.runtime_status.is_some() || trial.runtime_unmapped_check {
+                    return None;
+                }
+            }
+            values
+        };
+        // A checked callback may also produce a region-local runtime status.
+        // The ordinary scan transports that additional result.
+        if trial.runtime_status.is_some() || trial.runtime_unmapped_check {
+            return None;
         }
         trial.runtime_status = status;
         trial.runtime_unmapped_check = unmapped;
         *self = trial;
         Some(values)
+    }
+
+    /// An inactive segment also freezes every later segment. Nesting avoids
+    /// their GPU control-flow predicates once the carry has frozen.
+    fn nested_guarded_scan_segments(
+        &mut self,
+        values: &[Value],
+        types: &[String],
+        segments: &[Range<u64>],
+        width: u64,
+        guard: &impl Fn(&mut Self, &[Value]) -> Result<Value, EmitError>,
+        block: &impl Fn(&mut Self, &[Value], &Value, u64) -> Result<Vec<Value>, EmitError>,
+    ) -> Result<Vec<Value>, EmitError> {
+        let Some((range, remaining)) = segments.split_first() else {
+            return Ok(values.to_vec());
+        };
+        let active = guard(self, values)?;
+        if active.ty != MlirTy::Scalar || active.elem != ElemKind::Bool {
+            return Err(EmitError::whole("scan guard must be a scalar boolean"));
+        }
+        self.try_if_values(&active, values, false, |e| {
+            let mut args = values.to_vec();
+            args[0] = e.int_value_const(0);
+            let mut out = e.scan_blocks(&args, types, range.clone(), width, block)?;
+            out[0] = e.int_value_const(range.end as i64);
+            e.nested_guarded_scan_segments(&out, types, remaining, width, guard, block)
+        })
     }
 
     /// Count blocks from zero for Enzyme's reverse-pass tape. The final block
