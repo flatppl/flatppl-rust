@@ -15,6 +15,7 @@ macro_rules! op {
     }};
 }
 
+mod argus;
 mod voigt;
 
 struct Graph<'a> {
@@ -458,12 +459,12 @@ fn argus(g: &mut Graph<'_>, m: NodeId, c: NodeId, p: NodeId, x: NodeId, slot: us
         1 | 2 => {
             let c = op!(g, BuiltinId::Ifelse, valid, c, zero);
             let p = op!(g, BuiltinId::Ifelse, valid, p, one);
-            let (positive, expectation) = argus_moment(g, c, p, slot);
+            let (endpoint, expectation) = argus::normalizer_moment(g, c, p, slot);
             if slot == 1 {
                 op!(
                     g,
                     BuiltinId::Ifelse,
-                    positive,
+                    endpoint,
                     op!(g, BuiltinId::Sub, expectation, q),
                     op!(g, BuiltinId::Sub, u, expectation)
                 )
@@ -474,54 +475,6 @@ fn argus(g: &mut Graph<'_>, m: NodeId, c: NodeId, p: NodeId, x: NodeId, slot: us
         _ => unreachable!("Argus score coordinate"),
     };
     op!(g, BuiltinId::Ifelse, valid, score, zero)
-}
-
-fn argus_moment(g: &mut Graph<'_>, c: NodeId, p: NodeId, slot: usize) -> (NodeId, NodeId) {
-    let zero = real(g.module, 0.0);
-    let one = real(g.module, 1.0);
-    let positive = op!(g, BuiltinId::Ge, c, zero);
-    let token = tensor::int(g.module, g.module.node_count() as i64);
-    let t = graph::call(g.module, BuiltinId::IntegrationPoint, &[token]);
-    // u=exp(-t) gives the normalized log kernel (up to an additive
-    // constant). For positive slopes integrate the deficit 1-u so the
-    // observation score does not subtract two values close to one.
-    let nt = op!(g, BuiltinId::Neg, t);
-    let u = op!(g, BuiltinId::Exp, nt);
-    let delta = op!(g, BuiltinId::Expm1, nt);
-    let centered = op!(g, BuiltinId::Ifelse, positive, delta, u);
-    let log_kernel = op!(
-        g,
-        BuiltinId::Add,
-        op!(g, BuiltinId::Mul, c, centered),
-        op!(g, BuiltinId::Mul, op!(g, BuiltinId::Add, p, one), nt)
-    );
-    let log_moment = if slot == 1 {
-        op!(
-            g,
-            BuiltinId::Ifelse,
-            positive,
-            op!(g, BuiltinId::Log, op!(g, BuiltinId::Neg, delta)),
-            nt
-        )
-    } else {
-        op!(g, BuiltinId::Log, t)
-    };
-    let weighted = op!(g, BuiltinId::Add, log_kernel, log_moment);
-    let infinity = real(g.module, f64::INFINITY);
-    let total = graph::call(
-        g.module,
-        BuiltinId::LogIntegral,
-        &[log_kernel, t, zero, infinity],
-    );
-    let moment = graph::call(
-        g.module,
-        BuiltinId::LogIntegral,
-        &[weighted, t, zero, infinity],
-    );
-    (
-        positive,
-        op!(g, BuiltinId::Exp, op!(g, BuiltinId::Sub, moment, total)),
-    )
 }
 
 fn landau(g: &mut Graph<'_>, loc: NodeId, scale: NodeId, x: NodeId, slot: usize) -> NodeId {
