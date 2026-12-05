@@ -1764,6 +1764,10 @@ fn lower_logsumexp_of_two_scalars_emits_scalar_logaddexp() {
     assert!(exp_pos < log1p_pos, "exp before log1p, in:\n{out}");
     assert!(log1p_pos < add_pos, "log1p before final add, in:\n{out}");
     assert!(mag_pos < gap_pos, "two distinct abs ops, in:\n{out}");
+    assert!(
+        out[add_pos..].contains("stablehlo.select"),
+        "f32 CPU logsumexp must return the saturated maximum directly, in:\n{out}"
+    );
 
     // The gate compares against +inf: an infinite max is the only pair that
     // can make `a - b` a NaN, and there the answer is the max itself.

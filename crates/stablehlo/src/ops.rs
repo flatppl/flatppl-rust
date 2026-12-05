@@ -2861,7 +2861,7 @@ fn static_pair_terms(e: &Emitter, v: NodeId) -> Option<[NodeId; 2]> {
 
 /// `logsumexp([a, b])` as scalar elementwise ops:
 /// `max(a, b) + log1p(exp(-|a - b|))`, with the difference gated to `0` on an
-/// exact tie.
+/// infinite maximum.
 ///
 /// Algebraically the shift-by-max identity with the two terms written out:
 /// with `m = max(a, b)` one shifted exponential is `exp(0) = 1` and the other
@@ -2912,7 +2912,18 @@ fn lower_logaddexp(e: &mut Emitter, a: &Value, b: &Value) -> Value {
     let neg_gap = e.neg(&gap);
     let ex = e.exp(&neg_gap);
     let l = e.log1p(&ex);
-    e.add(&m, &l)
+    let result = e.add(&m, &l);
+    if matches!(
+        (e.target(), e.dtype()),
+        (crate::Target::Cpu, crate::Dtype::F32)
+    ) {
+        // Returning an infinite maximum directly lets XLA fuse batched f32
+        // component scores with their log-sum in a single CPU loop. The inner
+        // select still protects the adjoint of the subtraction at equal infinities.
+        e.select(&saturated, &m, &result)
+    } else {
+        result
+    }
 }
 
 /// Broadcast a value `a` up to `ty`'s shape via [`Emitter::broadcast_in_dim`]
