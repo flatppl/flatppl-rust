@@ -59,9 +59,7 @@ impl Emitter<'_> {
         };
         let n = vector_length(&items)?;
         let k = vector_length(&initial)?;
-        // Dense doubling is cubic in the number of steps. Keep the CPU and
-        // long histories on their serial recurrence, and bound GPU code/data.
-        // Tiny reverse-mode loops already unroll more cheaply than this solve.
+        // Bound GPU code and data. Tiny scans already unroll cheaply.
         if !(8..=128).contains(&n) || !(1..=32).contains(&k) || vector_length(&weights)? != k {
             return None;
         }
@@ -97,6 +95,136 @@ impl Emitter<'_> {
         n: u64,
         k: u64,
     ) -> Result<Value, EmitError> {
+        // Use wider blocks once four complete 32-step blocks fit.
+        let block_size = if n >= 4 * 32 { 32 } else { 16 };
+        // The extra block applications pay off in reverse mode. A value-only
+        // GPU target can apply the full powers directly to one vector.
+        let rows = if self.restrict_enzyme_compatible && n > 64 {
+            block_size
+        } else {
+            n
+        };
+        let band = self.companion_band(id, weights, rows, k)?;
+        let prefix = self.slice(&band, &[0, 0], &[rows, k], &[1, 1]);
+        if rows == n {
+            let rhs = self.matvec(&prefix, &initial);
+            let mut rhs = self.mul(&items, &rhs);
+            let band = self.slice(&band, &[0, k], &[n, k + n], &[1, 1]);
+            let factors = self.broadcast_in_dim(&items, &[0], band.ty.clone());
+            let mut power = self.mul(&factors, &band);
+            // P is strictly lower triangular. Each level doubles the number
+            // of terms of the finite Neumann series included in rhs.
+            let mut span = 1;
+            while span < n {
+                let contribution = self.matvec(&power, &rhs);
+                rhs = self.add(&rhs, &contribution);
+                span *= 2;
+                if span < n {
+                    power = self.matmat(&power, &power);
+                }
+            }
+            return Ok(rhs);
+        }
+
+        // Compute the strictly lower powers for all blocks independently.
+        let band = self.slice(&band, &[0, k], &[block_size, k + block_size], &[1, 1]);
+        let blocks = n.div_ceil(block_size);
+        let padded = self.pad_zeros(&items, &[0], &[blocks * block_size - n]);
+        let factors = self.reshape_axes(
+            &padded,
+            MlirTy::Ranked(vec![Some(blocks), Some(block_size), Some(1)]),
+            Axes {
+                batch: 1,
+                layers: vec![2],
+            },
+        );
+        let mut power = self.mul(&factors, &band);
+        let mut powers = Vec::new();
+        let mut span = 1;
+        while span < block_size {
+            powers.push(self.reshape_axes(
+                &power,
+                MlirTy::Ranked(vec![Some(blocks * block_size), Some(block_size)]),
+                self.axes_of(&prefix),
+            ));
+            span *= 2;
+            if span < block_size {
+                power = self.matmat(&power, &power);
+            }
+        }
+        let mut carry = initial;
+        let mut chunks = Vec::new();
+        for block in 0..blocks {
+            let start = block * block_size;
+            let end = (start + block_size).min(n);
+            let len = end - start;
+            let items = self.slice(&items, &[start], &[end], &[1]);
+            let mut output =
+                self.companion_rhs(&prefix, &carry, &items, len, k, k.saturating_sub(start));
+            for power in powers.iter().take(len.next_power_of_two().ilog2() as usize) {
+                let local = self.slice(power, &[start, 0], &[end, len], &[1, 1]);
+                let contribution = self.matvec(&local, &output);
+                output = self.add(&output, &contribution);
+            }
+            if end < n {
+                // The next register is the last k entries of [carry, output].
+                carry = if k <= block_size {
+                    self.slice(&output, &[block_size - k], &[block_size], &[1])
+                } else {
+                    let old = self.slice(&carry, &[block_size], &[k], &[1]);
+                    self.concatenate(id, &[old, output.clone()])?
+                };
+            }
+            chunks.push(output);
+        }
+        self.concatenate(id, &chunks)
+    }
+
+    // Keep the product order of the original y = b + P y. Initial registers
+    // contribute to b = items * (prefix @ initial). Previously computed
+    // outputs enter through P, whose rows are scaled before the dot product.
+    fn companion_rhs(
+        &mut self,
+        prefix: &Value,
+        carry: &Value,
+        items: &Value,
+        rows: u64,
+        k: u64,
+        seed_cols: u64,
+    ) -> Value {
+        let columns = |e: &mut Self, start, end| {
+            (
+                e.slice(prefix, &[0, start], &[rows, end], &[1, 1]),
+                e.slice(carry, &[start], &[end], &[1]),
+            )
+        };
+        let initial = |e: &mut Self| {
+            let (coefficients, state) = columns(e, 0, seed_cols);
+            let dot = e.matvec(&coefficients, &state);
+            e.mul(items, &dot)
+        };
+        if seed_cols == k {
+            return initial(self);
+        }
+        let (coefficients, history) = columns(self, seed_cols, k);
+        let factors = self.broadcast_in_dim(items, &[0], coefficients.ty.clone());
+        let coefficients = self.mul(&factors, &coefficients);
+        let contribution = self.matvec(&coefficients, &history);
+        if seed_cols == 0 {
+            contribution
+        } else {
+            let b = initial(self);
+            self.add(&b, &contribution)
+        }
+    }
+
+    fn companion_band(
+        &mut self,
+        id: NodeId,
+        weights: Value,
+        n: u64,
+        k: u64,
+    ) -> Result<Value, EmitError> {
         let zero = self.constant(0.0, MlirTy::Ranked(vec![Some(1)]));
         let padded = self.concatenate(id, &[zero.clone(), weights, zero])?;
         // Row t reads z[t..t+k] in original register/coefficient order,
@@ -118,24 +246,6 @@ impl Emitter<'_> {
             elem: ElemKind::Int,
         };
         let band = self.gather_axis(&padded, &indices, 0, 0);
-        let band = self.reshape(&band, MlirTy::Ranked(vec![Some(n), Some(k + n)]));
-        let prefix = self.slice(&band, &[0, 0], &[n, k], &[1, 1]);
-        let mut rhs = self.matvec(&prefix, &initial);
-        rhs = self.mul(&items, &rhs);
-        let band = self.slice(&band, &[0, k], &[n, k + n], &[1, 1]);
-        let factors = self.broadcast_in_dim(&items, &[0], band.ty.clone());
-        let mut power = self.mul(&factors, &band);
-        // y = b + P y, with P strictly lower triangular. After each level,
-        // rhs contains twice as many terms of its finite Neumann series.
-        let mut span = 1;
-        while span < n {
-            let contribution = self.matvec(&power, &rhs);
-            rhs = self.add(&rhs, &contribution);
-            span *= 2;
-            if span < n {
-                power = self.matmat(&power, &power);
-            }
-        }
-        Ok(rhs)
+        Ok(self.reshape(&band, MlirTy::Ranked(vec![Some(n), Some(k + n)])))
     }
 }
