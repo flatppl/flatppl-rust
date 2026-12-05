@@ -3256,6 +3256,36 @@ impl<'m> Emitter<'m> {
         self.dot_contract(a, b, 0, 0, MlirTy::Scalar)
     }
 
+    /// Valid cross-correlation of two unbatched real vectors. The batch and
+    /// feature axes are singletons in the StableHLO convolution.
+    pub(crate) fn valid_correlation(
+        &mut self,
+        signal: &Value,
+        kernel: &Value,
+        n: u64,
+        k: u64,
+    ) -> Value {
+        let shape = |width| MlirTy::Ranked(vec![Some(1), Some(1), Some(width)]);
+        let width = n - k + 1;
+        let signal = self.reshape(signal, shape(n));
+        let kernel = self.reshape(kernel, shape(k));
+        let ty = shape(width);
+        let ssa = self.pure(format!(
+            "stablehlo.convolution({}, {}) dim_numbers = [b, f, 0]x[o, i, 0]->[b, f, 0], \
+             window = {{stride = [1], pad = [[0, 0]], lhs_dilate = [1], rhs_dilate = [1], reverse = [false]}} \
+             {{batch_group_count = 1 : i64, feature_group_count = 1 : i64, \
+             precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}} : ({}, {}) -> {}",
+            signal.ssa, kernel.ssa, signal.ty.render(self.dtype, ElemKind::Real),
+            kernel.ty.render(self.dtype, ElemKind::Real), ty.render(self.dtype, ElemKind::Real),
+        ));
+        let output = Value {
+            ssa,
+            ty,
+            elem: ElemKind::Real,
+        };
+        self.reshape(&output, MlirTy::Ranked(vec![Some(width)]))
+    }
+
     /// Row-vector–matrix product: a TRANSPOSED vector against a matrix,
     /// `row[k] · [k, n] → row[n]`, contracting the lhs's only axis against the
     /// matrix's LEADING one. `result[j] = Σ_k a[k] · b[k, j]`.
