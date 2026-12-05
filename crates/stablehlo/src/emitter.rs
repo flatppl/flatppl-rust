@@ -43,6 +43,8 @@ use flatppl_core::{BuiltinId, ConstRef, DistId, MemberId};
 mod affine_scan;
 #[path = "batching.rs"]
 mod batching;
+#[path = "companion_scan.rs"]
+mod companion_scan;
 #[path = "constants.rs"]
 mod constants;
 #[path = "enzyme.rs"]
@@ -5156,6 +5158,9 @@ impl<'m> Emitter<'m> {
         id: NodeId,
         args: &[NodeId],
     ) -> Result<Value, EmitError> {
+        if let Some(value) = self.lower_companion_history(args) {
+            return value;
+        }
         if let Some(value) = self.lower_scan_history_map(id, args) {
             return value;
         }
