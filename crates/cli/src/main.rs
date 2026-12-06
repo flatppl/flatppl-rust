@@ -1490,7 +1490,7 @@ fn lower_expression_requests<'a>(
     let prepared =
         flatppl_determinizer::prepare_graph_requests(module, bundle, roots, options, rules)
             .map_err(|error| Failure::Refuse(error.reason))?;
-    flatppl_autodiff::lower_graph_requests(&prepared)
+    flatppl_autodiff::lower_graph_requests_with(&prepared, options, rules)
         .map(std::borrow::Cow::Owned)
         .map_err(|error| ad_failure(&prepared, error))
 }

@@ -30,10 +30,7 @@ fn autodiff_emits_flatppl_only_when_requested() {
 
     let derivative = run("autodiff");
     assert!(derivative.contains("offset = 2.0 * 3.0"), "{derivative}");
-    assert!(
-        derivative.contains("d_x = 1.0 * x + 1.0 * x"),
-        "{derivative}"
-    );
+    assert!(derivative.contains("d_x = x + x"), "{derivative}");
     assert!(flatppl_syntax::parse(&derivative).is_ok(), "{derivative}");
     let plain = run("determinize");
     assert!(plain.contains("offset = 6.0"), "{plain}");

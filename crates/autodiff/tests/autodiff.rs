@@ -96,7 +96,7 @@ outputs = score
 }
 
 #[test]
-fn rejects_a_real_input_restricted_to_integer_values() {
+fn an_integer_conversion_is_passive_by_type() {
     let module = lower(
         "
 x = elementof(reals)
@@ -105,9 +105,8 @@ inputs = x
 outputs = score
 ",
     );
-    let error = gradient(&module, &["x"]).unwrap_err();
-    assert!(error.to_string().contains("integer"), "{error}");
-    assert!(error.node.is_some());
+    let text = flatppl_syntax::print(&gradient(&module, &["x"]).unwrap());
+    assert!(text.contains("d_x = 0.0"), "{text}");
 }
 
 #[test]

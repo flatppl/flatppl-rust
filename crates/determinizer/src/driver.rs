@@ -1043,7 +1043,13 @@ fn apply_rule(
 
     // --- No rule matched: refuse with the op name ---
     let construct = op_name(m, target_node);
-    let reason = format!("no determinization rule for the `{construct}` measure-layer construct");
+    let reason = if is_op(m, target_node, BuiltinId::Draw) {
+        "FlatPDL cannot hold a `draw` without an RNG state: sample it with `rand` from \
+         `rnginit` or `external(rngstates)`, or retain only bindings that do not read its value"
+            .to_string()
+    } else {
+        format!("no determinization rule for the `{construct}` measure-layer construct")
+    };
     Err(RefuseError {
         node: target_node,
         construct,
