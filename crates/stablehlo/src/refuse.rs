@@ -70,9 +70,10 @@
 //! - (`emit_sample_abi`) `outputs` naming other than exactly one output —
 //!   "`outputs` for a sample query must name exactly one output (the sampled
 //!   value)" (`EmitError::whole`)
-//! - (`emit_sample_abi`) the declared sample output reaches no rng source —
-//!   "no rng source to bind to %key: the declared sample output reaches no
-//!   rnginit/external(rngstates) source to thread from"
+//! - (`emit_sample_abi`) the declared sample output reads a draw but reaches no
+//!   rng source — "no rng source to bind to %key: the declared sample output
+//!   reaches no rnginit/external(rngstates) source to thread from". Outputs that
+//!   read no draw return `%key` unchanged.
 //!
 //! (`external`/`load_data` inputs LISTED in `inputs` are supported — they
 //! become function arguments, `load_data` shaped from its declared `valueset`,

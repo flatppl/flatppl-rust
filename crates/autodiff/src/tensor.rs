@@ -65,7 +65,19 @@ pub(super) fn add_terms(emitter: &mut Emitter, primal: NodeId, terms: &[NodeId])
     {
         return add_typed(emitter, &ty.clone(), terms);
     }
-    fold_add(&mut emitter.module, terms)
+    // A folded zero term adds nothing to the other terms.
+    let nonzero: Vec<_> = terms
+        .iter()
+        .copied()
+        .filter(|&term| {
+            !matches!(emitter.module.node(term), Node::Lit(flatppl_core::Scalar::Real(v)) if *v == 0.0)
+        })
+        .collect();
+    match nonzero.as_slice() {
+        [] => terms[0],
+        [term] => *term,
+        _ => fold_add(&mut emitter.module, &nonzero),
+    }
 }
 
 pub(super) fn add_typed(emitter: &mut Emitter, ty: &Type, terms: &[NodeId]) -> NodeId {

@@ -38,7 +38,7 @@ mod tuple;
 mod vector_scan;
 
 pub use expansion::expand_graph_requests;
-pub use expressions::{has_graph_requests, lower_graph_requests};
+pub use expressions::{has_graph_requests, lower_graph_requests, lower_graph_requests_with};
 
 use flatppl_core::CatalogueId;
 use flatppl_core::DistId;
@@ -721,7 +721,12 @@ fn forward_values(
             .map(|(slot, tangent)| {
                 let template = step.rule(rules, Mode::Jvp, slot)?;
                 let term = template.instantiate(emitter, step, tangent)?;
-                if step.pointwise(plan.module) {
+                // A term of the output's shape already spans every output cell.
+                if step.pointwise(plan.module)
+                    && tensor::real_shape(plan.module, step.args[slot])
+                        != tensor::real_shape(plan.module, step.node)
+                    && !spans_output(emitter, term, plan.module, step.node)
+                {
                     tensor::expand_like(emitter, term, step.node)
                 } else {
                     Ok(term)
@@ -732,6 +737,14 @@ fn forward_values(
         tangents.insert(Key::Node(step.node), tangent);
     }
     Ok(tangents)
+}
+
+fn spans_output(emitter: &mut Emitter, term: NodeId, module: &Module, output: NodeId) -> bool {
+    let (types, _) = flatppl_infer::infer_expression(&mut emitter.module, term, &[]);
+    types
+        .get(&term)
+        .and_then(tensor::real_shape_of)
+        .is_some_and(|shape| Some(shape) == tensor::real_shape(module, output))
 }
 
 fn check_flatpdl(module: &Module, options: &LoweringOptions<'_>) -> Result<(), Error> {
@@ -1271,6 +1284,10 @@ impl<'a> Plan<'a> {
     }
 
     fn prepare_node(&mut self, node: NodeId, depth: usize) -> Result<Prepared<'a>, Error> {
+        // An integer or boolean value has no derivative coordinate.
+        if self.module.type_of(node).is_some_and(record::is_passive) {
+            return Ok(Prepared::Known(false));
+        }
         // The primal retains the original call and its runtime domain checks.
         // Differentiate the equivalent tensor expression only on this edge.
         let expanded = self.splines.and_then(|expansions| {
@@ -2455,6 +2472,10 @@ struct Emitter {
     unstacked: HashMap<NodeId, (NodeId, bool)>,
     /// Bindings of such vectors that `tensor::restack` folded. Unread ones are dropped.
     folded: HashSet<BindingId>,
+    /// Bound primal calls by head and resolved operands, built on first use.
+    bound: Option<HashMap<(BuiltinId, Vec<NodeId>), Symbol>>,
+    /// Bindings a later product selects. Its derivative must not read them for their expression.
+    independent: HashSet<Symbol>,
 }
 
 impl Emitter {
@@ -2477,7 +2498,53 @@ impl Emitter {
             vector_scan_bars: HashMap::new(),
             unstacked: HashMap::new(),
             folded: HashSet::new(),
+            bound: None,
+            independent: HashSet::new(),
         }
+    }
+
+    /// The binding of a primal call equal to `op(args)`, so a rule reads the
+    /// model's own value instead of computing it again.
+    fn bound_call(&mut self, op: BuiltinId, args: &[NodeId]) -> Option<NodeId> {
+        let module = &self.module;
+        let bound = self.bound.get_or_insert_with(|| {
+            let selected = &self.independent;
+            let mut bound = HashMap::new();
+            for (&rhs, &name) in &self.names {
+                if selected.contains(&name) {
+                    continue;
+                }
+                let Node::Call(call) = module.node(rhs) else {
+                    continue;
+                };
+                let Some(head) = call.head.builtin() else {
+                    continue;
+                };
+                if !call.named.is_empty() || call.inputs.is_some() {
+                    continue;
+                }
+                let operands = call
+                    .args
+                    .iter()
+                    .map(|&arg| graph::resolve_ref(module, arg).0)
+                    .collect();
+                bound
+                    .entry((head, operands))
+                    .and_modify(|current: &mut Symbol| {
+                        if module.resolve(name) < module.resolve(*current) {
+                            *current = name;
+                        }
+                    })
+                    .or_insert(name);
+            }
+            bound
+        });
+        let operands = args
+            .iter()
+            .map(|&arg| graph::resolve_ref(module, arg).0)
+            .collect();
+        let name = *bound.get(&(op, operands))?;
+        Some(self.reference(name))
     }
 
     fn primal(&mut self, id: NodeId) -> NodeId {

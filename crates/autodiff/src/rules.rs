@@ -8,7 +8,7 @@ use egglog::ast::Literal;
 use egglog::{CommandOutput, EGraph, Term, TermDag, TermId};
 use flatppl_core::graph::special_functions_alias;
 use flatppl_core::member::members::SpecialFunctions;
-use flatppl_core::{Call, CallHead, Module, Node, NodeId};
+use flatppl_core::{Call, CallHead, Module, Node, NodeId, Scalar};
 
 use crate::{Emitter, Error, Step, affine_scan, contract, math, real, record, tensor};
 
@@ -408,7 +408,14 @@ impl Template {
                     .numeric_terms
                     .as_ref()
                     .map(|_| NumericCall::new(&emitter.module, op, mapped, &children));
-                if let Some(node) = key
+                if let Some(node) = fold(&mut emitter.module, op, mapped, &children) {
+                    node
+                } else if let Some(node) = (!mapped)
+                    .then(|| emitter.bound_call(op, &children))
+                    .flatten()
+                {
+                    node
+                } else if let Some(node) = key
                     .as_ref()
                     .and_then(|k| emitter.numeric_terms.as_ref()?.get(k))
                 {
@@ -631,7 +638,9 @@ impl Template {
                     .map(|&id| emitter.primal(id))
                     .collect();
                 *args.get_mut(slot)? = values.bar;
-                graph::call(&mut emitter.module, egg_builtin(name)?, &args)
+                let op = egg_builtin(name)?;
+                literal_cell(&emitter.module, op, &args)
+                    .unwrap_or_else(|| graph::call(&mut emitter.module, op, &args))
             }
             ("RowReduce", [op, matrix]) => {
                 let Term::Lit(Literal::String(op)) = self.dag.get(*op) else {
@@ -823,6 +832,166 @@ impl Template {
             Term::Lit(Literal::Int(value)) => Some(*value),
             _ => None,
         }
+    }
+}
+
+/// Whether a value is real. A rule-built term has no type yet, so read its operands.
+/// A complex or discrete operand keeps the identity, which the backend may fold
+/// differently.
+fn is_real(module: &Module, node: NodeId) -> bool {
+    real_term(module, node, 0)
+}
+
+fn real_term(module: &Module, node: NodeId, depth: usize) -> bool {
+    let (resolved, _) = graph::resolve_ref(module, node);
+    if let Some(ty) = module.type_of(resolved) {
+        return tensor::real_shape_of(ty).is_some();
+    }
+    let Node::Call(call) = module.node(resolved) else {
+        return matches!(module.node(resolved), Node::Lit(Scalar::Real(_)));
+    };
+    if depth > 16 || !call.named.is_empty() {
+        return false;
+    }
+    let (op, operands) = match (call.head.builtin(), call.args.as_ref()) {
+        (Some(BuiltinId::Broadcast), [head, operands @ ..]) => match module.const_ref(*head) {
+            Some(flatppl_core::ConstRef::Builtin(op)) => (op, operands),
+            _ => return false,
+        },
+        (Some(op), operands) => (op, operands),
+        _ => return false,
+    };
+    let operands = match op {
+        BuiltinId::Add
+        | BuiltinId::Sub
+        | BuiltinId::Mul
+        | BuiltinId::Divide
+        | BuiltinId::Neg
+        | BuiltinId::Exp
+        | BuiltinId::Log
+        | BuiltinId::Sqrt
+        | BuiltinId::Sum
+        | BuiltinId::Fill
+        | BuiltinId::Vector => operands,
+        BuiltinId::Ifelse => operands.get(1..).unwrap_or_default(),
+        _ => return false,
+    };
+    operands.iter().all(|&operand| {
+        (op == BuiltinId::Fill && matches!(module.node(operand), Node::Lit(Scalar::Int(_))))
+            || real_term(module, operand, depth + 1)
+    })
+}
+
+fn is_scalar_real(module: &Module, node: NodeId) -> bool {
+    let (resolved, _) = graph::resolve_ref(module, node);
+    matches!(module.node(resolved), Node::Lit(Scalar::Real(_)))
+        || tensor::real_shape(module, resolved) == Some(&[])
+}
+
+fn literal(module: &Module, node: NodeId) -> Option<f64> {
+    match module.node(node) {
+        Node::Lit(Scalar::Real(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Fold identities whose operands are literals, so the derivative carries no
+/// arithmetic with constant results. Derivatives are defined only at finite
+/// values, so a zero factor removes its term.
+fn fold(module: &mut Module, op: BuiltinId, mapped: bool, children: &[NodeId]) -> Option<NodeId> {
+    let call = |module: &mut Module, op, args: &[NodeId]| {
+        if mapped {
+            tensor::broadcast(module, op, args)
+        } else {
+            graph::call(module, op, args)
+        }
+    };
+    let number = |module: &Module, node| match module.node(node) {
+        Node::Lit(Scalar::Real(value)) => Some((*value, true)),
+        Node::Lit(Scalar::Int(value)) => Some((*value as f64, false)),
+        _ => None,
+    };
+    match (op, children) {
+        (BuiltinId::Mul, &[a, b]) => {
+            for (unit, value) in [(a, b), (b, a)] {
+                match literal(module, unit) {
+                    Some(1.0) if is_real(module, value) => return Some(value),
+                    Some(0.0) if is_scalar_real(module, value) => {
+                        return Some(real(module, 0.0));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        (BuiltinId::Add, &[a, b]) => [(a, b), (b, a)]
+            .into_iter()
+            .find(|&(zero, value)| literal(module, zero) == Some(0.0) && is_real(module, value))
+            .map(|(_, value)| value),
+        (BuiltinId::Sub, &[a, b]) => {
+            if literal(module, b) == Some(0.0) && is_real(module, a) {
+                Some(a)
+            } else if literal(module, a) == Some(0.0) && is_real(module, b) {
+                Some(call(module, BuiltinId::Neg, &[b]))
+            } else {
+                None
+            }
+        }
+        (BuiltinId::Divide, &[a, b]) => {
+            (literal(module, b) == Some(1.0) && is_real(module, a)).then_some(a)
+        }
+        (BuiltinId::Neg, &[a]) => negated(module, a),
+        (BuiltinId::Iszero, &[a]) => {
+            let (value, _) = number(module, a)?;
+            Some(module.alloc(Node::Lit(Scalar::Bool(value == 0.0))))
+        }
+        (BuiltinId::Ifelse, &[condition, yes, no]) => {
+            let Node::Lit(Scalar::Bool(condition)) = *module.node(condition) else {
+                return None;
+            };
+            // A broadcast keeps the shape of both branches.
+            (!mapped || (literal(module, yes).is_some() && literal(module, no).is_some()))
+                .then_some(if condition { yes } else { no })
+        }
+        _ => None,
+    }
+}
+
+/// One cell of a vector literal at a literal index, such as a cell of a constant direction.
+fn literal_cell(module: &Module, op: BuiltinId, args: &[NodeId]) -> Option<NodeId> {
+    let (&[container, index], base) = (args, i64::from(op == BuiltinId::Get)) else {
+        return None;
+    };
+    if !matches!(op, BuiltinId::Get | BuiltinId::Get0) {
+        return None;
+    }
+    let Node::Lit(Scalar::Int(index)) = *module.node(index) else {
+        return None;
+    };
+    let (container, _) = graph::resolve_ref(module, container);
+    let vector = graph::expect_call(module, container, BuiltinId::Vector)?;
+    if !vector.named.is_empty() {
+        return None;
+    }
+    let cell = *vector.args.get(usize::try_from(index - base).ok()?)?;
+    matches!(module.node(cell), Node::Lit(_)).then_some(cell)
+}
+
+/// The operand of a negation, scalar or broadcast.
+fn negated(module: &Module, node: NodeId) -> Option<NodeId> {
+    let Node::Call(call) = module.node(node) else {
+        return None;
+    };
+    match (call.head.builtin()?, call.args.as_ref()) {
+        (BuiltinId::Neg, &[value]) if call.named.is_empty() => Some(value),
+        (BuiltinId::Broadcast, &[head, value])
+            if call.named.is_empty()
+                && module.const_ref(head)
+                    == Some(flatppl_core::ConstRef::Builtin(BuiltinId::Neg)) =>
+        {
+            Some(value)
+        }
+        _ => None,
     }
 }
 

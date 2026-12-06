@@ -378,6 +378,33 @@ pub(crate) fn emit_sample_abi(
         ));
     }
 
+    // Outputs that read no draw consume no randomness. Keep the threaded-key
+    // signature and return the state unchanged.
+    if find_rng_source(m, &abi.outputs).is_none()
+        && !abi.outputs.iter().any(|&node| reaches_sample(m, node))
+    {
+        check_query_inputs(m, &abi.outputs, &abi.inputs.iter().copied().collect(), &[])?;
+        let mut e = Emitter::for_query_with_rules(m, opts, rules);
+        let key = Value {
+            ssa: "%key".to_string(),
+            ty: MlirTy::Key,
+            elem: ElemKind::Real,
+        };
+        let mut args = vec![(key.ssa.clone(), MlirTy::Key, ElemKind::Real)];
+        let mut next_arg = 0usize;
+        for &sym in &abi.inputs {
+            bind_input(m, &mut e, sym, opts, &mut args, &mut next_arg)?;
+        }
+        check_arity(abi, args.len() - 1)?;
+        let mut rets_vals = Vec::with_capacity(abi.outputs.len() + 1);
+        for &node in &abi.outputs {
+            lower_sample_output(m, &mut e, node, &mut rets_vals)?;
+        }
+        rets_vals.push(key);
+        let rets: Vec<&Value> = rets_vals.iter().collect();
+        return Ok(e.finish("sample", &args, &rets));
+    }
+
     // The rng source seeding the whole threaded chain, searched across ALL
     // declared outputs: with several sampled outputs the source sits in the
     // first one's slice, and the later outputs read its advanced key.

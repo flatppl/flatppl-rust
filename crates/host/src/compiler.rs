@@ -549,7 +549,7 @@ impl LoadedModule {
                 self.source(),
             )
         })?;
-        flatppl_autodiff::lower_graph_requests(&prepared)
+        flatppl_autodiff::lower_graph_requests_with(&prepared, lowering, rules)
             .map(std::borrow::Cow::Owned)
             .map_err(|error| {
                 Diagnostic::new("autodiff", self.source_name(), error.to_string()).at(
