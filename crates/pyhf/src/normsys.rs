@@ -252,8 +252,8 @@ impl Factors {
                     })
                     .collect();
                 let rows = b.array(&rows);
-                let prod = b.call_head("prod");
-                let products = b.call("broadcast", &[prod, rows]);
+                let rows = b.call("rowstack", &[rows]);
+                let products = b.row_products(rows);
                 let class = b.bind_unique_doc(
                     &format!("{products_name}_{width}"),
                     products,
@@ -319,8 +319,8 @@ pub(crate) fn products(
         }
         let arrays: Vec<_> = rows.iter().map(|row| b.array(row)).collect();
         let arrays = b.array(&arrays);
-        let prod = b.call_head("prod");
-        let values = b.call("broadcast", &[prod, arrays]);
+        let matrix = b.call("rowstack", &[arrays]);
+        let values = b.row_products(matrix);
         let name = b.bind_unique_doc(
             &format!("{channel}_scalar_products_{length}"),
             values,
