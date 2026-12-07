@@ -410,7 +410,8 @@ pub fn write_module(
         Format::FlatPirJson => {
             let value = flatppl_flatpir::try_to_json(module)
                 .map_err(|e| Failure::Plain(format!("encoding `.flatpir.json`: {}", e.message)))?;
-            serde_json::to_string_pretty(&value)
+            // Compact: indentation made most of the bytes of a large module.
+            serde_json::to_string(&value)
                 .map_err(|e| Failure::Plain(format!("serializing JSON: {e}")))?
         }
         #[cfg(not(any(feature = "convert", feature = "infer", feature = "hs3")))]
