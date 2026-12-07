@@ -918,6 +918,7 @@ name = "flatppl-flatpir"
 version = "0.1.0"
 dependencies = [
  "flatppl-core",
+ "serde",
  "serde_json",
 ]
 

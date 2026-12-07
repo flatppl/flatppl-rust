@@ -321,44 +321,6 @@ pub fn report(result: Result<(), Failure>) -> ExitCode {
 /// format-agnostic shape for [`render_diagnostic`].
 pub type ReadError = (String, usize, Option<(usize, usize)>);
 
-#[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
-const MAX_JSON_STRUCTURAL_TOKENS: usize = 262_144;
-
-/// Bound JSON value breadth before `serde_json::Value` allocates the full tree.
-#[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
-fn guard_json_structure(source: &str) -> Result<(), ReadError> {
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut count = 0usize;
-    for byte in source.bytes() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if byte == b'"' {
-            in_string = true;
-        } else if matches!(byte, b'[' | b'{' | b',') {
-            count += 1;
-            if count > MAX_JSON_STRUCTURAL_TOKENS {
-                return Err((
-                    format!(
-                        "`.flatpir.json` structure exceeds the limit of {MAX_JSON_STRUCTURAL_TOKENS} tokens; this is a resource guard, not a language rule"
-                    ),
-                    0,
-                    None,
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn read_module(format: Format, source: &str) -> Result<Module, ReadError> {
     fn widen(span: Option<(u32, u32)>) -> Option<(usize, usize)> {
         span.map(|(s, e)| (s as usize, e as usize))
@@ -375,10 +337,7 @@ pub fn read_module(format: Format, source: &str) -> Result<Module, ReadError> {
         // errors are not source-positioned: report unlocalized (line 0).
         #[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
         Format::FlatPirJson => {
-            guard_json_structure(source)?;
-            let value: serde_json::Value = serde_json::from_str(source)
-                .map_err(|e| (format!("invalid `.flatpir.json`: {e}"), 0usize, None))?;
-            flatppl_flatpir::from_json(&value).map_err(|e| (e.message, 0usize, None))
+            flatppl_flatpir::read_json(source).map_err(|e| (e.message, 0usize, None))
         }
         #[cfg(not(any(feature = "convert", feature = "infer", feature = "hs3")))]
         Format::FlatPir | Format::FlatPirJson => Err((
@@ -902,14 +861,15 @@ mod tests {
 
     #[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
     #[test]
-    fn flatpir_json_breadth_is_guarded_before_deserialization() {
-        let source = format!("[{}]", "[],".repeat(300_000));
-        let err = read_module(Format::FlatPirJson, &source)
-            .expect_err("shallow JSON breadth must be bounded");
-        assert!(err.0.contains("structure exceeds"), "{err:?}");
-        assert!(
-            guard_json_structure(r#"{"text":"[,{\\\""}"#).is_ok(),
-            "structural punctuation inside strings does not spend the budget"
-        );
+    fn wide_flatpir_json_reads() {
+        // Breadth past the former 262144-token cap. Nesting stays bounded by
+        // the JSON parser and the reader.
+        let binds: String = (0..100_000)
+            .map(|i| format!("(%bind x{i} {i}.0)"))
+            .collect();
+        let module = flatppl_flatpir::read(&format!("(%module {binds})")).unwrap();
+        let source = flatppl_flatpir::to_json(&module).to_string();
+        let read = read_module(Format::FlatPirJson, &source).expect("wide JSON must read");
+        assert_eq!(read.bindings().count(), 100_000);
     }
 }
