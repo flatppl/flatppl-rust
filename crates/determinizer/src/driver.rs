@@ -814,11 +814,10 @@ fn desugar_get_disintegrate(
     // Structural split; a non-explicit-DAG disintegrate (§06 permits refusing
     // intractable / non-`lawof(record)` disintegrations) yields None → refuse.
     let (kernel, marginal) =
-        crate::disintegrate::split_disintegrate(m, disint_node).ok_or_else(|| RefuseError {
+        crate::disintegrate::split_disintegrate(m, disint_node).map_err(|reason| RefuseError {
             node: disint_node,
             construct: "disintegrate".to_string(),
-            reason: "disintegrate is not an explicit `lawof(record(…))` structural split"
-                .to_string(),
+            reason,
         })?;
     let replacement = if index == 1 { kernel } else { marginal };
     let new_rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, replacement);
@@ -846,13 +845,10 @@ fn desugar_restrict(
     target_node: NodeId,
 ) -> Result<(), RefuseError> {
     let desugared =
-        crate::disintegrate::rewrite_restrict(m, target_node).ok_or_else(|| RefuseError {
+        crate::disintegrate::rewrite_restrict(m, target_node).map_err(|reason| RefuseError {
             node: target_node,
             construct: "restrict".to_string(),
-            reason: "restrict(M, x) is not the explicit structural case: x must be a \
-                     record of observed values whose fields are all variates of a \
-                     lawof(record(…)) M"
-                .to_string(),
+            reason,
         })?;
     let new_rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, desugared);
     m.set_binding_rhs(bid, new_rhs);
