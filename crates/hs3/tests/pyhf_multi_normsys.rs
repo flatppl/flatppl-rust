@@ -195,14 +195,15 @@ fn scalar_runs_multiply_rows_of_one_lane_tensor() {
          [0.9, 0.7, 0.6, 0.5, 0.7, 0.8, 0.9, 1.0, 0.9, 0.8, 0.9, 0.7, 0.7], \
          [1.1, 1.3, 1.4, 1.5, 1.3, 1.2, 1.1, 1.0, 1.1, 1.2, 1.1, 1.3, 1.3], \
          [a, c, e, f, c, b, a, c, a, b, a, c, c])",
-        // Rows sorted by length form width classes, one prod per class over
-        // slices of the lanes. A run may span factors of several channels.
-        "normsys_interp_poly6_exp_products_4 = broadcast(prod, \
-         [get(normsys_interp_poly6_exp_lanes, [1, 2, 3, 4]), \
-         get(normsys_interp_poly6_exp_lanes, [5, 6, 7, 8])])",
-        "normsys_interp_poly6_exp_products_2 = broadcast(prod, \
-         [get(normsys_interp_poly6_exp_lanes, [9, 10]), \
-         get(normsys_interp_poly6_exp_lanes, [11, 12])])",
+        // Rows sorted by length form width classes. Each class stacks its
+        // slices of the lanes as a matrix and multiplies each row. A run may
+        // span factors of several channels.
+        "normsys_interp_poly6_exp_products_4 = aggregate(prod, [.row], \
+         get(rowstack([get(normsys_interp_poly6_exp_lanes, [1, 2, 3, 4]), \
+         get(normsys_interp_poly6_exp_lanes, [5, 6, 7, 8])]), .row, .col))",
+        "normsys_interp_poly6_exp_products_2 = aggregate(prod, [.row], \
+         get(rowstack([get(normsys_interp_poly6_exp_lanes, [9, 10]), \
+         get(normsys_interp_poly6_exp_lanes, [11, 12])]), .row, .col))",
         // Run products keep the order in which channels requested them.
         "normsys_interp_poly6_exp_products = [get(normsys_interp_poly6_exp_products_2, 1), \
          get(normsys_interp_poly6_exp_products_2, 2), get(normsys_interp_poly6_exp_products_4, 2), \
