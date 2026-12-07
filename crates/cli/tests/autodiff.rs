@@ -325,3 +325,38 @@ fn explain_rules_reports_the_requested_keys_on_stderr() {
         "{forward}"
     );
 }
+
+/// Source AD has no rules for the retained pyhf helpers, so a source
+/// derivative reads their portable bodies. The value module keeps the calls.
+#[test]
+fn stablehlo_source_derivatives_expand_pyhf_helpers() {
+    let dir = common::Scratch::new("pyhf-source-derivative");
+    let model = dir.path("model.flatppl");
+    std::fs::write(
+        &model,
+        "pyhf = standard_module(\"pyhf-helpers\", \"0.1\")\n\
+         theta = elementof(cartpow(reals, 3))\n\
+         a = theta[1]\nh = theta[2]\nk = theta[3]\n\
+         n1 = [1.0, 2.0]\nn2 = [3.0, 4.0]\n\
+         delta = pyhf.histosys_shift.([0.5, 1.5], n1, [1.5, 2.5], h)\n\
+         f = pyhf.normsys_factor(0.9, 1.1, k)\n\
+         shifts = array(cat(delta, fill(0.0, 2)), [2, 1, 2], [1, 2, 3])\n\
+         factors = array(cat(fill(a, 2), fill(f, 2)), [2, 1, 2], [1, 2, 3])\n\
+         inputs = theta\n\
+         outputs = sum(pyhf.expected_counts(pyhf.sample_yields(rowstack([n1, n2]), shifts, factors)))\n",
+    )
+    .unwrap();
+    for mode in ["gradient", "jvp", "vjp"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+            .arg("stablehlo")
+            .arg(&model)
+            .args(["--dtype", "f64", "--ad-mode", mode, "--ad-wrt", "theta"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
