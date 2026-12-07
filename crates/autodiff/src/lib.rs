@@ -11,6 +11,7 @@ mod batched_regression;
 mod beta_shape;
 mod callbacks;
 mod companion_scan;
+mod constructors;
 mod contract;
 mod cumulative;
 mod expansion;
@@ -689,6 +690,16 @@ fn forward_values(
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
+        if constructors::is_constructor(step) {
+            let slots = step
+                .targets
+                .iter()
+                .map(|target| target.and_then(|key| tangents.get(&key)).copied());
+            let tangent = constructors::construct_tangent(emitter, step, slots)?;
+            let tangent = emitter.name_adjoint("_ad_tangent", tangent);
+            tangents.insert(Key::Node(step.node), tangent);
+            continue;
+        }
         if matches!(
             step.operator,
             Some(BuiltinId::Record | BuiltinId::Table | BuiltinId::Tuple)
@@ -1170,7 +1181,8 @@ impl<'a> Plan<'a> {
             if step.operator == Some(BuiltinId::Tuple)
                 || (mode == Mode::Jvp
                     && (matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table))
-                        || step.op == "blockdiag literal"))
+                        || step.op == "blockdiag literal"
+                        || constructors::is_constructor(step)))
                 || (mode != Mode::Jvp && step.record_access(self.module).is_some())
             {
                 continue;

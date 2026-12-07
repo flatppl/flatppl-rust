@@ -504,26 +504,26 @@ pub(super) fn expand_like(
     Ok(broadcast(m, BuiltinId::Ifelse, &[yes, term, zero]))
 }
 
-/// The vector whose `index`-th element (from 1) is `value` and whose other elements are zero.
-///
-/// Zeros are written, not multiplied in, so a non-finite `value` stays in its own
-/// cell when the tangents of all elements are summed.
-pub(super) fn insert(
+/// The zero tangent of one cell of a vector literal.
+pub(super) fn vector_cell_zero(
     emitter: &mut Emitter,
-    value: NodeId,
-    primal: NodeId,
-    index: i64,
-    length: usize,
+    vector: NodeId,
+    cell: NodeId,
 ) -> Option<NodeId> {
-    let slot = usize::try_from(index - 1).ok()?;
+    if emitter
+        .module
+        .type_of(vector)
+        .is_some_and(|ty| nested_vector_type(ty).is_some() || vector_of_arrays(ty).is_some())
+    {
+        return emitter.zero_like(cell).ok();
+    }
     let m = &mut emitter.module;
     let zero = real(m, 0.0);
-    let zero = if crate::math::scalar_complex(m, primal) {
+    Some(if crate::math::scalar_complex(m, cell) {
         graph::call(m, BuiltinId::Complex, &[zero, zero])
     } else {
         zero
-    };
-    Some(insert_nested(m, value, zero, slot, length))
+    })
 }
 
 fn cat_extent(module: &Module, input: NodeId) -> Option<(i64, bool)> {
@@ -564,39 +564,25 @@ pub(super) fn cat_slice(
     Some(graph::call(m, BuiltinId::Get0, &[bar, selector]))
 }
 
-pub(super) fn cat_embed(
-    emitter: &mut Emitter,
-    tangent: NodeId,
-    args: &[NodeId],
-    slot: usize,
-) -> Option<NodeId> {
+/// The zero tangent of one part of a `cat`.
+pub(super) fn cat_part_zero(emitter: &mut Emitter, part: NodeId) -> Option<NodeId> {
+    if nested_vector(&emitter.module, part).is_some() {
+        return emitter.zero_like(part).ok();
+    }
     let zero = real(&mut emitter.module, 0.0);
-    let parts = args
-        .iter()
-        .enumerate()
-        .map(|(index, &primal)| {
-            if index == slot {
-                return Some(tangent);
-            }
-            if nested_vector(&emitter.module, primal).is_some() {
-                return emitter.zero_like(primal).ok();
-            }
-            match numeric_shape(&emitter.module, primal)? {
-                [] => Some(zero),
-                [dim] => {
-                    let dim = *dim;
-                    let size = shape_arg(emitter, primal, &[dim])?;
-                    Some(graph::call(
-                        &mut emitter.module,
-                        BuiltinId::Fill,
-                        &[zero, size],
-                    ))
-                }
-                _ => None,
-            }
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(graph::call(&mut emitter.module, BuiltinId::Cat, &parts))
+    match numeric_shape(&emitter.module, part)? {
+        [] => Some(zero),
+        [dim] => {
+            let dim = *dim;
+            let size = shape_arg(emitter, part, &[dim])?;
+            Some(graph::call(
+                &mut emitter.module,
+                BuiltinId::Fill,
+                &[zero, size],
+            ))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn stack_pick(module: &mut Module, bar: NodeId, index: i64, columns: bool) -> NodeId {
@@ -641,35 +627,6 @@ pub(super) fn restack(emitter: &mut Emitter, value: NodeId, columns: bool) -> No
         BuiltinId::Rowstack
     };
     graph::call(&mut emitter.module, op, &[value])
-}
-
-pub(super) fn insert_nested(
-    module: &mut Module,
-    tangent: NodeId,
-    zero: NodeId,
-    slot: usize,
-    count: usize,
-) -> NodeId {
-    let mut parts = vec![zero; count];
-    parts[slot] = tangent;
-    graph::call(module, BuiltinId::Vector, &parts)
-}
-
-pub(super) fn stack_insert(
-    module: &mut Module,
-    tangent: NodeId,
-    zero: NodeId,
-    slot: usize,
-    count: usize,
-    columns: bool,
-) -> NodeId {
-    let vectors = insert_nested(module, tangent, zero, slot, count);
-    let op = if columns {
-        BuiltinId::Colstack
-    } else {
-        BuiltinId::Rowstack
-    };
-    graph::call(module, op, &[vectors])
 }
 
 fn first_cell(module: &mut Module, value: NodeId, rank: usize) -> NodeId {
