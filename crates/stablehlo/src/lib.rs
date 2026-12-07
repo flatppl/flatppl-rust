@@ -334,10 +334,28 @@ impl EmitOptions {
             share_normal_scale: matches!((self.dtype, self.target), (Dtype::F32, Target::Gpu)),
             numerical_integrals: self.integration.is_some(),
             compact_log_cdf_difference: self.target == Target::Cpu,
+            retain_standard_functions: if self.source_derivative {
+                SOURCE_DERIVATIVE_RETAINED
+            } else {
+                LOWERING_OPTIONS.retain_standard_functions
+            },
             ..LOWERING_OPTIONS
         }
     }
 }
+
+/// Source AD has derivative rules for these retained calls. It has none for the
+/// pyhf helpers, so a source derivative reads their portable bodies.
+const SOURCE_DERIVATIVE_RETAINED: &[MemberId] = &[
+    MemberId::SpecialFunctions(SpecialFunctions::LogNdtr),
+    MemberId::Splines(Splines::InterpLinear),
+    MemberId::Splines(Splines::InterpCubic),
+    MemberId::Splines(Splines::InterpPchip),
+    MemberId::Splines(Splines::BsplineBasis),
+    MemberId::Splines(Splines::BsplineDerivative),
+    MemberId::Splines(Splines::BsplineIntegral),
+    MemberId::Splines(Splines::BsplinePenalty),
+];
 
 impl Default for EmitOptions {
     fn default() -> Self {

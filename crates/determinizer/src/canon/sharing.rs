@@ -2,7 +2,7 @@
 //! Run after function reduction: naming intermediates earlier can hide parameter
 //! occurrences from the syntactic beta reducer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{
     Binding, BuiltinId, CallHead, Idx, Module, Node, NodeId, Ref, RefNs, Type, graph,
@@ -71,7 +71,7 @@ pub(super) fn share_broadcasts(m: &mut Module, lift_scopes: bool) -> bool {
             } else if uses[id.index()] > 1
                 && is_numeric_broadcast(m, id)
                 && !crate::kernel::has_free_local(m, rhs)
-                && !contains_axis(m, rhs)
+                && !has_free_axis(m, rhs)
                 && !contains_integral(m, rhs)
             {
                 changed = true;
@@ -107,23 +107,29 @@ fn closed_numeric_candidates(m: &Module, order: &[NodeId]) -> Vec<bool> {
         }
     }
     let mut open = vec![false; m.node_count()];
+    let mut free_axis = vec![false; m.node_count()];
     let mut candidates = vec![false; m.node_count()];
     for &id in order {
         let mut lexical = is_binder(id)
             || matches!(
                 m.node(id),
-                Node::Axis(_)
-                    | Node::Ref(Ref {
-                        ns: RefNs::Local,
-                        ..
-                    })
+                Node::Ref(Ref {
+                    ns: RefNs::Local,
+                    ..
+                })
             )
             || matches!(m.node(id), Node::Call(call)
                 if matches!(call.head, CallHead::Builtin(h)
                     if matches!(h, BuiltinId::Elementof | BuiltinId::External | BuiltinId::LoadData | BuiltinId::IntegrationPoint)));
-        m.for_each_child(id, |child| lexical |= open[child.index()]);
+        let mut axis = matches!(m.node(id), Node::Axis(_));
+        m.for_each_child(id, |child| {
+            lexical |= open[child.index()];
+            axis |= free_axis[child.index()];
+        });
         open[id.index()] = lexical;
+        free_axis[id.index()] = axis && !binds_axes(m, id);
         candidates[id.index()] = !lexical
+            && !free_axis[id.index()]
             && !fenced[id.index()]
             && matches!(m.node(id), Node::Call(_))
             && match m.type_of(id) {
@@ -167,20 +173,35 @@ fn bind(m: &mut Module, rhs: NodeId, prefix: &str) -> NodeId {
     }))
 }
 
-// Even a nested aggregate stays in place. Its axes are lexical, not module inputs.
-fn contains_axis(m: &Module, root: NodeId) -> bool {
-    let mut stack = vec![root];
+/// An aggregation binds every axis in its subtree: its output axes, and the
+/// body axes it reduces over. A nested aggregation owns the axes of its own body.
+fn binds_axes(m: &Module, id: NodeId) -> bool {
+    matches!(m.node(id), Node::Call(c)
+        if matches!(c.head, CallHead::Builtin(BuiltinId::Aggregate | BuiltinId::Metricsum)))
+}
+
+/// Whether `root` reads an axis that no aggregation inside `root` binds. Such a
+/// node means a different value in each cell of the enclosing aggregation, so it
+/// must stay in that aggregation's body.
+fn has_free_axis(m: &Module, root: NodeId) -> bool {
+    let mut free: HashMap<NodeId, bool> = HashMap::new();
     let mut seen = HashSet::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
+    let mut stack = vec![(root, false)];
+    while let Some((id, finish)) = stack.pop() {
+        if finish {
+            let value = matches!(m.node(id), Node::Axis(_))
+                || m.node(id).children().iter().any(|child| free[child]);
+            free.insert(id, value);
+        } else if seen.insert(id) {
+            if binds_axes(m, id) {
+                free.insert(id, false);
+                continue;
+            }
+            stack.push((id, true));
+            m.for_each_child(id, |child| stack.push((child, false)));
         }
-        if matches!(m.node(id), Node::Axis(_)) {
-            return true;
-        }
-        m.for_each_child(id, |child| stack.push(child));
     }
-    false
+    free[&root]
 }
 
 fn contains_integral(m: &Module, root: NodeId) -> bool {
@@ -210,7 +231,7 @@ fn contains_integral(m: &Module, root: NodeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::prepare_serialization;
-    use flatppl_core::{BuiltinId, graph};
+    use flatppl_core::{Axis, BuiltinId, Node, graph};
 
     #[test]
     fn a_scan_history_is_computed_once_for_its_readers() {
@@ -235,6 +256,97 @@ mod tests {
 
         let text = flatppl_syntax::print(&m);
         assert_eq!(text.matches("scan(").count(), 1, "{text}");
+    }
+
+    /// The aggregation binds `.i`, so the whole sum is closed and prints once.
+    /// The shared cell `exp(a[.i])` reads `.i` free: a module-level name would
+    /// take the axis out of its aggregation, so it stays in the body.
+    #[test]
+    fn a_shared_aggregation_is_named_but_its_free_axis_cell_stays_in_the_body() {
+        let mut m =
+            flatppl_syntax::parse("a = elementof(cartpow(reals, 3))\ninputs = a\noutputs = a")
+                .unwrap();
+        let outputs = m.intern("outputs");
+        let outputs = m.binding_by_name(outputs).unwrap();
+        let a = m.binding(outputs).rhs;
+        let i = m.intern("i");
+        let axis = m.alloc(Node::Axis(Axis {
+            name: i,
+            variance: None,
+        }));
+        let cell = graph::call(&mut m, BuiltinId::Get, &[a, axis]);
+        let cell = graph::call(&mut m, BuiltinId::Exp, &[cell]);
+        let body = graph::call(&mut m, BuiltinId::Mul, &[cell, cell]);
+        let sum = m.intern("sum");
+        let sum = m.alloc(Node::Const(sum));
+        let output_axes = graph::call(&mut m, BuiltinId::Vector, &[]);
+        let total = graph::call(&mut m, BuiltinId::Aggregate, &[sum, output_axes, body]);
+        let value = graph::call(&mut m, BuiltinId::Add, &[total, total]);
+        m.set_binding_rhs(outputs, value);
+        assert!(flatppl_infer::infer(&mut m).is_empty());
+
+        prepare_serialization(&mut m, None);
+
+        let text = flatppl_syntax::print(&m);
+        let named: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("__shared_"))
+            .collect();
+        assert_eq!(named.len(), 1, "{text}");
+        assert!(
+            named[0].ends_with("[] := exp(a[.i]) * exp(a[.i])"),
+            "{text}"
+        );
+        assert_eq!(text.matches("exp(a[.i])").count(), 2, "{text}");
+        let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut reparsed);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}\n{text}");
+    }
+
+    /// The spec does not say whether an inner aggregation can read an outer
+    /// axis. This pins the reading every consumer uses: the inner aggregation
+    /// binds every axis in its body, so `aggregate(sum, [], a[.i])` is closed
+    /// even inside an outer aggregation over `.i`, and its shared copy is named.
+    #[test]
+    fn an_inner_aggregation_binds_an_axis_that_an_outer_one_also_names() {
+        let mut m =
+            flatppl_syntax::parse("a = elementof(cartpow(reals, 3))\ninputs = a\noutputs = a")
+                .unwrap();
+        let outputs = m.intern("outputs");
+        let outputs = m.binding_by_name(outputs).unwrap();
+        let a = m.binding(outputs).rhs;
+        let i = m.intern("i");
+        let axis = m.alloc(Node::Axis(Axis {
+            name: i,
+            variance: None,
+        }));
+        let cell = graph::call(&mut m, BuiltinId::Get, &[a, axis]);
+        let sum = m.intern("sum");
+        let sum = m.alloc(Node::Const(sum));
+        let scalar = graph::call(&mut m, BuiltinId::Vector, &[]);
+        let inner = graph::call(&mut m, BuiltinId::Aggregate, &[sum, scalar, cell]);
+        let body = graph::call(&mut m, BuiltinId::Mul, &[cell, inner]);
+        let vector = graph::call(&mut m, BuiltinId::Vector, &[axis]);
+        let outer = graph::call(&mut m, BuiltinId::Aggregate, &[sum, vector, body]);
+        let total = graph::call(&mut m, BuiltinId::Sum, &[outer]);
+        let value = graph::call(&mut m, BuiltinId::Add, &[total, inner]);
+        m.set_binding_rhs(outputs, value);
+        assert!(flatppl_infer::infer(&mut m).is_empty());
+
+        prepare_serialization(&mut m, None);
+
+        let text = flatppl_syntax::print(&m);
+        let named: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("__shared_"))
+            .collect();
+        assert_eq!(named.len(), 1, "{text}");
+        assert!(named[0].ends_with("[] := a[.i]"), "{text}");
+        let name = named[0].split('[').next().unwrap();
+        assert_eq!(text.matches(name).count(), 3, "{text}");
+        let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut reparsed);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}\n{text}");
     }
 
     #[test]
