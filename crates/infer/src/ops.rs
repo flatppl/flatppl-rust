@@ -249,7 +249,7 @@ fn op_rule(
 
     // Written sizes, after `arity_check` (which needs the call as written) and
     // ahead of the per-op rules, which read the size to build a shape.
-    if let Some(ty) = written_size_check(inf, &name, args, named) {
+    if let Some(ty) = written_size_check(inf, id, &name, args, named) {
         return Ready((ty, joined));
     }
     if let Some(ty) = op.and_then(|op| single_point_linspace_check(inf, id, op, args, named)) {
@@ -8293,6 +8293,7 @@ const WRITTEN_SIZE_ARGS: &[(&str, &str, usize, &str)] = &[
 /// depend on optimizer strength".
 fn written_size_check(
     inf: &mut Inferencer<'_, '_>,
+    id: NodeId,
     name: &str,
     args: &[ArgInfo],
     named: &[NamedInfo],
@@ -8335,6 +8336,10 @@ fn written_size_check(
         Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => c.args.to_vec(),
         _ => vec![size_node],
     };
+    // A pass that folds a computed size to a literal builds a new call node.
+    if !inf.module.is_source_node(id) {
+        return None;
+    }
     let multi = axes.len() > 1;
     let mut refused = false;
     for (i, axis) in axes.iter().enumerate() {

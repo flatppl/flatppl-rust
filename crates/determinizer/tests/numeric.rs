@@ -1028,6 +1028,72 @@ lp = logdensityof(d, keep)";
     );
 }
 
+/// A computed size stays computed after canonicalization folds it to a literal.
+/// `get([0], 1)` projects to `0` before the re-inference, and the written-size
+/// rule must not read that `0` as written (sub-ruling 3: "legality must not
+/// depend on optimizer strength"). The written `0` still refuses.
+#[test]
+fn a_folded_computed_size_is_not_a_written_size() {
+    let empty = "keep = filter(x -> x < 0.0, [1.0, 2.0, 3.0])\n";
+    // The sum over an empty array is 0.
+    let score = "lp = logdensityof(Normal(mu = sum(z), sigma = 1.0), 0.0)";
+    let cases = [
+        ("fill", "z = fill(1.0, 0)", "z = fill(1.0, get([0], 1))"),
+        ("zeros", "z = zeros(0)", "z = zeros(get([0], 1))"),
+        ("ones", "z = ones(0)", "z = ones(get([0], 1))"),
+        (
+            "iid",
+            "lp = logdensityof(iid(Normal(mu = 0.0, sigma = 1.0), 0), keep)",
+            "lp = logdensityof(iid(Normal(mu = 0.0, sigma = 1.0), get([0], 1)), keep)",
+        ),
+    ];
+    for (op, written, computed) in cases {
+        let with_score = |line: &str| {
+            if op == "iid" {
+                format!("{empty}{line}")
+            } else {
+                format!("{empty}{line}\n{score}")
+            }
+        };
+        let mut m = flatppl_syntax::parse(&with_score(written)).expect("fixture must parse");
+        let msgs: Vec<String> = flatppl_infer::infer(&mut m)
+            .into_iter()
+            .filter(|d| d.severity == flatppl_infer::Severity::Error)
+            .map(|d| d.message)
+            .collect();
+        let needle = format!("`{op}`'s `size` is written as `0`");
+        assert!(
+            msgs.iter().any(|m| m.contains(&needle)),
+            "{op}: a written zero size must be a static error; got {msgs:?}"
+        );
+        // The `iid` density lowering reads the size before any re-inference
+        // types the call, so only the inference error gates it.
+        if op != "iid" {
+            assert!(
+                determinize(&m).is_err(),
+                "{op}: a written zero size must refuse"
+            );
+        }
+
+        let m = parse_infer(&with_score(computed));
+        let out = determinize(&m)
+            .unwrap_or_else(|e| panic!("{op}: a computed zero size must determinize: {e:?}"));
+        assert!(flatppl_determinizer::is_flatpdl(&out).is_ok(), "{op}");
+        if op == "iid" {
+            let lp = out
+                .bindings()
+                .find(|(_, b)| out.resolve(b.name) == "lp")
+                .map(|(_, b)| b)
+                .unwrap();
+            assert_eq!(
+                out.node(lp.rhs),
+                &flatppl_core::Node::Lit(flatppl_core::Scalar::Real(0.0)),
+                "the empty product has log-density 0 (§06 `iid`)"
+            );
+        }
+    }
+}
+
 /// The spelling the fixture above used to carry. §05 "Note on axis names" makes
 /// `[]` an axis list, legal only as `output_axes`, and `ArrayLiteral` has no
 /// empty form — so a written `[]` observation never reaches the determiniser.

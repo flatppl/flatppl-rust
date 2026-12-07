@@ -95,6 +95,11 @@ pub struct Module {
     /// `densityof(likelihoodof(K, obs), theta)` as `pdf(K(theta), obs)`. A stack,
     /// because reifications nest. Not projected into any output format.
     conditioned_inputs: Vec<Symbol>,
+    /// Node count when a reader finished the module; `None` for a module built
+    /// in code. Nodes are immutable, so a node below this count still holds the
+    /// arguments the user wrote. A pass that folds an argument builds a new node.
+    /// Not projected into any output format.
+    source_nodes: Option<usize>,
 }
 
 /// Source measures, concrete instantiations and the primitives that sample them.
@@ -355,6 +360,19 @@ impl Module {
     /// sizing dense per-node side structures (e.g. a visited bitmap).
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Mark every node allocated so far as read from source. Readers call this
+    /// once, after the last node of the source is allocated.
+    pub fn seal_source(&mut self) {
+        self.source_nodes = Some(self.nodes.len());
+    }
+
+    /// Whether `id` holds its arguments as the user wrote them: a reader
+    /// allocated it, or the module was built in code. A rule on written source,
+    /// such as a non-positive written size, reads only such a node.
+    pub fn is_source_node(&self, id: NodeId) -> bool {
+        self.source_nodes.is_none_or(|n| id.index() < n)
     }
 
     /// Number of top-level bindings.
