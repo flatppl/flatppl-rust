@@ -34,7 +34,8 @@ use std::collections::{HashMap, HashSet};
 
 use flatppl_core::graph::callee_member;
 use flatppl_core::{
-    BuiltinId, Call, CallHead, Inputs, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar, Type,
+    BuiltinId, Call, CallHead, Inputs, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar,
+    ScalarType, Type,
 };
 
 use crate::density::resolve_ref;
@@ -416,17 +417,78 @@ fn lit(m: &mut Module, v: f64) -> NodeId {
     }
     m.alloc(Node::Lit(Scalar::Real(v)))
 }
+// Adding or subtracting zero, and multiplying or dividing by one, return `x`.
+// FlatPPL real arithmetic has no signed zero.
 fn add(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
+    if is_zero(m, a) && is_floating(m, b, 8) {
+        return b;
+    }
+    if is_zero(m, b) && is_floating(m, a, 8) {
+        return a;
+    }
     graph::call(m, BuiltinId::Add, &[a, b])
 }
 fn sub(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
+    if is_zero(m, b) && is_floating(m, a, 8) {
+        return a;
+    }
     graph::call(m, BuiltinId::Sub, &[a, b])
 }
 fn mul(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
+    if is_one(m, a) && is_floating(m, b, 8) {
+        return b;
+    }
+    if is_one(m, b) && is_floating(m, a, 8) {
+        return a;
+    }
     graph::call(m, BuiltinId::Mul, &[a, b])
 }
 fn divide(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
+    if is_one(m, b) && is_floating(m, a, 8) {
+        return a;
+    }
     graph::call(m, BuiltinId::Divide, &[a, b])
+}
+
+fn is_zero(m: &Module, id: NodeId) -> bool {
+    matches!(m.node(id), Node::Lit(Scalar::Real(v)) if *v == 0.0)
+}
+
+fn is_one(m: &Module, id: NodeId) -> bool {
+    matches!(m.node(id), Node::Lit(Scalar::Real(v)) if *v == 1.0)
+}
+
+/// Whether the elements of `id` are real or complex. Then adding zero or
+/// multiplying by one changes neither the value nor the type. An integer or
+/// Boolean operand would be promoted. Nodes made here carry no type until
+/// inference runs, so the operations that build them decide.
+fn is_floating(m: &Module, id: NodeId, depth: usize) -> bool {
+    let floating = |ty: &Type| matches!(ty, Type::Scalar(ScalarType::Real | ScalarType::Complex));
+    if let Some(ty) = m.type_of(id) {
+        return match ty {
+            Type::Array { elem, .. } | Type::TVector { elem, .. } => floating(elem),
+            ty => floating(ty),
+        };
+    }
+    let Node::Call(c) = m.node(id) else {
+        return matches!(m.node(id), Node::Lit(Scalar::Real(_)));
+    };
+    let CallHead::Builtin(head) = c.head else {
+        return false;
+    };
+    match head {
+        BuiltinId::Divide | BuiltinId::Exp | BuiltinId::Log | BuiltinId::Sqrt => true,
+        BuiltinId::Add | BuiltinId::Sub | BuiltinId::Mul | BuiltinId::Neg => {
+            depth > 0 && c.args.iter().any(|&a| is_floating(m, a, depth - 1))
+        }
+        BuiltinId::Get => depth > 0 && is_floating(m, c.args[0], depth - 1),
+        BuiltinId::Ifelse => {
+            depth > 0
+                && c.args.len() == 3
+                && c.args[1..].iter().all(|&a| is_floating(m, a, depth - 1))
+        }
+        _ => false,
+    }
 }
 fn neg(m: &mut Module, a: NodeId) -> NodeId {
     graph::call(m, BuiltinId::Neg, &[a])

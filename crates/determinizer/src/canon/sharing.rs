@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{
-    Binding, BuiltinId, CallHead, Idx, Module, Node, NodeId, Ref, RefNs, Type, graph,
+    Binding, BuiltinId, CallHead, Idx, Module, Node, NodeId, Ref, RefNs, Symbol, Type, graph,
 };
 
 mod scoped;
@@ -108,25 +108,40 @@ fn closed_numeric_candidates(m: &Module, order: &[NodeId]) -> Vec<bool> {
     }
     let mut open = vec![false; m.node_count()];
     let mut free_axis = vec![false; m.node_count()];
+    let mut free_locals: Vec<Vec<Symbol>> = vec![Vec::new(); m.node_count()];
     let mut candidates = vec![false; m.node_count()];
     for &id in order {
-        let mut lexical = is_binder(id)
-            || matches!(
-                m.node(id),
-                Node::Ref(Ref {
-                    ns: RefNs::Local,
-                    ..
-                })
-            )
+        let integral = matches!(m.node(id), Node::Call(call)
+            if matches!(call.head, CallHead::Builtin(h)
+                if matches!(h, BuiltinId::LogIntegral | BuiltinId::MassIntegral)));
+        let mut lexical = integral
             || matches!(m.node(id), Node::Call(call)
                 if matches!(call.head, CallHead::Builtin(h)
                     if matches!(h, BuiltinId::Elementof | BuiltinId::External | BuiltinId::LoadData | BuiltinId::IntegrationPoint)));
         let mut axis = matches!(m.node(id), Node::Axis(_));
+        let mut locals = match m.node(id) {
+            Node::Ref(Ref {
+                ns: RefNs::Local,
+                name,
+            }) => vec![*name],
+            _ => Vec::new(),
+        };
         m.for_each_child(id, |child| {
             lexical |= open[child.index()];
             axis |= free_axis[child.index()];
+            for name in &free_locals[child.index()] {
+                if !locals.contains(name) {
+                    locals.push(*name);
+                }
+            }
         });
+        // A reification binds its declared placeholders, so a closed callable
+        // means the same value wherever it occurs.
+        let declared = crate::kernel::declared_locals(m, id);
+        locals.retain(|name| !declared.contains(name));
         open[id.index()] = lexical;
+        let lexical = lexical || !locals.is_empty();
+        free_locals[id.index()] = locals;
         free_axis[id.index()] = axis && !binds_axes(m, id);
         candidates[id.index()] = !lexical
             && !free_axis[id.index()]
@@ -344,6 +359,33 @@ mod tests {
         assert!(named[0].ends_with("[] := a[.i]"), "{text}");
         let name = named[0].split('[').next().unwrap();
         assert_eq!(text.matches(name).count(), 3, "{text}");
+        let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut reparsed);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}\n{text}");
+    }
+
+    /// A closed callable binds its own placeholder, so a shared expression that
+    /// contains it is closed. Each read of `lanes` reaches the density as one
+    /// node, and the printed text holds the callable body once.
+    #[test]
+    fn a_shared_expression_holding_a_closed_callable_is_named() {
+        let source = "a = elementof(reals)\nb = elementof(reals)\n\
+             lanes = (x -> exp(x) * 2.0).([a, b])\nsingles = lanes[[1, 2]]\n\
+             m1 = fill(singles[1], 2)\nm2 = fill(singles[2], 2)\n\
+             model = functionof(Normal.(cat(m1, m2), 1.0))\n\
+             L = likelihoodof(model, [0.1, 0.2, 0.3, 0.4])\n\
+             inputs = (a, b)\noutputs = logdensityof(L, record(a = a, b = b))";
+        let mut m = flatppl_syntax::parse(source).unwrap();
+        assert!(flatppl_infer::infer(&mut m).is_empty());
+        let roots = [m.intern("inputs"), m.intern("outputs")];
+        let mut m =
+            crate::determinize_with_roots(&m, &flatppl_infer::ModuleBundle::new(), Some(&roots))
+                .unwrap();
+
+        prepare_serialization(&mut m, Some(&roots));
+
+        let text = flatppl_syntax::print(&m);
+        assert_eq!(text.matches("exp(x)").count(), 1, "{text}");
         let mut reparsed = flatppl_syntax::parse(&text).unwrap();
         let diagnostics = flatppl_infer::infer(&mut reparsed);
         assert!(diagnostics.is_empty(), "{diagnostics:?}\n{text}");
