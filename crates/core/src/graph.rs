@@ -309,15 +309,21 @@ pub fn standard_member_of_ref(m: &Module, id: NodeId) -> Option<MemberRef> {
     if c.head != CallHead::Builtin(BuiltinId::StandardModule) {
         return None;
     }
-    let literal = |i: usize| match c.args.get(i).map(|&a| m.node(a)) {
-        Some(Node::Lit(crate::Scalar::Str(s))) => Some(s.as_ref()),
-        _ => None,
+    let literal = |i: usize| {
+        let (id, _) = resolve_ref(m, *c.args.get(i)?);
+        match m.node(id) {
+            Node::Lit(crate::Scalar::Str(s)) => Some(s.as_ref()),
+            _ => None,
+        }
     };
-    let (module, version) = (literal(0)?, literal(1)?);
-    if !StdModule::ALL.iter().any(|known| known.name() == module) {
+    let (module, compat) = (literal(0)?, literal(1)?);
+    let Some(known) = StdModule::ALL.iter().find(|known| known.name() == module) else {
         return Some(MemberRef::External);
+    };
+    if !crate::member::version_satisfies(known.version(), compat) {
+        return None;
     }
-    MemberId::from_names(module, version, m.resolve(name)).map(MemberRef::Catalogue)
+    MemberId::from_names(module, known.version(), m.resolve(name)).map(MemberRef::Catalogue)
 }
 
 /// Record the member of every standard-module reference that has no entry yet.
