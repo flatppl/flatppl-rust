@@ -14,12 +14,9 @@
   (CumulativeExtremeForward i64)
   (Pick Expr i64)
   (CatSlice i64)
-  (CatEmbed i64)
   (RecordPick i64)
   (StackPick i64 i64)
-  (StackInsert i64 i64)
   (Unstack i64)
-  (PackSeed i64)
   (PackColumn i64)
   (PackRows)
   (DropAxes Expr)
@@ -32,7 +29,6 @@
   (BesselRealOrder String Expr Expr)
   (SpectralProduct i64 i64)
   (ForwardCall String i64)
-  (Insert i64)
   (Int i64)
   (Real f64)
   (ParticleScore i64)
@@ -253,16 +249,13 @@
 
 ; Scalar cell pullbacks also give partial products for the forward pass.
 ; Shape-changing operations have their own forward rules.
+; Linear collection constructors push forward as one constructor (constructors.rs).
 (rewrite (Pushforward "sum" 1 0) (ForwardCall "sum" 0) :ruleset pullbacks)
 (rewrite (Pushforward "mean" 1 0) (ForwardCall "mean" 0) :ruleset pullbacks)
-(rewrite (Pushforward "vector" arity slot) (Insert (+ slot 1)) :ruleset pullbacks)
-(rewrite (Pushforward "stack rows" arity slot) (StackInsert slot 0) :ruleset pullbacks)
-(rewrite (Pushforward "stack columns" arity slot) (StackInsert slot 1) :ruleset pullbacks)
 (rewrite (Pushforward "rowstack" 1 0) (ForwardCall "rowstack" 0) :ruleset pullbacks)
 (rewrite (Pushforward "colstack" 1 0) (ForwardCall "colstack" 0) :ruleset pullbacks)
 (rewrite (Pushforward "table from record" 1 0) (Unary "table" (Bar)) :ruleset pullbacks)
 (rewrite (Pushforward "record from table" 1 0) (Unary "record" (Bar)) :ruleset pullbacks)
-(rewrite (Pushforward "cat" arity slot) (CatEmbed slot) :ruleset pullbacks)
 (rewrite (Pushforward "array" 3 0) (ForwardCall "array" 0) :ruleset pullbacks)
 (rewrite (Pushforward "fill" 2 0) (ForwardCall "fill" 0) :ruleset pullbacks)
 (rewrite (Pushforward "addaxes" 3 0) (ForwardCall "addaxes" 0) :ruleset pullbacks)
@@ -880,7 +873,6 @@
 (rewrite (Pushforward "cummin" 1 0) (CumulativeExtremeForward 0) :ruleset pullbacks)
 
 (rewrite (Pullback "pack vector cells" arity slot) (PackColumn slot) :ruleset pullbacks)
-(rewrite (Pushforward "pack vector cells" arity slot) (PackSeed slot) :ruleset pullbacks)
 
 (rewrite (Pullback "pack matrix rows" 1 0) (Unary "rowstack" (Bar)) :ruleset pullbacks)
 (rewrite (Pushforward "pack matrix rows" 1 0) (PackRows) :ruleset pullbacks)

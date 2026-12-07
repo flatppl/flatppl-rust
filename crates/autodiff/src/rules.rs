@@ -478,13 +478,9 @@ impl Template {
                     values.step.operator?,
                 )?
             }
-            ("CatSlice" | "CatEmbed", [slot]) => {
+            ("CatSlice", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
-                if head == "CatSlice" {
-                    tensor::cat_slice(emitter, values.bar, &values.step.args, slot)?
-                } else {
-                    tensor::cat_embed(emitter, values.bar, &values.step.args, slot)?
-                }
+                tensor::cat_slice(emitter, values.bar, &values.step.args, slot)?
             }
             ("StackPick", [index, columns]) => tensor::stack_pick(
                 &mut emitter.module,
@@ -492,18 +488,6 @@ impl Template {
                 self.int(*index)?,
                 self.int(*columns)? != 0,
             ),
-            ("StackInsert", [slot, columns]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
-                let zero = emitter.zero_like(*values.step.args.get(slot)?).ok()?;
-                tensor::stack_insert(
-                    &mut emitter.module,
-                    values.bar,
-                    zero,
-                    slot,
-                    values.step.args.len(),
-                    self.int(*columns)? != 0,
-                )
-            }
             ("Unstack", [columns]) => {
                 let &[primal] = values.step.args.as_slice() else {
                     return None;
@@ -525,14 +509,6 @@ impl Template {
             ("PackColumn", [slot]) => {
                 let matrix = tensor::restack(emitter, values.bar, false);
                 tensor::stack_pick(&mut emitter.module, matrix, self.int(*slot)? + 1, true)
-            }
-            ("PackSeed", [slot]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
-                let primal = *values.step.args.get(slot)?;
-                let zero = emitter.zero_like(primal).ok()?;
-                let mut columns = vec![zero; values.step.args.len()];
-                columns[slot] = values.bar;
-                crate::callbacks::pack_vectors(&mut emitter.module, &columns)
             }
             ("ArrayPullback", [bar]) => {
                 let bar = self.emit(*bar, emitter, values)?;
@@ -800,26 +776,6 @@ impl Template {
             ("Symmetric", [value]) => {
                 let value = self.emit(*value, emitter, values)?;
                 math::symmetric(&mut emitter.module, value)
-            }
-            ("Insert", [index]) => {
-                let index = self.int(*index)?;
-                if emitter.module.type_of(values.step.node).is_some_and(|ty| {
-                    tensor::nested_vector_type(ty).is_some()
-                        || tensor::vector_of_arrays(ty).is_some()
-                }) {
-                    let slot = usize::try_from(index - 1).ok()?;
-                    let zero = emitter.zero_like(*values.step.args.get(slot)?).ok()?;
-                    tensor::insert_nested(
-                        &mut emitter.module,
-                        values.bar,
-                        zero,
-                        slot,
-                        values.step.args.len(),
-                    )
-                } else {
-                    let primal = *values.step.args.get(usize::try_from(index - 1).ok()?)?;
-                    tensor::insert(emitter, values.bar, primal, index, values.step.args.len())?
-                }
             }
             _ => return None,
         };
