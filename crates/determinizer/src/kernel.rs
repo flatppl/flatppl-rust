@@ -254,24 +254,7 @@ pub(crate) fn has_free_local(m: &Module, root: NodeId) -> bool {
         {
             return !bound.contains(name);
         }
-        let declared: Vec<Symbol> = match m.node(id) {
-            Node::Call(c) if c.is_reification() => match c.inputs.as_ref() {
-                Some(Inputs::Spec(entries)) => entries
-                    .iter()
-                    .filter(|(_, r)| r.ns == RefNs::Local)
-                    .map(|(_, r)| r.name)
-                    .collect(),
-                Some(Inputs::Auto) => m
-                    .auto_inputs_of(id)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|(_, r)| r.ns == RefNs::Local)
-                    .map(|(_, r)| r.name)
-                    .collect(),
-                None => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
+        let declared = declared_locals(m, id);
         let depth = bound.len();
         bound.extend(declared);
         let found = m.node(id).children().into_iter().any(|c| walk(m, c, bound));
@@ -279,6 +262,29 @@ pub(crate) fn has_free_local(m: &Module, root: NodeId) -> bool {
         found
     }
     walk(m, root, &mut Vec::new())
+}
+
+/// The placeholders a reification declares for its own scope. Empty for any
+/// other node.
+pub(crate) fn declared_locals(m: &Module, id: NodeId) -> Vec<Symbol> {
+    match m.node(id) {
+        Node::Call(c) if c.is_reification() => match c.inputs.as_ref() {
+            Some(Inputs::Spec(entries)) => entries
+                .iter()
+                .filter(|(_, r)| r.ns == RefNs::Local)
+                .map(|(_, r)| r.name)
+                .collect(),
+            Some(Inputs::Auto) => m
+                .auto_inputs_of(id)
+                .unwrap_or_default()
+                .iter()
+                .filter(|(_, r)| r.ns == RefNs::Local)
+                .map(|(_, r)| r.name)
+                .collect(),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// Replace every `(%ref self n)` / `(%ref %local n)` in the subtree at `root` with
