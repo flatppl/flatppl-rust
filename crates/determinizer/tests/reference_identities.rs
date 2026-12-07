@@ -61,3 +61,17 @@ fn an_integer_operand_keeps_its_promotion() {
     );
     assert!(text.contains("k / 1.0"), "{text}");
 }
+
+/// `normsys_factor` sums its anchors. Integer anchors near the integer limit
+/// wrap unless each one becomes real first. The integer call must not share
+/// the folded body of the real call.
+#[test]
+fn integer_pyhf_anchors_keep_their_promotion_beside_real_anchors() {
+    let text = determinize(
+        "pyhf = standard_module(\"pyhf-helpers\", \"0.1\")\n\
+         lo = elementof(integers)\nhi = elementof(integers)\na = elementof(reals)\n\
+         inputs = (lo, hi, a)\n\
+         outputs = (pyhf.normsys_factor(0.9, 1.1, a), pyhf.normsys_factor(lo, hi, a))\n",
+    );
+    assert!(holds(&text, "/ 1.0"), "{text}");
+}
