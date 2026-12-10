@@ -90,9 +90,14 @@ fn records_follow_pyhf_order_defaults_and_overrides() {
 fn measurement_option_selects_the_likelihood_and_the_record() {
     let first = convert(&PyhfOptions::default());
     let second = convert(&select("second set"));
-    assert!(first.contains("lumi_constraint = functionof(Normal(mu = lumi, sigma = 0.02))"));
-    assert!(second.contains("lumi_constraint = functionof(Normal(mu = lumi, sigma = 0.05))"));
-    assert!(second.contains("z_constraint_likelihood = likelihoodof(z_constraint, 0.5)"));
+    // The Normal block's widths and centres: z, lumi, stat_b, stat_a.
+    assert!(first.contains("cat([1.0], [0.02], stat_b_delta, stat_a_delta)"));
+    assert!(second.contains("cat([1.0], [0.05], stat_b_delta, stat_a_delta)"));
+    assert!(second.contains("cat([0.5], [1.0], [1.0, 1.0], [1.0])"));
+    // The block replaces the per-parameter Normal terms, which nothing reads.
+    for param in ["z", "lumi", "stat_a", "stat_b"] {
+        assert!(!first.contains(&format!("{param}_constraint")), "{param}");
+    }
     // `factors` alone moves the rate, and the centre stays the default
     // (nominal/sigma)^2, as pyhf's `config.auxdata` and the settings record say.
     assert!(second.contains("sh_tau = [100.0, 1.0]"));
@@ -184,14 +189,12 @@ fn external_centres_follow_pyhf_auxdata_order() {
         "pyhf_auxdata = external(cartprod(z = reals, lumi = reals, \
          sh = cartpow(nonnegreals, 2), stat_a = cartpow(reals, 1), stat_b = cartpow(reals, 2)))"
     );
-    // Every constraint reads its centre, including the zero-error staterror bin.
-    for param in ["z", "sh", "lumi", "stat_a", "stat_b"] {
-        assert!(
-            line(&text, &format!("{param}_constraint_likelihood"))
-                .ends_with(&format!("get(pyhf_auxdata, \"{param}\"))")),
-            "{param}"
-        );
-    }
+    // Every constraint reads its centre, including the zero-error staterror
+    // bin: the shapesys term its own, the Normal block the others.
+    assert!(
+        line(&text, "sh_constraint_likelihood").ends_with("get(pyhf_auxdata, \"sh\"))"),
+        "{text}"
+    );
     assert!(text.contains(
         "cat([get(pyhf_auxdata, \"z\")], [get(pyhf_auxdata, \"lumi\")], \
          get(pyhf_auxdata, \"stat_b\"), get(pyhf_auxdata, \"stat_a\")))"
@@ -225,7 +228,7 @@ fn external_centres_avoid_a_parameter_name() {
         text.contains("pyhf_auxdata_2 = external(cartprod(z = reals,"),
         "{text}"
     );
-    assert!(text.contains("likelihoodof(z_constraint, get(pyhf_auxdata_2, \"z\"))"));
+    assert!(text.contains("[get(pyhf_auxdata_2, \"z\")]"), "{text}");
 }
 
 #[test]

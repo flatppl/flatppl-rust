@@ -215,6 +215,7 @@ pub fn emit_normal01_constraint(b: &mut Builder, param: &str, ov: &AuxOverride) 
             mean: b.array(&[alpha]),
             sigma: b.array(&[sigma_one]),
             observed: b.array(&[obs_zero]),
+            bindings: [constraint_name, term_name],
         }),
     }
 }
@@ -252,6 +253,7 @@ pub fn emit_lumi_constraint(
             mean: b.array(&[lam]),
             sigma: b.array(&[sigma_node]),
             observed: b.array(&[nom_node]),
+            bindings: [constraint_name, term_name],
         }),
     }
 }
@@ -311,6 +313,7 @@ pub fn emit_staterror_constraint(
                 mean: gamma,
                 sigma: delta_ref,
                 observed: obs,
+                bindings: [constraint_name, term_name],
             }),
         };
     }
