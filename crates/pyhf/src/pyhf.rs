@@ -605,6 +605,8 @@ pub struct Terms {
     declared_params: HashSet<String>,
     /// Shared deterministic normalization factors across samples and channels.
     normsys_factors: crate::normsys::Factors,
+    /// Batched histosys shifts, valued once every channel names its parameters.
+    histosys_shifts: Vec<crate::histosys::Pending>,
     /// pyhf's qualified helpers; native HS3 keeps its chosen interpolation codes.
     pyhf_helpers: Option<String>,
     /// The staterror constraint form to use when the modifier does not name one.
@@ -742,6 +744,7 @@ pub fn bind_likelihood(b: &mut Builder, terms: &Terms) {
     terms
         .normsys_factors
         .finish(b, terms.pyhf_helpers.as_deref());
+    crate::histosys::finish(b, &terms.histosys_shifts);
     let mut all = Vec::new();
     // Keep channel order: it determines the likelihood's input label order.
     for rows in terms
@@ -1014,6 +1017,7 @@ pub fn assemble_channel(
         &nominal_names,
         &histosys,
         terms.pyhf_helpers.as_deref(),
+        &mut terms.histosys_shifts,
     );
     let mut multipliers = Vec::new();
     for ((_, nominal, modifiers), nom_name) in samples.iter().zip(&nominal_names) {

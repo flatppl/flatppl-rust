@@ -4,6 +4,7 @@ use crate::auxiliary::{Constraint, Normal};
 use crate::error::{Error, Result};
 use crate::model::{Modifier, SampleData};
 use flatppl_convert::Builder;
+use flatppl_core::Symbol;
 use flatppl_core::id::NodeId;
 
 /// The sample's nominal data as a FlatPPL array node.
@@ -606,15 +607,20 @@ pub struct Interpolation {
     pub function: &'static str,
     pub lo: NodeId,
     pub hi: NodeId,
-    pub alpha: NodeId,
+    pub param: Symbol,
 }
 
 impl Interpolation {
+    pub fn alpha(&self, b: &mut Builder) -> NodeId {
+        crate::alphas::param_ref(b, self.param)
+    }
+
     pub fn apply(&self, b: &mut Builder, nominal: NodeId) -> NodeId {
+        let alpha = self.alpha(b);
         b.module_user_call(
             "hepphys",
             self.function,
-            &[self.lo, nominal, self.hi, self.alpha],
+            &[self.lo, nominal, self.hi, alpha],
         )
     }
 }
@@ -700,14 +706,13 @@ pub fn modifier_effect(
         "histosys" => {
             // data = {hi: {contents:[...]}, lo: {contents:[...]}}
             let (lo_arr, hi_arr) = parse_histosys_data(b, m, nom_len)?;
-            let alpha = b.self_ref(&param);
             let fn_name = interp_fn(m.interpolation.as_deref(), INTERP_HISTOSYS_DEFAULT)?;
             Ok((
                 Effect::ReplaceNominal(Interpolation {
                     function: fn_name,
                     lo: lo_arr,
                     hi: hi_arr,
-                    alpha,
+                    param: b.sym(&param),
                 }),
                 Some((param, PendingConstraint::Normal01)),
             ))
