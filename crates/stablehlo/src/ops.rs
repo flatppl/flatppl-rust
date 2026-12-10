@@ -3144,6 +3144,9 @@ fn get_literal_value_at(
         return Err(index_out_of_range(id, shown, base, Some(len)));
     }
 
+    if let Some(row) = e.known_row(&v, idx) {
+        return Ok(e.with_typed_axes(id, row));
+    }
     let batch = e.batch_rank(&v);
     if batch == 0 && matches!(&v.ty, MlirTy::Ranked(dims) if dims.len() == 1) {
         let sliced = e.slice(&v, &[idx], &[idx + 1], &[1]);
@@ -3192,6 +3195,18 @@ fn get_gather_value(
     base: i64,
 ) -> Result<Value, EmitError> {
     let scalar = e.cell_ty(&idx) == MlirTy::Scalar;
+    // An unrolled scan step reads a constant index statically.
+    if scalar
+        && e.unrolling > 0
+        && e.batch_rank(&idx) == 0
+        && let Some(position) = e.constant_int(&idx)
+        && let Some(cell) = position
+            .checked_sub(base)
+            .and_then(|p| u64::try_from(p).ok())
+        && matches!(e.cell_ty(&operand), MlirTy::Ranked(dims) if dims.first().copied().flatten().is_some_and(|n| cell < n))
+    {
+        return get_literal_value_at(e, id, operand, cell, base);
+    }
     let vector = matches!(e.cell_ty(&idx), MlirTy::Ranked(dims) if dims.len() == 1);
     if idx.elem == ElemKind::Int
         && (scalar || vector)

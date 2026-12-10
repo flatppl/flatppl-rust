@@ -242,6 +242,12 @@ pub struct Emitter<'m> {
     expanded: HashMap<(String, Vec<Option<u64>>, Axes), Value>,
     axes: HashMap<String, Axes>,
     constants: HashMap<String, constants::Constant>,
+    /// Tensors whose leading-axis rows are known values, by SSA: a read of a row at a
+    /// constant index is that value, so an unrolled scan needs no history buffer.
+    known_rows: HashMap<String, Vec<Value>>,
+    /// Nesting depth of unrolled scan steps. Their constant-index reads and full
+    /// history writes fold; other code keeps its lowering byte for byte.
+    pub(crate) unrolling: usize,
     /// Products lowered as one-element dots, by result SSA: the factors.
     elementwise_products: HashMap<String, (Value, Value)>,
     broadcast_frame: Vec<Option<u64>>,
@@ -324,6 +330,8 @@ impl<'m> Emitter<'m> {
             expanded: HashMap::new(),
             axes: HashMap::new(),
             constants: HashMap::new(),
+            known_rows: HashMap::new(),
+            unrolling: 0,
             elementwise_products: HashMap::new(),
             broadcast_frame: Vec::new(),
             call_frame: Vec::new(),
@@ -2146,6 +2154,41 @@ impl<'m> Emitter<'m> {
     /// (`stablehlo.concatenate %a, %b, dim = 0 : (tensor<1x3xf32>,
     /// tensor<1x3xf32>) -> tensor<2x3xf32>`).
     pub fn vector(&mut self, elems: &[Value]) -> Value {
+        let value = self.vector_rows(elems);
+        // Rows are kept for unrolled scan histories only.
+        if self.unrolling > 0
+            && self.batch_rank(&value) == 0
+            && elems.iter().all(|v| self.batch_rank(v) == 0)
+        {
+            self.remember_rows(&value, elems.to_vec());
+        }
+        value
+    }
+
+    /// Remember the leading-axis rows of an unbatched tensor.
+    pub(crate) fn remember_rows(&mut self, value: &Value, rows: Vec<Value>) {
+        if matches!(&value.ty, MlirTy::Ranked(dims) if dims.first() == Some(&Some(rows.len() as u64)))
+        {
+            self.known_rows.insert(value.ssa.clone(), rows);
+        }
+    }
+
+    /// Row `index` of an unbatched tensor whose rows are known.
+    pub(crate) fn known_row(&self, value: &Value, index: u64) -> Option<Value> {
+        if self.batch_rank(value) != 0 {
+            return None;
+        }
+        self.known_rows
+            .get(&value.ssa)?
+            .get(usize::try_from(index).ok()?)
+            .cloned()
+    }
+
+    pub(crate) fn known_rows_of(&self, value: &Value) -> Option<Vec<Value>> {
+        self.known_rows.get(&value.ssa).cloned()
+    }
+
+    fn vector_rows(&mut self, elems: &[Value]) -> Value {
         assert!(!elems.is_empty(), "vector: expected at least one element");
         if self.restrict_enzyme_compatible && elems[0].elem == ElemKind::Complex {
             let (re, im) = self.split_complex_shapes(elems);
@@ -2370,6 +2413,12 @@ impl<'m> Emitter<'m> {
         // Reverse has no view recipe, so remember its fixed values here.
         if let Some(values) = self.fixed_reversed(a, dims) {
             self.remember_constant(&out.ssa, values);
+        }
+        if dims == [0]
+            && let Some(mut rows) = self.known_rows_of(a)
+        {
+            rows.reverse();
+            self.remember_rows(&out, rows);
         }
         out
     }

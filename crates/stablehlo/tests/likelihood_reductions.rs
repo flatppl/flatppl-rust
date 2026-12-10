@@ -110,9 +110,10 @@ fn repeated_fixed_designs_gather_only_occupied_bernoulli_logits() {
 
 #[test]
 fn fixed_integer_scans_feed_counts_only_when_the_proof_succeeds() {
-    let base = "b=elementof(reals)\nx=[1,0,1,0,-1,0]\n\
+    // Twelve steps keep the fallback scans in a loop on the CPU target.
+    let base = "b=elementof(reals)\nx=[1,0,1,0,-1,0,1,0,-1,0,1,0]\n\
         v=scan((a,t)->a+t,7,x)\ninputs=b\n\
-        outputs=logdensityof(Bernoulli.(invlogit.(b .* v)),[1,0,1,1,0,0])";
+        outputs=logdensityof(Bernoulli.(invlogit.(b .* v)),[1,0,1,1,0,0,1,0,1,1,0,0])";
     for dtype in [Dtype::F32, Dtype::F64] {
         let compact = emit(base, dtype);
         assert!(!compact.contains("stablehlo.while"));
@@ -124,9 +125,12 @@ fn fixed_integer_scans_feed_counts_only_when_the_proof_succeeds() {
         for source in [
             base.replace("inputs=b", "inputs=(b,x)"),
             base.replace("a+t", "a-t"),
-            base.replace("x=[1,0,1,0,-1,0]", "x=[1,1,1,1,1,1]"),
             base.replace(
-                "outputs=logdensityof(Bernoulli.(invlogit.(b .* v)),[1,0,1,1,0,0])",
+                "x=[1,0,1,0,-1,0,1,0,-1,0,1,0]",
+                "x=[1,1,1,1,1,1,1,1,1,1,1,1]",
+            ),
+            base.replace(
+                "outputs=logdensityof(Bernoulli.(invlogit.(b .* v)),[1,0,1,1,0,0,1,0,1,1,0,0])",
                 "outputs=b+sum(v)",
             ),
         ] {

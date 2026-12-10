@@ -276,6 +276,19 @@ impl Target {
         self == Target::Cpu
     }
 
+    /// The longest scan that runs as straight-line steps instead of a loop. Measured
+    /// 2026-12-07, f64, CPU: unrolled 3-, 6- and 8-step scans match or beat their loop
+    /// (gradient 7.0 vs 7.9 us at 3 steps, 7.8 vs 9.0 us at 8), while the 32-step loop
+    /// beats its unrolled form (19.9 vs 42.1 us). No measured scan has 9 to 31 steps,
+    /// so the bound stays at the largest supported count. A GPU loop keeps the code
+    /// size of one step.
+    pub(crate) fn unrolled_scan_steps(self) -> u64 {
+        match self {
+            Target::Cpu => 8,
+            Target::Gpu => 0,
+        }
+    }
+
     /// Whether Multinomial counts its trials in a `stablehlo.while`.
     /// Otherwise one `[n, k]` one-hot is summed over the trials. The draws are
     /// bit-identical. Measured 2026-11-05, f64, on spark: on GB10 the one-hot
