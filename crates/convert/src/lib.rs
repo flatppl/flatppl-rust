@@ -324,6 +324,13 @@ impl<'m> Builder<'m> {
         }
     }
 
+    /// Like [`Self::bind_unique_doc`] with no doc-comment.
+    pub fn bind_unique(&mut self, desired: &str, rhs: NodeId) -> String {
+        let name = self.alloc_name(desired);
+        self.bind(&name, rhs);
+        name
+    }
+
     /// [`Self::alloc_name`] + [`Self::bind_doc`]: bind `rhs` under a clash-free name derived
     /// from `desired`, with a one-line `%` doc-comment (spec §05). Returns the
     /// clash-free name actually used (for `self_ref`s to it).
