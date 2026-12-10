@@ -45,9 +45,10 @@ pub(super) fn callback(
     Some((body, params))
 }
 
-/// The references to differentiable query inputs that a callable body reaches through its
-/// free names, one per input binding. A relation differentiates them as implicit parameters;
-/// a passive input stays a constant of the body.
+/// The free references of a callable body whose values depend on a differentiable query
+/// input: the input itself, or a value computed from it. A callable the body refers to is
+/// read through. A relation differentiates each such reference as an implicit parameter; a
+/// passive value stays a constant of the body.
 pub(super) fn captured_inputs(
     module: &Module,
     inputs: &HashSet<BindingId>,
@@ -55,6 +56,7 @@ pub(super) fn captured_inputs(
 ) -> Vec<NodeId> {
     let mut captured: Vec<(BindingId, NodeId)> = Vec::new();
     let mut visited = HashSet::new();
+    let mut dependent = HashMap::new();
     let mut stack = vec![(body, 0)];
     while let Some((node, depth)) = stack.pop() {
         if depth > DEFAULT_MAX_DEPTH || !visited.insert(node) {
@@ -65,17 +67,21 @@ pub(super) fn captured_inputs(
                 continue;
             }
             let (rhs, binding) = resolve_ref_one(module, node);
-            match binding {
-                Some(binding) if inputs.contains(&binding) => {
-                    let differentiable = module
-                        .type_of(node)
-                        .is_some_and(|ty| record::is_differentiable(ty) && !record::is_passive(ty));
-                    if differentiable && !captured.iter().any(|&(seen, _)| seen == binding) {
-                        captured.push((binding, node));
-                    }
-                }
-                Some(_) => stack.push((rhs, depth + 1)),
-                None => {}
+            let Some(binding) = binding else {
+                continue;
+            };
+            if graph::expect_call(module, rhs, BuiltinId::Functionof).is_some() {
+                stack.push((rhs, depth + 1));
+                continue;
+            }
+            let differentiable = module
+                .type_of(node)
+                .is_some_and(|ty| record::is_differentiable(ty) && !record::is_passive(ty));
+            if differentiable
+                && depends_on_input(module, inputs, binding, &mut dependent, 0)
+                && !captured.iter().any(|&(seen, _)| seen == binding)
+            {
+                captured.push((binding, node));
             }
             continue;
         }
@@ -89,6 +95,48 @@ pub(super) fn captured_inputs(
     }
     captured.sort_by_key(|&(binding, _)| binding);
     captured.into_iter().map(|(_, node)| node).collect()
+}
+
+/// Whether the value of `binding` depends on a query input.
+fn depends_on_input(
+    module: &Module,
+    inputs: &HashSet<BindingId>,
+    binding: BindingId,
+    memo: &mut HashMap<BindingId, bool>,
+    depth: usize,
+) -> bool {
+    if inputs.contains(&binding) {
+        return true;
+    }
+    if depth > DEFAULT_MAX_DEPTH {
+        return false;
+    }
+    if let Some(&known) = memo.get(&binding) {
+        return known;
+    }
+    memo.insert(binding, false);
+    let mut stack = vec![module.binding(binding).rhs];
+    let mut seen = HashSet::new();
+    let mut found = false;
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Node::Ref(reference) = module.node(node)
+            && reference.ns != RefNs::Local
+        {
+            if let (_, Some(other)) = resolve_ref_one(module, node)
+                && depends_on_input(module, inputs, other, memo, depth + 1)
+            {
+                found = true;
+                break;
+            }
+            continue;
+        }
+        stack.extend(module.node(node).children());
+    }
+    memo.insert(binding, found);
+    found
 }
 
 pub(super) fn substitute(
@@ -130,7 +178,9 @@ fn substitute_in(
                 return None;
             } else {
                 let (rhs, binding) = resolve_ref_one(module, node);
-                if binding.is_some_and(|binding| !inputs.contains(&binding)) {
+                // A callable binding is read through, so its captures are substituted too.
+                let callable = graph::expect_call(module, rhs, BuiltinId::Functionof).is_some();
+                if callable || binding.is_some_and(|binding| !inputs.contains(&binding)) {
                     let replaced =
                         substitute_in(module, inputs, rhs, bindings, bound, memo, depth + 1)?;
                     if replaced == rhs { node } else { replaced }

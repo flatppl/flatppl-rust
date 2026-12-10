@@ -184,10 +184,22 @@ fn nested_callable_captures() {
     assert_like_parameter(
         "nested callable",
         "a = external(reals)\nxs = fill(1.5, 40)\ng(y) = y * a\n\
-         f(s, x) = s * sum(g.([x, 1.0])) + x\nss = scan(f, 0.0, xs)\ninputs = a\noutputs = ss[40]\n",
+         f(s, x) = s * g(x + 1.0) + x\nss = scan(f, 0.0, xs)\ninputs = a\noutputs = ss[40]\n",
         "a = external(reals)\nxs = fill(1.5, 40)\n\
-         f(s, x, p) = s * (x * p + p) + x\nss = scan(f, 0.0, xs, a)\ninputs = a\noutputs = ss[40]\n",
+         f(s, x, p) = s * ((x + 1.0) * p) + x\nss = scan(f, 0.0, xs, a)\ninputs = a\noutputs = ss[40]\n",
     );
+}
+
+/// A step that maps a capturing callable has no derivative rule here: it refuses rather
+/// than dropping the capture.
+#[test]
+fn mapped_capturing_callable_refuses() {
+    let source = "a = external(reals)\nxs = fill(1.5, 40)\ng(y) = y * a\n\
+                  f(s, x) = s * sum(g.([x, 1.0])) + x\nss = scan(f, 0.0, xs)\ninputs = a\n\
+                  outputs = ss[40]\n";
+    for differentiate in [gradient as fn(&Module, &[&str]) -> _, jvp, vjp] {
+        assert!(differentiate(&lower(source), &["a"]).is_err());
+    }
 }
 
 #[test]
