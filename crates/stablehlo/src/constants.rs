@@ -424,6 +424,86 @@ impl Emitter<'_> {
         self.folded_constant(vec![value], ty, self.axes_of(a))
     }
 
+    /// The mask of one update point: per selected axis, its positions equal to
+    /// the coordinate. At a fixed point a literal replaces it when the literal is
+    /// shorter than the text the comparisons add, counting shared lines as free.
+    pub(crate) fn one_point_mask(
+        &mut self,
+        dims: &[u64],
+        selected: &[usize],
+        coordinates: &[(Value, Option<usize>)],
+        zero: &Value,
+    ) -> Value {
+        let mut trial = self.clone();
+        let before = trial.body.len();
+        let compared = trial.compared_point_mask(selected, coordinates, zero);
+        if let Some(line) = self.fixed_point_literal(dims, selected, coordinates)
+            && line.len() + 24 < trial.body.len() - before
+        {
+            // Not recorded as fixed data: no other fold may read the mask.
+            let ssa = self.pure(line);
+            return Value {
+                ssa,
+                ty: zero.ty.clone(),
+                elem: ElemKind::Bool,
+            };
+        }
+        *self = trial;
+        compared
+    }
+
+    fn compared_point_mask(
+        &mut self,
+        selected: &[usize],
+        coordinates: &[(Value, Option<usize>)],
+        zero: &Value,
+    ) -> Value {
+        let mut mask: Option<Value> = None;
+        for (&axis, (index, _)) in selected.iter().zip(coordinates) {
+            let positions = self.axis_indices(zero, axis);
+            let index = self.broadcast_in_dim(index, &[], zero.ty.clone());
+            let hit = self.compare("EQ", &positions, &index);
+            mask = Some(match mask {
+                Some(previous) => self.and(&previous, &hit),
+                None => hit,
+            });
+        }
+        mask.expect("a selected axis")
+    }
+
+    /// The constant line of a fixed point's mask, if every coordinate is fixed.
+    fn fixed_point_literal(
+        &self,
+        dims: &[u64],
+        selected: &[usize],
+        coordinates: &[(Value, Option<usize>)],
+    ) -> Option<String> {
+        let point = coordinates
+            .iter()
+            .zip(selected)
+            .map(|((index, _), &axis)| {
+                let c = usize::try_from(self.constant_int(index)?).ok()?;
+                (c < usize::try_from(dims[axis]).ok()?).then_some((axis, c))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        let count = element_count(&ty)?;
+        if count > MAX_FOLDED_ELEMENTS {
+            return None;
+        }
+        let cells: Vec<Scalar> = (0..count)
+            .map(|i| {
+                let at = coordinates_of(&ty, i)?;
+                Some(Scalar::Bool(point.iter().all(|&(axis, c)| at[axis] == c)))
+            })
+            .collect::<Option<_>>()?;
+        let literal = dense_literal(&cells, shape(&ty))?;
+        Some(format!(
+            "stablehlo.constant dense<{literal}> : {}",
+            super::render_i1(&ty)
+        ))
+    }
+
     /// A scatter-add of fixed updates at fixed coordinates. Coordinate `k`
     /// gives operand axis `selected[k]`, constant or varying along one non-window
     /// update axis. The other operand axes follow the `window` update axes.

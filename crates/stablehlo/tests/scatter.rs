@@ -56,20 +56,45 @@ fn every_selector_kind_lowers_to_one_scatter_add() {
 
 /// One value at a fixed point is a select under a fixed mask.
 #[test]
-fn a_fixed_point_is_a_masked_select() {
-    for (call, result) in [
-        ("scatter(x, 5, 3)", "tensor<5xf64>"),
-        ("scatter(x, [1, 3], only, 2)", "tensor<1x3xf64>"),
-        ("scatter0(v, [2, 3], all, 1)", "tensor<2x3xf64>"),
+fn a_fixed_point_is_a_select_under_a_fixed_mask() {
+    for (call, result, mask) in [
+        (
+            "scatter(x, 5, 3)",
+            "tensor<5xf64>",
+            "dense<[false, false, true, false, false]>",
+        ),
+        (
+            "scatter(x, [1, 3], only, 2)",
+            "tensor<1x3xf64>",
+            "dense<[[false, true, false]]>",
+        ),
+        (
+            "scatter0(v, [2, 3], all, 1)",
+            "tensor<2x3xf64>",
+            "dense<[[false, true, false], [false, true, false]]>",
+        ),
     ] {
         let source = format!(
             "x = elementof(reals)\nv = elementof(cartpow(reals, 2))\ninputs = (x, v)\noutputs = {call}\n"
         );
         let ir = emit(&source).unwrap_or_else(|e| panic!("`{call}`: {e}"));
         assert!(!ir.contains("\"stablehlo.scatter\""), "`{call}`:\n{ir}");
+        assert!(!ir.contains("stablehlo.iota"), "`{call}`:\n{ir}");
+        assert!(ir.contains(mask), "`{call}`:\n{ir}");
         assert!(ir.contains("stablehlo.select"), "`{call}`:\n{ir}");
         assert!(ir.contains(&format!("-> {result}")), "`{call}`:\n{ir}");
     }
+}
+
+/// One value at a runtime point is a select under a coordinate mask.
+#[test]
+fn a_runtime_point_is_a_masked_select() {
+    let source = "x = elementof(reals)\ni = elementof(integers)\n\
+                  inputs = (x, i)\noutputs = scatter(x, 5, i)\n";
+    let ir = emit(source).unwrap();
+    assert!(!ir.contains("\"stablehlo.scatter\""), "{ir}");
+    assert!(ir.contains("stablehlo.select"), "{ir}");
+    assert!(ir.contains("stablehlo.iota"), "{ir}");
 }
 
 #[test]
@@ -148,7 +173,10 @@ fn a_whole_ordered_axis_is_an_unchecked_window() {
                   outputs = scatter(v, [2, 3], 2, indicesof(zeros(3)))\n";
     let ir = emit(source).unwrap();
     assert!(!ir.contains("\"stablehlo.scatter\""), "{ir}");
-    assert!(ir.contains("stablehlo.select"), "{ir}");
+    assert!(
+        ir.contains("dense<[[false, false, false], [true, true, true]]>"),
+        "{ir}"
+    );
     assert!(!ir.contains("-> (tensor<2x3xf64>, tensor<i64>)"), "{ir}");
 }
 

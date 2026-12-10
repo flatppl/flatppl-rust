@@ -345,21 +345,11 @@ pub(crate) fn lower_scatter(
             _ => e.scalar(0.0),
         };
         let zero = e.broadcast_in_dim(&zero, &[], shape.clone());
-        let mut mask: Option<Value> = None;
-        for (&axis, (index, _)) in selected.iter().zip(&coordinates) {
-            let positions = e.axis_indices(&zero, axis);
-            let index = e.broadcast_in_dim(index, &[], shape.clone());
-            let hit = e.compare("EQ", &positions, &index);
-            mask = Some(match mask {
-                Some(previous) => e.and(&previous, &hit),
-                None => hit,
-            });
-        }
+        let mask = e.one_point_mask(&size, &selected, &coordinates, &zero);
         let others: Vec<u64> = (0..size.len() as u64)
             .filter(|axis| !selected.contains(&(*axis as usize)))
             .collect();
         let spread = e.broadcast_in_dim(&values, &others, shape);
-        let mask = mask.expect("a selected axis");
         return Ok(e.select(&mask, &spread, &zero));
     }
     let columns: Vec<Value> = coordinates
