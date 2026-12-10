@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use flatppl_core::width_classes::{class_width, width_classes};
-use flatppl_core::{Node, NodeId, Ref, RefNs, Symbol};
+use flatppl_core::{NodeId, Symbol};
 
 use crate::histfactory::{INTERP_NORMSYS_DEFAULT, Multiplier};
 use flatppl_convert::Builder;
@@ -31,12 +31,18 @@ impl Interpolation {
     }
 
     fn inputs(self, b: &mut Builder) -> [NodeId; 3] {
-        let alpha = b.m.alloc(Node::Ref(Ref {
-            ns: RefNs::SelfMod,
-            name: self.param,
-        }));
+        let alpha = crate::alphas::param_ref(b, self.param);
         [b.lit_real(self.lo), b.lit_real(self.hi), alpha]
     }
+}
+
+/// One lane tensor's lanes, and where its rows and single factors sit.
+struct Layout {
+    lanes: Vec<Interpolation>,
+    rows: usize,
+    /// (first lane, width, rows) per class, rows in decreasing length.
+    classes: Vec<(usize, usize, Vec<usize>)>,
+    singles_start: usize,
 }
 
 /// Module-local reuse keeps shared nuisances out of repeated tensor lanes.
@@ -59,6 +65,43 @@ struct Lanes {
     rows: Vec<Vec<Interpolation>>,
     singles: Vec<Interpolation>,
     index: BTreeMap<Vec<Key>, usize>,
+}
+
+impl Lanes {
+    fn layout(&self) -> Layout {
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+        order.sort_by_key(|&row| std::cmp::Reverse(self.rows[row].len()));
+        let lengths: Vec<_> = order.iter().map(|&row| self.rows[row].len()).collect();
+        let mut lanes = Vec::new();
+        let mut classes = Vec::new();
+        let mut start = 0;
+        for end in width_classes(&lengths) {
+            let members = &order[start..end];
+            let width = class_width(self.rows[members[0]].len(), members.len());
+            classes.push((lanes.len(), width, members.to_vec()));
+            for &member in members {
+                let row = &self.rows[member];
+                lanes.extend(row);
+                // The row's own parameter keeps alpha one input gather; a
+                // literal lane would split it into one concatenate per lane.
+                let unit = Interpolation {
+                    lo: 1.0,
+                    hi: 1.0,
+                    ..row[0]
+                };
+                lanes.extend(std::iter::repeat_n(unit, width - row.len()));
+            }
+            start = end;
+        }
+        let singles_start = lanes.len();
+        lanes.extend(&self.singles);
+        Layout {
+            lanes,
+            rows: self.rows.len(),
+            classes,
+            singles_start,
+        }
+    }
 }
 
 impl Factors {
@@ -189,39 +232,31 @@ impl Factors {
 
     /// Bind the lane tensors once every channel has requested its rows.
     pub(crate) fn finish(&self, b: &mut Builder, pyhf_helpers: Option<&str>) {
-        for (&function, lanes) in &self.lanes {
-            let Some([lanes_name, products_name, singles_name]) = &lanes.names else {
-                continue;
-            };
-            let mut order: Vec<usize> = (0..lanes.rows.len()).collect();
-            order.sort_by_key(|&row| std::cmp::Reverse(lanes.rows[row].len()));
-            let lengths: Vec<_> = order.iter().map(|&row| lanes.rows[row].len()).collect();
-            let mut inputs = Vec::new();
-            // (first lane, width, rows) per class, rows in decreasing length.
-            let mut classes = Vec::new();
-            let mut start = 0;
-            for end in width_classes(&lengths) {
-                let members = &order[start..end];
-                let width = class_width(lanes.rows[members[0]].len(), members.len());
-                classes.push((inputs.len(), width, members));
-                for &member in members {
-                    let row = &lanes.rows[member];
-                    inputs.extend(row.iter().map(|r| r.inputs(b)));
-                    // The row's own parameter keeps alpha one input gather; a
-                    // literal lane would split it into one concatenate per lane.
-                    let unit = Interpolation {
-                        lo: 1.0,
-                        hi: 1.0,
-                        ..row[0]
-                    };
-                    (row.len()..width).for_each(|_| inputs.push(unit.inputs(b)));
-                }
-                start = end;
-            }
-            let inputs_before_singles = inputs.len();
-            inputs.extend(lanes.singles.iter().map(|r| r.inputs(b)));
-            let [lo, hi, alpha] =
-                [0, 1, 2].map(|i| b.array(&inputs.iter().map(|row| row[i]).collect::<Vec<_>>()));
+        let tensors: Vec<_> = self
+            .lanes
+            .iter()
+            .filter_map(|(&function, lanes)| Some((function, lanes, lanes.names.as_ref()?)))
+            .map(|(function, lanes, names)| (function, names, lanes.layout()))
+            .collect();
+        let params: Vec<_> = tensors
+            .iter()
+            .map(|(_, _, layout)| layout.lanes.iter().map(|lane| lane.param).collect())
+            .collect();
+        let alphas = crate::alphas::gathered(b, "normsys", &params);
+        for ((function, names, layout), alpha) in tensors.into_iter().zip(alphas) {
+            let [lanes_name, products_name, singles_name] = names;
+            let [lo, hi] = [
+                |lane: &Interpolation| lane.lo,
+                |lane: &Interpolation| lane.hi,
+            ]
+            .map(|value| {
+                let values: Vec<_> = layout
+                    .lanes
+                    .iter()
+                    .map(|lane| b.lit_real(value(lane)))
+                    .collect();
+                b.array(&values)
+            });
             let factors = match pyhf_helpers.filter(|_| function == INTERP_NORMSYS_DEFAULT) {
                 Some(alias) => {
                     let head = b.module_call(alias, "normsys_factor");
@@ -238,8 +273,8 @@ impl Factors {
                 factors,
                 &["Normalization factors, one padded row per modifier run, then single factors."],
             );
-            let mut places = vec![None; lanes.rows.len()];
-            for (first, width, members) in classes {
+            let mut places = vec![None; layout.rows];
+            for (first, width, members) in layout.classes {
                 let rows: Vec<_> = (0..members.len())
                     .map(|k| {
                         let lanes = first + k * width;
@@ -280,9 +315,9 @@ impl Factors {
                     &["Products of normalization factor rows, one per modifier run."],
                 );
             }
-            if !lanes.singles.is_empty() {
-                let start = inputs_before_singles;
-                let indices: Vec<_> = (start + 1..=start + lanes.singles.len())
+            if layout.singles_start < layout.lanes.len() {
+                let start = layout.singles_start;
+                let indices: Vec<_> = (start + 1..=layout.lanes.len())
                     .map(|i| b.lit_int(i as i64))
                     .collect();
                 let indices = b.array(&indices);
