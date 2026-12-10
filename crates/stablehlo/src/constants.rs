@@ -424,6 +424,81 @@ impl Emitter<'_> {
         self.folded_constant(vec![value], ty, self.axes_of(a))
     }
 
+    /// A scatter-add of fixed updates at fixed coordinates. Coordinate `k`
+    /// gives operand axis `selected[k]`, constant or varying along one non-window
+    /// update axis. The other operand axes follow the `window` update axes.
+    pub(crate) fn fold_scatter(
+        &mut self,
+        dims: &[u64],
+        selected: &[usize],
+        coordinates: &[(Value, Option<usize>)],
+        window: &[usize],
+        updates: &Value,
+    ) -> Option<Value> {
+        let cells = usize::try_from(dims.iter().product::<u64>()).ok()?;
+        let update_dims: Vec<usize> = shape(&updates.ty)
+            .iter()
+            .map(|d| usize::try_from((*d)?).ok())
+            .collect::<Option<_>>()?;
+        let count: usize = update_dims.iter().product();
+        if cells > MAX_FOLDED_ELEMENTS || count > MAX_FOLDED_ELEMENTS {
+            return None;
+        }
+        let at = |data: &[Scalar], i: usize| data.get(if data.len() == 1 { 0 } else { i }).cloned();
+        let values = self.constants.get(&updates.ssa)?.clone();
+        if values.len() != 1 && values.len() != count {
+            return None;
+        }
+        let indices: Vec<Arc<[Scalar]>> = coordinates
+            .iter()
+            .map(|(c, _)| self.constants.get(&c.ssa).cloned())
+            .collect::<Option<_>>()?;
+        let mut sums = vec![0.0f64; cells];
+        let mut ints = vec![0i64; cells];
+        for u in 0..count {
+            // Row-major digits of `u` over the update axes.
+            let mut rest = u;
+            let mut digits = vec![0usize; update_dims.len()];
+            for (axis, &n) in update_dims.iter().enumerate().rev() {
+                digits[axis] = rest % n;
+                rest /= n;
+            }
+            let along: Vec<usize> = (0..update_dims.len())
+                .filter(|a| !window.contains(a))
+                .map(|a| digits[a])
+                .collect();
+            let mut windows = window.iter().map(|&a| digits[a]);
+            let mut cell = 0usize;
+            for (axis, &n) in dims.iter().enumerate() {
+                let coordinate = match selected.iter().position(|&s| s == axis) {
+                    Some(k) => {
+                        let i = coordinates[k].1.map_or(0, |p| along[p]);
+                        match at(&indices[k], i)? {
+                            Scalar::Int(i) => {
+                                usize::try_from(i).ok().filter(|&i| (i as u64) < n)?
+                            }
+                            _ => return None,
+                        }
+                    }
+                    None => windows.next()?,
+                };
+                cell = cell * usize::try_from(n).ok()? + coordinate;
+            }
+            match at(&values, u)? {
+                Scalar::Real(x) => sums[cell] += x,
+                Scalar::Int(i) => ints[cell] = ints[cell].checked_add(i)?,
+                _ => return None,
+            }
+        }
+        let result = if updates.elem == ElemKind::Int {
+            ints.into_iter().map(Scalar::Int).collect()
+        } else {
+            sums.into_iter().map(Scalar::Real).collect()
+        };
+        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        self.folded_constant(result, ty, Axes::default())
+    }
+
     pub(super) fn fold_vector(&mut self, elems: &[Value], ty: MlirTy, axes: Axes) -> Option<Value> {
         let mut values = Vec::new();
         for elem in elems {

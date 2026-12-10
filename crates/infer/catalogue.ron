@@ -130,6 +130,9 @@ Catalogue(
         // multi-dimensional access (`get(v, 2, 3)`).
         Builtin(name: "get",  sig: Structural(params: [Any, Any, Variadic(Any)])),
         Builtin(name: "get0", sig: Structural(params: [Any, Any, Variadic(Any)])),
+        // `scatter | values, size, selectors...` — one selector per result axis.
+        Builtin(name: "scatter",  sig: Structural(params: [Any, Any, Any, Variadic(Any)])),
+        Builtin(name: "scatter0", sig: Structural(params: [Any, Any, Any, Variadic(Any)])),
 
         // §07 "Array and table operations": `cat | x, y, ...`, `rowstack | vs`,
         // `tile | A, size`, `splitblocks | A, blocksize`, `partition | xs, spec`,

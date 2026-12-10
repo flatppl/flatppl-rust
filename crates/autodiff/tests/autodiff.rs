@@ -158,8 +158,9 @@ outputs = sum(z .* z)
     flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
 }
 
+/// The transpose of a gather is `scatter`, which sums repeated positions.
 #[test]
-fn repeated_indices_use_a_reduction() {
+fn repeated_indices_scatter_back() {
     let module = lower(
         "
 x = elementof(cartpow(reals, 4))
@@ -170,8 +171,11 @@ outputs = sum(v .* v)
     );
     let result = gradient(&module, &["x"]).unwrap();
     let printed = flatppl_syntax::print(&result);
-    assert!(printed.contains("d_x[.ad0] :="), "{printed}");
-    assert!(printed.contains(".ad1"), "{printed}");
+    assert!(printed.contains("_ad_value = [2, 2, 4]"), "{printed}");
+    assert!(
+        printed.contains("d_x = scatter(_ad_bar_1, 4, _ad_value)"),
+        "{printed}"
+    );
     let mut reparsed = flatppl_syntax::parse(&printed).unwrap();
     assert_inferred(&mut reparsed);
 }
