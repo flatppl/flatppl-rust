@@ -99,6 +99,8 @@ mod runtime_status;
 mod special;
 #[path = "splines.rs"]
 mod splines;
+#[path = "value_numbering.rs"]
+mod value_numbering;
 use runtime_status::append_runtime_status;
 #[path = "segment_reductions.rs"]
 mod segment_reductions;
@@ -6132,9 +6134,12 @@ impl<'m> Emitter<'m> {
         } else {
             format!("({ret_tys_joined})")
         };
+        let emitter = packed.as_ref().map_or(&self, |(emitter, _)| emitter);
+        let body = segment_reductions::finish(emitter, args, &rets);
+        let (body, renamed) = value_numbering::number(&body);
         let ret_ssas = rets
             .iter()
-            .map(|r| r.ssa.clone())
+            .map(|r| renamed.get(&r.ssa).unwrap_or(&r.ssa).clone())
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -6143,8 +6148,6 @@ impl<'m> Emitter<'m> {
         out.push_str(&format!(
             "  func.func {visibility}@{func_name}({arg_list}) -> {ret_ty_text} {{\n"
         ));
-        let emitter = packed.as_ref().map_or(&self, |(emitter, _)| emitter);
-        let body = segment_reductions::finish(emitter, args, &rets);
         for line in body.lines() {
             out.push_str("    ");
             out.push_str(line);
