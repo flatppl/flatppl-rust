@@ -16,7 +16,6 @@ mod contract;
 mod cumulative;
 mod expansion;
 mod expressions;
-mod fixed_scan;
 mod gamma_shape;
 mod integral;
 mod linalg;
@@ -28,6 +27,7 @@ mod probability_scan;
 mod record;
 mod recurrence;
 mod rules;
+mod scan;
 mod source;
 mod special;
 mod spectral;
@@ -543,13 +543,14 @@ fn reverse_values(
             }
             continue;
         }
-        if step.op == fixed_scan::OP {
-            let projection =
-                fixed_scan::Projection::read(plan.module, &plan.query.inputs, step.node)
-                    .ok_or_else(|| Error::new(Some(step.node), "missing projected scan"))?;
-            let terms = projection.pullback(emitter, bar)?;
-            for (slot, term) in [0].into_iter().chain(2..step.targets.len()).zip(terms) {
-                if let Some(target) = step.targets[slot].filter(|key| plan.activity[key]) {
+        if step.op == scan::OP {
+            let scan = scan::Scan::read(plan.module, &plan.query.inputs, step.node)
+                .ok_or_else(|| Error::new(Some(step.node), "missing scan"))?;
+            let sequence_active = step.targets[1].is_some_and(|key| plan.activity[&key]);
+            let terms = scan.pullback(emitter, bar, sequence_active)?;
+            for (target, term) in step.targets.iter().zip(terms) {
+                if let (Some(target), Some(term)) = (target.filter(|key| plan.activity[key]), term)
+                {
                     contributions
                         .entry(target)
                         .or_default()
@@ -656,11 +657,10 @@ fn forward_values(
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
-        if step.op == fixed_scan::OP {
-            let projection =
-                fixed_scan::Projection::read(plan.module, &plan.query.inputs, step.node)
-                    .ok_or_else(|| Error::new(Some(step.node), "missing projected scan"))?;
-            let tangent = projection.pushforward(emitter, step, &tangents)?;
+        if step.op == scan::OP {
+            let scan = scan::Scan::read(plan.module, &plan.query.inputs, step.node)
+                .ok_or_else(|| Error::new(Some(step.node), "missing scan"))?;
+            let tangent = scan.pushforward(emitter, step, &tangents)?;
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
@@ -1167,7 +1167,7 @@ impl<'a> Plan<'a> {
 
     fn collect_rules(&self, mode: Mode, requests: &mut BTreeSet<rules::RuleKey<'a>>) {
         for step in &self.steps {
-            if matches!(step.op, fixed_scan::OP | companion_scan::OP) {
+            if matches!(step.op, scan::OP | companion_scan::OP) {
                 continue;
             }
             if let Some(scope) = self.integrals.get(&step.node) {
@@ -1248,14 +1248,6 @@ impl<'a> Plan<'a> {
                     }
                 }
                 Dependency::Finish(step) => {
-                    if step.op == fixed_scan::OP
-                        && step.targets[1].is_some_and(|grid| self.activity[&grid])
-                    {
-                        return Err(Error::new(
-                            Some(step.node),
-                            "a fixed scan grid cannot be an active input",
-                        ));
-                    }
                     let key = Key::Node(step.node);
                     let active = step
                         .targets
@@ -1476,11 +1468,6 @@ impl<'a> Plan<'a> {
             self.real_rounding(node, head, call, broadcast_operands)?
         {
             (rule, vec![arg], head == Some(BuiltinId::Broadcast))
-        } else if head == Some(BuiltinId::Get)
-            && let Some(projection) =
-                fixed_scan::Projection::read(self.module, &self.query.inputs, node)
-        {
-            (fixed_scan::OP, projection.args(), false)
         } else if head == Some(BuiltinId::Aggregate)
             && call.named.is_empty()
             && let Some(matrix) = aggregate::row_maximum(self.module, &call.args)
@@ -1507,6 +1494,11 @@ impl<'a> Plan<'a> {
             && let Some(args) = affine_scan::args(self.module, &self.query.inputs, &call.args)
         {
             ("affine scan", args.to_vec(), false)
+        } else if head == Some(BuiltinId::Scan)
+            && let Some(scan) = scan::Scan::read(self.module, &self.query.inputs, node)
+        {
+            // The general relation, after every family rule.
+            (scan::OP, scan.args(), false)
         } else if let Some(matrix) = callbacks::packed_rows(self.module, node) {
             ("pack matrix rows", vec![matrix], false)
         } else if let Some(args) = callbacks::packed_vectors(self.module, node) {

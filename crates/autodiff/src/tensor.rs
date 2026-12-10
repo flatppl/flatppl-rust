@@ -592,13 +592,23 @@ pub(super) fn stack_pick(module: &mut Module, bar: NodeId, index: i64, columns: 
     indexed(module, bar, &selectors)
 }
 
+/// The rows (columns) of a matrix as a vector of vectors. One broadcast reads them all,
+/// so the expression does not grow with `count`.
 pub(super) fn unstack(emitter: &mut Emitter, bar: NodeId, count: u32, columns: bool) -> NodeId {
     let bar = emitter.primal(bar);
     let module = &mut emitter.module;
-    let parts: Vec<_> = (1..=i64::from(count))
-        .map(|index| stack_pick(module, bar, index, columns))
-        .collect();
-    let vector = graph::call(module, BuiltinId::Vector, &parts);
+    let mut entries = Vec::new();
+    let index = crate::callbacks::callback_input(module, "row", &mut entries);
+    let matrix = crate::callbacks::callback_input(module, "matrix", &mut entries);
+    let all = constant(module, BuiltinId::All);
+    let selectors = if columns { [all, index] } else { [index, all] };
+    let body = indexed(module, matrix, &selectors);
+    let function = crate::callbacks::reify(module, body, entries);
+    let count = int(module, i64::from(count));
+    let range = graph::call(module, BuiltinId::Zeros, &[count]);
+    let range = graph::call(module, BuiltinId::Indicesof, &[range]);
+    let singleton = graph::call(module, BuiltinId::Vector, &[bar]);
+    let vector = graph::call(module, BuiltinId::Broadcast, &[function, range, singleton]);
     emitter.unstacked.insert(vector, (bar, columns));
     vector
 }

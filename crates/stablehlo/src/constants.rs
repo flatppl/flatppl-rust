@@ -409,7 +409,7 @@ impl Emitter<'_> {
     }
 
     /// Retain a fixed array element through the slice used by scalar indexing.
-    pub(super) fn fold_extract(&mut self, a: &Value, starts: &[u64], ty: MlirTy) -> Option<Value> {
+    pub(crate) fn fold_extract(&mut self, a: &Value, starts: &[u64], ty: MlirTy) -> Option<Value> {
         if element_count(&ty) != Some(1) {
             return None;
         }

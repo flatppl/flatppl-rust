@@ -490,7 +490,11 @@ impl Emitter<'_> {
             );
             return Value { ssa, ..v.clone() };
         }
-        self.reshape_axes(v, v.ty.clone(), axes)
+        let view = self.reshape_axes(v, v.ty.clone(), axes);
+        if let Some(rows) = self.known_rows_of(v) {
+            self.remember_rows(&view, rows);
+        }
+        view
     }
 
     pub(crate) fn typed_axes(&mut self, id: NodeId, v: Value) -> Value {
