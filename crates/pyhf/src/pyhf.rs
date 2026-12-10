@@ -985,11 +985,7 @@ pub fn assemble_channel(
     for (sname, nominal, modifiers) in samples {
         let data = SampleData::Flat(nominal.to_vec());
         let nom_arr = sample_nominal(b, &data);
-        let nom_name = b.bind_unique_doc(
-            &format!("{channel_name}_{sname}_nominal"),
-            nom_arr,
-            &format!("Nominal yields for sample \"{sname}\"."),
-        );
+        let nom_name = b.bind_unique(&format!("{channel_name}_{sname}_nominal"), nom_arr);
         // First: nominal-replacing modifiers (histosys). Each one interpolates
         // around the sample's ORIGINAL nominal, and the shifts ADD. Interpolating
         // the second modifier around the first one's output would use the wrong
@@ -1120,11 +1116,7 @@ pub fn assemble_channel(
                     let mul = b.call_head("mul");
                     b.call("broadcast", &[mul, acc, operand.node()])
                 });
-                let exp_name = b.bind_unique_doc(
-                    &format!("{channel_name}_{sname}_expected"),
-                    acc,
-                    &format!("Expected yields for sample \"{sname}\" (nominal x modifiers)."),
-                );
+                let exp_name = b.bind_unique(&format!("{channel_name}_{sname}_expected"), acc);
                 sample_expected.push(b.self_ref(&exp_name));
             }
             match sample_expected.as_slice() {
