@@ -5,6 +5,8 @@ use flatppl_core::graph;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::calling::reified_inputs;
+
+use crate::record;
 use flatppl_core::graph::{rebuild_with_children, resolve_ref_one};
 use flatppl_core::{
     Binding, BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Inputs, Module, Node, NodeId, Ref,
@@ -43,8 +45,9 @@ pub(super) fn callback(
     Some((body, params))
 }
 
-/// The references to query inputs that a callable body reaches through its free names,
-/// one per input binding. A relation differentiates them as implicit parameters.
+/// The references to differentiable query inputs that a callable body reaches through its
+/// free names, one per input binding. A relation differentiates them as implicit parameters;
+/// a passive input stays a constant of the body.
 pub(super) fn captured_inputs(
     module: &Module,
     inputs: &HashSet<BindingId>,
@@ -64,7 +67,10 @@ pub(super) fn captured_inputs(
             let (rhs, binding) = resolve_ref_one(module, node);
             match binding {
                 Some(binding) if inputs.contains(&binding) => {
-                    if !captured.iter().any(|&(seen, _)| seen == binding) {
+                    let differentiable = module
+                        .type_of(node)
+                        .is_some_and(|ty| record::is_differentiable(ty) && !record::is_passive(ty));
+                    if differentiable && !captured.iter().any(|&(seen, _)| seen == binding) {
                         captured.push((binding, node));
                     }
                 }

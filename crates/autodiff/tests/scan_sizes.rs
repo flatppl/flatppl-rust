@@ -200,3 +200,14 @@ fn reduce_captures() {
          inputs = a\noutputs = reduce(h, xs, a)\n",
     );
 }
+
+#[test]
+fn passive_capture_stays_a_constant() {
+    assert_like_parameter(
+        "passive",
+        "a = external(reals)\nk = external(integers)\nxs = fill(1.5, 40)\nf(s, x) = s * a + x * k\n\
+         ss = scan(f, 0.0, xs)\ninputs = (a, k)\noutputs = ss[40]\n",
+        "a = external(reals)\nk = external(integers)\nxs = fill(1.5, 40)\n\
+         f(s, x, p) = s * p + x * k\nss = scan(f, 0.0, xs, a)\ninputs = (a, k)\noutputs = ss[40]\n",
+    );
+}
