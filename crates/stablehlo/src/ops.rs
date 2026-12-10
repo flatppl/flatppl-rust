@@ -334,6 +334,8 @@ pub(crate) fn lower_builtin(
         "stepwise" => crate::approx::lower_stepwise(e, id, args),
         // §07 array and index operations (`crate::arrays`).
         "onehot" => crate::arrays::lower_onehot(e, id, args),
+        "scatter" => crate::arrays::lower_scatter(e, id, args, 1),
+        "scatter0" => crate::arrays::lower_scatter(e, id, args, 0),
         "reverse" => crate::arrays::lower_reverse(e, id, args),
         "tile" => crate::arrays::lower_tile(e, id, args),
         "splitblocks" => crate::arrays::lower_splitblocks(e, id, args),

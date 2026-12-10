@@ -439,11 +439,18 @@ fn op_rule(
             stack_type(arg_ty(args, 0), op == Some(BuiltinId::Colstack))
         }
         Some(BuiltinId::Conv | BuiltinId::Crosscorr) => convolution_type(inf, id, &name, args),
-        Some(BuiltinId::Get | BuiltinId::Get0) if refuse_real_index(inf, &name, args) => {
+        Some(BuiltinId::Get | BuiltinId::Get0) if refuse_real_index(inf, &name, args, 1) => {
             Type::Failed(format!("{name}: real-typed index").into())
         }
         Some(BuiltinId::Get) => get_type(inf, args, /*base=*/ 1),
         Some(BuiltinId::Get0) => get_type(inf, args, /*base=*/ 0),
+        Some(BuiltinId::Scatter | BuiltinId::Scatter0)
+            if refuse_real_index(inf, &name, args, 2) =>
+        {
+            Type::Failed(format!("{name}: real-typed index").into())
+        }
+        Some(BuiltinId::Scatter) => scatter_type(inf, id, &name, args, /*base=*/ 1),
+        Some(BuiltinId::Scatter0) => scatter_type(inf, id, &name, args, /*base=*/ 0),
         // §07 gives every comparison ("Operator-equivalent functions") and every
         // logical connective ("Logic and conditionals") a SCALAR domain, so a
         // non-scalar operand has no §07 meaning — see [`refuse_nonscalar_operand`],
@@ -3910,6 +3917,177 @@ fn get_array_type(
             elem: Box::new(elem),
         }
     }
+}
+
+/// §07 `scatter(values, size, selectors...)`: an array of shape `size` with one
+/// selector per axis. Each index vector or `all` gives `values` one axis, in
+/// selector order. The element kind is the kind of `values`.
+fn scatter_type(
+    inf: &mut Inferencer<'_, '_>,
+    id: NodeId,
+    name: &str,
+    args: &[ArgInfo],
+    base: i64,
+) -> Type {
+    let [
+        (values_node, values_ty, _),
+        (size_node, size_ty, _),
+        selectors @ ..,
+    ] = args
+    else {
+        return Type::Deferred;
+    };
+    let rank = match (inf.module.node(*size_node), size_ty) {
+        (Node::Call(c), _) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => {
+            c.args.len()
+        }
+        (_, Type::Scalar(ScalarType::Integer)) => 1,
+        (_, Type::Array { shape, .. }) if matches!(**shape, [Dim::Static(_)]) => {
+            let [Dim::Static(r)] = **shape else {
+                unreachable!()
+            };
+            r as usize
+        }
+        _ => return Type::Deferred,
+    };
+    if selectors.len() != rank {
+        let message = format!(
+            "`{name}` has {} selector(s) for a `size` with {rank} axis/axes, but spec §07 \
+             `scatter` takes one selector per axis",
+            selectors.len()
+        );
+        return failed_get(inf, id, message);
+    }
+    let shape = count_dims(inf, *size_node);
+    if shape.len() != rank {
+        return Type::Deferred;
+    }
+    let keyword = |inf: &Inferencer<'_, '_>, node: NodeId, kw: BuiltinId| {
+        matches!(inf.module.node(node), Node::Const(sym)
+            if inf.module.const_of(*sym) == Some(ConstRef::Builtin(kw)))
+    };
+    let mut expected: Vec<Dim> = Vec::new();
+    for (axis, (&dim, (node, ty, _))) in shape.iter().zip(selectors).enumerate() {
+        let k = axis + 1;
+        if keyword(inf, *node, BuiltinId::All) {
+            expected.push(dim);
+            continue;
+        }
+        if keyword(inf, *node, BuiltinId::Only) {
+            if let Dim::Static(n) = dim
+                && n != 1
+            {
+                let message = format!(
+                    "`{name}`'s selector {k} is `only`, but axis {k} has length {n}; `only` \
+                     selects the element of an axis of length one (spec §07 `scatter`)"
+                );
+                return failed_get(inf, *node, message);
+            }
+            continue;
+        }
+        // Literal positions are range-checked against a static extent.
+        let written: Vec<(NodeId, i64)> = match inf.module.node(*node).clone() {
+            Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => c
+                .args
+                .iter()
+                .filter_map(|&a| written_int(inf, a).map(|v| (a, v)))
+                .collect(),
+            _ => written_int(inf, *node)
+                .map(|v| (*node, v))
+                .into_iter()
+                .collect(),
+        };
+        if let Dim::Static(n) = dim {
+            let last = i64::from(n) - 1 + base;
+            if let Some(&(at, v)) = written.iter().find(|&&(_, v)| v < base || v > last) {
+                let message = format!(
+                    "`{name}`'s selector {k} holds index {v}, outside {base}..={last} for axis \
+                     {k} of length {n} (spec §07 `scatter`)"
+                );
+                return failed_get(inf, at, message);
+            }
+        }
+        match ty {
+            Type::Scalar(ScalarType::Integer) => {}
+            Type::Array { shape: idx, elem } if idx.len() == 1 => match elem.as_ref() {
+                Type::Scalar(ScalarType::Integer) => expected.push(idx[0]),
+                Type::Deferred | Type::Any | Type::Var(_) => return Type::Deferred,
+                _ => return scatter_bad_selector(inf, name, k, *node),
+            },
+            Type::Array { shape: idx, elem }
+                if matches!(elem.as_ref(), Type::Scalar(ScalarType::Integer)) =>
+            {
+                let message = format!(
+                    "`{name}`'s selector {k} is an index array with {} axes, but spec §07 \
+                     `scatter` gives each index array one axis of `values`; use an index vector",
+                    idx.len()
+                );
+                return failed_get(inf, *node, message);
+            }
+            Type::Deferred | Type::Any | Type::Var(_) | Type::Failed(_) => return Type::Deferred,
+            _ => return scatter_bad_selector(inf, name, k, *node),
+        }
+    }
+    let (got, elem): (&[Dim], &Type) = match values_ty {
+        Type::Scalar(_) => (&[], values_ty),
+        Type::Array { shape, elem } => (shape, elem.as_ref()),
+        Type::Deferred | Type::Any | Type::Var(_) | Type::Failed(_) => return Type::Deferred,
+        _ => {
+            let message = format!("`{name}`'s `values` must be a number or a numeric array");
+            return failed_get(inf, *values_node, message);
+        }
+    };
+    let fits = got.len() == expected.len()
+        && got
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a == b || *a == Dim::Dynamic || *b == Dim::Dynamic);
+    if !fits {
+        let show = |dims: &[Dim]| {
+            let parts: Vec<String> = dims
+                .iter()
+                .map(|d| match d {
+                    Dim::Static(n) => n.to_string(),
+                    Dim::Dynamic => "?".into(),
+                })
+                .collect();
+            if parts.is_empty() {
+                "a scalar".to_string()
+            } else {
+                format!("shape [{}]", parts.join(", "))
+            }
+        };
+        let message = format!(
+            "`{name}`'s `values` must be {}, one element for each selected position (spec \
+             §07 `scatter`), but it has {}",
+            show(&expected),
+            show(got)
+        );
+        return failed_get(inf, *values_node, message);
+    }
+    let elem = match elem {
+        Type::Scalar(s @ (ScalarType::Real | ScalarType::Integer | ScalarType::Complex)) => *s,
+        Type::Deferred | Type::Any | Type::Var(_) | Type::Failed(_) => return Type::Deferred,
+        _ => {
+            let message = format!(
+                "`{name}`'s `values` must hold real, integer or complex numbers (spec §07 \
+                 `scatter` sums the values placed at one position)"
+            );
+            return failed_get(inf, *values_node, message);
+        }
+    };
+    Type::Array {
+        shape,
+        elem: Box::new(Type::Scalar(elem)),
+    }
+}
+
+fn scatter_bad_selector(inf: &mut Inferencer<'_, '_>, name: &str, k: usize, node: NodeId) -> Type {
+    let message = format!(
+        "`{name}`'s selector {k} must be an integer index, an integer vector, `all` or `only` \
+         (spec §07 `scatter`)"
+    );
+    failed_get(inf, node, message)
 }
 
 /// A single-axis power of a RECORD set is the set of tables, so its member is
@@ -8265,6 +8443,8 @@ const WRITTEN_SIZE_ARGS: &[(&str, &str, usize, &str)] = &[
     ("onehot", "n", 1, "§07 \"Array and table generation\""),
     ("linspace", "n", 2, "§07 \"Array and table generation\""),
     ("extlinspace", "n", 2, "§07 \"Array and table generation\""),
+    ("scatter", "size", 1, "§07 \"Field and element access\""),
+    ("scatter0", "size", 1, "§07 \"Field and element access\""),
     ("tile", "size", 1, "§07 \"Array and table operations\""),
     (
         "splitblocks",
@@ -10153,12 +10333,19 @@ fn written_literal(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
     }
 }
 
-/// Refuse a real or complex index (or an array of them) in a `get` / `get0` selector.
+/// Refuse a real or complex index (or an array of them) in a `get` / `get0` /
+/// `scatter` / `scatter0` selector. Selectors start at argument `first`.
 /// An index is an integer by TYPE, alongside the separate 1-based rule: `v[1.0]` writes
 /// a real, whatever number it holds.
-fn refuse_real_index(inf: &mut Inferencer<'_, '_>, name: &str, args: &[ArgInfo]) -> bool {
+fn refuse_real_index(
+    inf: &mut Inferencer<'_, '_>,
+    name: &str,
+    args: &[ArgInfo],
+    first: usize,
+) -> bool {
     let mut refused = false;
-    for (i, (node, ty, _)) in args.iter().enumerate().skip(1) {
+    for (pos, (node, ty, _)) in args.iter().enumerate().skip(first) {
+        let i = pos + 1 - first;
         let elem = match ty {
             Type::Array { shape, elem } if shape.len() == 1 => elem.as_ref(),
             other => other,

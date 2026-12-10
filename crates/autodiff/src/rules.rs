@@ -519,6 +519,25 @@ impl Template {
                 let (&primal, selectors) = values.step.args.split_first()?;
                 tensor::scatter(emitter, bar, primal, selectors, self.int(*base)?)?
             }
+            ("Gather", [bar, base]) => {
+                let bar = self.emit(*bar, emitter, values)?;
+                let op = if self.int(*base)? == 0 {
+                    BuiltinId::Get0
+                } else {
+                    BuiltinId::Get
+                };
+                let args: Vec<_> = std::iter::once(bar)
+                    .chain(
+                        values
+                            .step
+                            .args
+                            .get(2..)?
+                            .iter()
+                            .map(|&id| emitter.primal(id)),
+                    )
+                    .collect();
+                graph::call(&mut emitter.module, op, &args)
+            }
             ("ArrayShapePushforward", []) => {
                 crate::array_transforms::pushforward(emitter, values.step, values.bar)?
             }
