@@ -840,7 +840,8 @@ pub(super) fn scatter_typed(
             1 => restack(emitter, bar, false),
             _ => return None,
         };
-        let matrix = scatter_axes(emitter, bar, matrix, selectors, base, 2)?;
+        let shape = [Dim::Static(count), Dim::Static(nested_vector_type(ty)?.1)];
+        let matrix = scatter_axes(emitter, bar, matrix, selectors, base, &shape)?;
         return Some(unstack(emitter, matrix, count, false));
     }
     if let Some((_, cell_type)) = vector_of_arrays(ty) {
@@ -855,8 +856,8 @@ pub(super) fn scatter_typed(
     {
         return scatter_whole_cell(emitter, bar, shape, cell, selectors, base);
     }
-    let rank = real_shape_of(ty)?.len();
-    scatter_axes(emitter, bar, primal, selectors, base, rank)
+    let shape = real_shape_of(ty)?.to_vec();
+    scatter_axes(emitter, bar, primal, selectors, base, &shape)
 }
 
 // Compare one axis coordinate at a time and place the whole cell where
@@ -983,7 +984,64 @@ fn scatter_array_cells(
     Some(graph::call(m, BuiltinId::Broadcast, &args))
 }
 
+/// The transpose of `get(x, selectors...)` is `scatter(bar, sizeof(x), selectors...)`,
+/// with `all` for each axis `get` leaves implicit.
 fn scatter_axes(
+    emitter: &mut Emitter,
+    bar: NodeId,
+    primal: NodeId,
+    selectors: &[NodeId],
+    base: i64,
+    shape: &[Dim],
+) -> Option<NodeId> {
+    let rank = shape.len();
+    if rank == 0 || selectors.len() > rank {
+        return None;
+    }
+    let index_rank = |&selector: &NodeId| match emitter.module.node(selector) {
+        Node::Const(_) => Some(0),
+        _ => index_axes(&emitter.module, selector),
+    };
+    if selectors
+        .iter()
+        .map(index_rank)
+        .collect::<Option<Vec<_>>>()?
+        .iter()
+        .any(|&r| r > 1)
+    {
+        return masked_scatter_axes(emitter, bar, primal, selectors, base, rank);
+    }
+    let mut args = vec![bar];
+    let m = &mut emitter.module;
+    let sizes: Vec<NodeId> = shape
+        .iter()
+        .map(|dim| match dim {
+            Dim::Static(n) => Some(int(m, i64::from(*n))),
+            Dim::Dynamic => None,
+        })
+        .collect::<Option<_>>()?;
+    args.push(if let [n] = sizes[..] {
+        n
+    } else {
+        graph::call(m, BuiltinId::Vector, &sizes)
+    });
+    for &selector in selectors {
+        args.push(emitter.primal(selector));
+    }
+    for _ in selectors.len()..rank {
+        args.push(constant(&mut emitter.module, BuiltinId::All));
+    }
+    let op = if base == 0 {
+        BuiltinId::Scatter0
+    } else {
+        BuiltinId::Scatter
+    };
+    Some(graph::call(&mut emitter.module, op, &args))
+}
+
+/// An index array with several axes has no `scatter` form: compare every
+/// position with every gathered index and sum the matches.
+fn masked_scatter_axes(
     emitter: &mut Emitter,
     bar: NodeId,
     primal: NodeId,
@@ -991,9 +1049,6 @@ fn scatter_axes(
     base: i64,
     rank: usize,
 ) -> Option<NodeId> {
-    if rank == 0 || selectors.len() > rank {
-        return None;
-    }
     let gather_rank =
         selectors
             .iter()
@@ -1118,7 +1173,6 @@ pub(super) fn cumulative_extreme(
     let m = &mut emitter.module;
     let indices = graph::call(m, BuiltinId::Indicesof, &[source]);
     let one = int(m, 1);
-    let zero = int(m, 0);
     let previous_indices = broadcast(m, BuiltinId::Sub, &[indices, one]);
     let previous_indices = broadcast(m, BuiltinId::Max, &[previous_indices, one]);
     let previous = graph::call(m, BuiltinId::Get, &[prefix, previous_indices]);
@@ -1132,7 +1186,9 @@ pub(super) fn cumulative_extreme(
     };
     let better = broadcast(m, compare, &[source, previous]);
     let took = broadcast(m, BuiltinId::Lor, &[first, better]);
-    let changes = broadcast(m, BuiltinId::Ifelse, &[took, indices, zero]);
+    // Position 1 always takes, so a 1 for "no change" leaves every running
+    // maximum unchanged and keeps each winner a valid index.
+    let changes = broadcast(m, BuiltinId::Ifelse, &[took, indices, one]);
     let winners = graph::call(m, BuiltinId::Cummax, &[changes]);
     m.set_type(
         winners,

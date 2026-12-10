@@ -71,11 +71,8 @@ fn a_chain_gradient_grows_linearly() {
     }
 }
 
-/// Expected to fail until `get` and `get0` pull back by an index scatter. Each read's
-/// cotangent is a mask over the whole vector, so n reads emit n n-cell masks. The
-/// fix needs the `scatter` builtin in both engines.
+/// Each read's cotangent is one `scatter` of its index, not a mask over the whole vector.
 #[test]
-#[should_panic(expected = "quadratic index-read cotangents")]
 fn index_read_gradients_grow_linearly() {
     let model = |n: usize| {
         let terms: Vec<_> = (1..=n).map(|i| format!("x[{i}] * x[{i}]")).collect();

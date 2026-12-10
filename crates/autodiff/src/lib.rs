@@ -2152,6 +2152,8 @@ fn structural(op: &str) -> bool {
             | "filter all"
             | "get"
             | "get0"
+            | "scatter"
+            | "scatter0"
             | "stack rows"
             | "stack columns"
             | "pack vector cells"
@@ -2244,6 +2246,25 @@ impl<'a> Step<'a> {
     fn check_types(&self, module: &Module) -> Result<(), Error> {
         if array_transforms::valid(module, self) {
             return Ok(());
+        }
+        // Only `values` is differentiable. Size and selectors are integers or keywords.
+        if matches!(
+            self.operator,
+            Some(BuiltinId::Scatter | BuiltinId::Scatter0)
+        ) {
+            return if tensor::real_shape(module, self.node).is_some()
+                && self
+                    .args
+                    .first()
+                    .is_some_and(|&values| tensor::numeric_shape(module, values).is_some())
+            {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    Some(self.node),
+                    "`scatter` pullback requires a fixed-shape real result",
+                ))
+            };
         }
 
         if self.operator == Some(BuiltinId::Vector)
