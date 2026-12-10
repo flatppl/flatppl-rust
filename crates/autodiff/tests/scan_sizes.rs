@@ -127,3 +127,76 @@ fn reduce_is_a_scan() {
         &["p", "coefficients"],
     );
 }
+
+/// `captured` reads the input `a` by name; `explicit` passes it as the step parameter.
+/// Both differentiate through one derivative scan, and the capture is not dropped.
+fn assert_like_parameter(name: &str, captured: &str, explicit: &str) {
+    for (mode, differentiate) in [
+        ("gradient", gradient as fn(&Module, &[&str]) -> _),
+        ("jvp", jvp),
+        ("vjp", vjp),
+    ] {
+        let [by_name, by_argument] = [captured, explicit].map(|source| {
+            let derivative = differentiate(&lower(source), &["a"])
+                .unwrap_or_else(|error| panic!("{name} {mode}: {error}"));
+            flatppl_syntax::print(&derivative)
+        });
+        assert!(
+            !by_name.contains("_ad_state"),
+            "{name} {mode}: unrolled\n{by_name}"
+        );
+        assert!(
+            !by_name.contains("d_a = 0.0"),
+            "{name} {mode}: dropped capture\n{by_name}"
+        );
+        assert_eq!(
+            by_name.matches("scan(").count(),
+            by_argument.matches("scan(").count(),
+            "{name} {mode}\n{by_name}\n{by_argument}"
+        );
+    }
+}
+
+#[test]
+fn captured_input_is_a_parameter() {
+    assert_like_parameter(
+        "input",
+        "a = external(reals)\nxs = fill(1.5, 40)\nf(s, x) = s * a + x\n\
+         ss = scan(f, 0.0, xs)\ninputs = a\noutputs = ss[40]\n",
+        "a = external(reals)\nxs = fill(1.5, 40)\nf(s, x, p) = s * p + x\n\
+         ss = scan(f, 0.0, xs, a)\ninputs = a\noutputs = ss[40]\n",
+    );
+}
+
+#[test]
+fn captured_value_computed_from_an_input() {
+    assert_like_parameter(
+        "computed",
+        "a = external(reals)\nb = 0.5 * a\nxs = fill(1.5, 40)\nf(s, x) = s * b + x\n\
+         ss = scan(f, 0.0, xs)\ninputs = a\noutputs = ss[40]\n",
+        "a = external(reals)\nxs = fill(1.5, 40)\nf(s, x, p) = s * (0.5 * p) + x\n\
+         ss = scan(f, 0.0, xs, a)\ninputs = a\noutputs = ss[40]\n",
+    );
+}
+
+#[test]
+fn nested_callable_captures() {
+    assert_like_parameter(
+        "nested callable",
+        "a = external(reals)\nxs = fill(1.5, 40)\ng(y) = y * a\n\
+         f(s, x) = s * sum(g.([x, 1.0])) + x\nss = scan(f, 0.0, xs)\ninputs = a\noutputs = ss[40]\n",
+        "a = external(reals)\nxs = fill(1.5, 40)\n\
+         f(s, x, p) = s * (x * p + p) + x\nss = scan(f, 0.0, xs, a)\ninputs = a\noutputs = ss[40]\n",
+    );
+}
+
+#[test]
+fn reduce_captures() {
+    assert_like_parameter(
+        "reduce",
+        "a = external(reals)\nxs = fill(1.5, 40)\nh(acc, c) = acc * a + c\n\
+         inputs = a\noutputs = reduce(h, xs)\n",
+        "a = external(reals)\nxs = fill(1.5, 40)\nh(acc, c, p) = acc * p + c\n\
+         inputs = a\noutputs = reduce(h, xs, a)\n",
+    );
+}

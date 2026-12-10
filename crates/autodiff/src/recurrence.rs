@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use flatppl_core::calling::reified_inputs;
 use flatppl_core::graph::{rebuild_with_children, resolve_ref_one};
 use flatppl_core::{
-    Binding, BindingId, DEFAULT_MAX_DEPTH, Module, Node, NodeId, Ref, RefNs, Scalar,
+    Binding, BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Inputs, Module, Node, NodeId, Ref,
+    RefNs, Scalar,
 };
 
 fn resolve_unpromoted(
@@ -42,11 +43,66 @@ pub(super) fn callback(
     Some((body, params))
 }
 
+/// The references to query inputs that a callable body reaches through its free names,
+/// one per input binding. A relation differentiates them as implicit parameters.
+pub(super) fn captured_inputs(
+    module: &Module,
+    inputs: &HashSet<BindingId>,
+    body: NodeId,
+) -> Vec<NodeId> {
+    let mut captured: Vec<(BindingId, NodeId)> = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![(body, 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > DEFAULT_MAX_DEPTH || !visited.insert(node) {
+            continue;
+        }
+        if let Node::Ref(reference) = module.node(node) {
+            if reference.ns == RefNs::Local {
+                continue;
+            }
+            let (rhs, binding) = resolve_ref_one(module, node);
+            match binding {
+                Some(binding) if inputs.contains(&binding) => {
+                    if !captured.iter().any(|&(seen, _)| seen == binding) {
+                        captured.push((binding, node));
+                    }
+                }
+                Some(_) => stack.push((rhs, depth + 1)),
+                None => {}
+            }
+            continue;
+        }
+        stack.extend(
+            module
+                .node(node)
+                .children()
+                .into_iter()
+                .map(|child| (child, depth + 1)),
+        );
+    }
+    captured.sort_by_key(|&(binding, _)| binding);
+    captured.into_iter().map(|(_, node)| node).collect()
+}
+
 pub(super) fn substitute(
     module: &mut Module,
     inputs: &HashSet<BindingId>,
     node: NodeId,
     bindings: &[(Ref, NodeId)],
+    memo: &mut HashMap<NodeId, NodeId>,
+    depth: usize,
+) -> Option<NodeId> {
+    substitute_in(module, inputs, node, bindings, &[], memo, depth)
+}
+
+/// `substitute` inside a scope whose own formals `bound` stay as they are.
+fn substitute_in(
+    module: &mut Module,
+    inputs: &HashSet<BindingId>,
+    node: NodeId,
+    bindings: &[(Ref, NodeId)],
+    bound: &[Ref],
     memo: &mut HashMap<NodeId, NodeId>,
     depth: usize,
 ) -> Option<NodeId> {
@@ -58,26 +114,75 @@ pub(super) fn substitute(
     }
     let replacement = match module.node(node) {
         Node::Ref(reference) => {
-            if let Some((_, actual)) = bindings.iter().find(|(formal, _)| formal == reference) {
+            if bound.contains(reference) {
+                node
+            } else if let Some((_, actual)) =
+                bindings.iter().find(|(formal, _)| formal == reference)
+            {
                 *actual
             } else if reference.ns == RefNs::Local {
                 return None;
             } else {
                 let (rhs, binding) = resolve_ref_one(module, node);
                 if binding.is_some_and(|binding| !inputs.contains(&binding)) {
-                    let replaced = substitute(module, inputs, rhs, bindings, memo, depth + 1)?;
+                    let replaced =
+                        substitute_in(module, inputs, rhs, bindings, bound, memo, depth + 1)?;
                     if replaced == rhs { node } else { replaced }
                 } else {
                     node
                 }
             }
         }
-        Node::Call(call) if call.inputs.is_some() => return None,
+        // A nested callable keeps its own formals; a capture of an outer formal is replaced.
+        Node::Call(call) if call.inputs.is_some() => {
+            let [body] = *call.args else {
+                return None;
+            };
+            if !call.named.is_empty() || call.head != CallHead::Builtin(BuiltinId::Functionof) {
+                return None;
+            }
+            let entries = reified_inputs(module, node, call.inputs.as_ref()?)?.to_vec();
+            let scope: Vec<_> = bound
+                .iter()
+                .copied()
+                .chain(entries.iter().map(|&(_, reference)| reference))
+                .collect();
+            let shadowed: Vec<_> = bindings
+                .iter()
+                .filter(|(formal, _)| !scope.contains(formal))
+                .copied()
+                .collect();
+            let replaced = substitute_in(
+                module,
+                inputs,
+                body,
+                &shadowed,
+                &scope,
+                &mut HashMap::new(),
+                depth + 1,
+            )?;
+            if replaced == body {
+                node
+            } else {
+                let function = module.alloc(Node::Call(Call {
+                    head: CallHead::Builtin(BuiltinId::Functionof),
+                    args: Box::new([replaced]),
+                    named: Box::new([]),
+                    inputs: Some(Inputs::Spec(entries.into())),
+                }));
+                if let Some(ty) = module.type_of(node).cloned() {
+                    module.set_type(function, ty);
+                }
+                function
+            }
+        }
         _ => {
             let children = module.node(node).children();
             let args: Vec<_> = children
                 .iter()
-                .map(|&child| substitute(module, inputs, child, bindings, memo, depth + 1))
+                .map(|&child| {
+                    substitute_in(module, inputs, child, bindings, bound, memo, depth + 1)
+                })
                 .collect::<Option<_>>()?;
             if graph::expect_call(module, node, BuiltinId::Get).is_some()
                 && let [receiver, selector] = *args.as_slice()

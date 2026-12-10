@@ -157,8 +157,13 @@ pub(super) struct Scan {
     formals: Vec<Ref>,
     initial: NodeId,
     sequence: NodeId,
+    /// The explicit parameters, then each captured query input.
     parameters: Vec<NodeId>,
     tuple_parameters: bool,
+    /// How many of `parameters` the step's formals bind.
+    formal_parameters: usize,
+    /// The references through which the body captures the remaining parameters.
+    captures: Vec<Ref>,
     state: State,
     element: Type,
     length: u32,
@@ -269,10 +274,20 @@ impl Scan {
             callbacks::resolve_unpromoted(module, inputs, params)
                 .and_then(|node| graph::expect_call(module, node, BuiltinId::Tuple))
         });
-        let parameters = match tuple {
+        let mut parameters = match tuple {
             Some(call) => call.args.to_vec(),
             None => params.to_vec(),
         };
+        let formal_parameters = parameters.len();
+        // A captured input is a parameter the body reads by name.
+        let mut captures = Vec::new();
+        for node in recurrence::captured_inputs(module, inputs, body) {
+            let Node::Ref(reference) = module.node(node) else {
+                return None;
+            };
+            captures.push(*reference);
+            parameters.push(node);
+        }
         if parameters.iter().any(|&p| {
             !module
                 .type_of(p)
@@ -288,6 +303,8 @@ impl Scan {
             sequence,
             parameters,
             tuple_parameters: tuple.is_some(),
+            formal_parameters,
+            captures,
             state,
             element,
             length,
@@ -841,16 +858,20 @@ impl Scan {
             _ => local[0],
         };
         let mut actuals = vec![state, local[arity]];
+        let explicit = &local[arity + 1..arity + 1 + self.formal_parameters];
         if self.tuple_parameters {
-            actuals.push(graph::call(
-                &mut module,
-                BuiltinId::Tuple,
-                &local[arity + 1..],
-            ));
+            actuals.push(graph::call(&mut module, BuiltinId::Tuple, explicit));
         } else {
-            actuals.extend(local.get(arity + 1));
+            actuals.extend(explicit.first());
         }
-        let substitutions: Vec<_> = self.formals.iter().copied().zip(actuals).collect();
+        let captured = &local[arity + 1 + self.formal_parameters..];
+        let substitutions: Vec<_> = self
+            .formals
+            .iter()
+            .copied()
+            .zip(actuals)
+            .chain(self.captures.iter().copied().zip(captured.iter().copied()))
+            .collect();
         let body = recurrence::substitute(
             &mut module,
             &originals,
