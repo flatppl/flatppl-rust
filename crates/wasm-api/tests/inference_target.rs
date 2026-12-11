@@ -262,6 +262,21 @@ fn host_fixed_values_resolve_data_dependent_coordinate_bounds_and_sizes() {
 }
 
 #[test]
+fn a_bayesian_update_retains_a_file_dependent_prior_bound() {
+    let source = "hi=load_data(\"hi.json\",posreals)\nx~Uniform(interval(0.0,hi))\n\
+        y~Normal(x,1.0)\nK=kernelof(y,x)\n\
+        posterior=bayesupdate(likelihoodof(K,1.0),lawof(record(x=x)))";
+    let offset = source.find("load_data").unwrap().to_string();
+    let target = prepare_request(json!({
+        "source":source, "target":"posterior", "fixedCalls":{"model.flatppl":{(offset):4.0}}
+    }));
+    assert_eq!(
+        target["domain"]["fields"][0]["set"],
+        json!({"set":"interval","lo":0.0,"hi":4.0})
+    );
+}
+
+#[test]
 fn named_and_hydrated_bounds_choose_the_same_bounded_chart() {
     for (source, midpoint) in [
         (

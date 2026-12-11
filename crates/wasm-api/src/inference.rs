@@ -94,24 +94,26 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     let mut domain = coordinate_domain(&model, &bundle, target_name);
     let mut changed = BTreeMap::new();
     if !request.fixed_calls.is_empty() {
-        let symbolic = model.clone();
+        let needs_values = domain.is_err() || fixed::domain_uses_files(&model, target);
+        let symbolic = needs_values.then(|| model.clone());
         changed = fixed::hydrate(
             &mut model,
             &mut bundle,
             path,
             &request.model,
             &request.fixed_calls,
+            needs_values,
         )
         .map_err(fail)?;
-        let hydrated = coordinate_domain(&model, &bundle, target_name);
-        // Fixed data can refine an apparently real support to a bounded one.
-        // When the coordinates are unchanged, keep large data symbolic in the
-        // execution graph rather than serializing its values as literals.
-        if domain.is_ok() && domain == hydrated {
-            model = symbolic;
-            changed.clear();
+        if let Some(symbolic) = symbolic {
+            let hydrated = coordinate_domain(&model, &bundle, target_name);
+            // Fixed data can refine an apparently real support to a bounded one.
+            if domain.is_ok() && domain == hydrated {
+                model = symbolic;
+                changed.clear();
+            }
+            domain = hydrated;
         }
-        domain = hydrated;
     }
     let domain =
         domain.map_err(|message| fail(format!("target `{}`: {message}", request.target)))?;
