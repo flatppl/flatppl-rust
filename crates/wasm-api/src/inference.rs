@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use flatppl_coordinates::Domain;
 use flatppl_core::{
-    Binding, BindingId, BuiltinId, Call, CallHead, ConstRef, Dim, Inputs, Module, NamedArg,
-    NamedKind, Node, NodeId, Phase, Ref, RefNs, Scalar, ScalarType, Symbol, Type, graph,
+    Binding, BindingId, BuiltinId, Call, CallHead, ConstRef, Dim, Inputs, Module, Node, NodeId,
+    Phase, Ref, RefNs, Scalar, ScalarType, Symbol, Type, graph,
 };
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,8 @@ struct TargetRequest {
     target: String,
     #[serde(default, rename = "checkFixedDesign")]
     check_fixed_design: bool,
+    #[serde(default, rename = "poissonFisher")]
+    poisson_fisher: bool,
     #[serde(default, rename = "fixedCalls")]
     fixed_calls: fixed::Fixed,
 }
@@ -32,6 +34,8 @@ struct Target {
     resolutions: BTreeMap<String, derivatives::Edges>,
     #[serde(rename = "fixedDesignCheck", skip_serializing_if = "Option::is_none")]
     fixed_design_check: Option<String>,
+    #[serde(rename = "poissonFisher", skip_serializing_if = "Option::is_none")]
+    poisson_fisher: Option<PoissonFisher>,
     dimension: u32,
     input: &'static str,
     outputs: Outputs,
@@ -53,6 +57,12 @@ struct Inverse {
     input: &'static str,
 }
 
+#[derive(Serialize)]
+struct PoissonFisher {
+    source: String,
+    path: String,
+}
+
 /// Prepare `target` from a host-resolved source bundle. The returned numeric
 /// query consumes one flat real vector and returns its log density, gradient
 /// and model-coordinate point. The inverse query maps an interior model point
@@ -62,6 +72,9 @@ struct Inverse {
 /// If the host requests `checkFixedDesign`, the result may include a
 /// `fixedDesignCheck` query. Use that result only when the check evaluates
 /// to true with the same fixed data. Otherwise prepare with the flag off.
+/// With `poissonFisher`, a recognized Poisson likelihood adds a separate
+/// query on `q` returning the flattened `rates`, the remaining log density
+/// (`residual`, including chart volume), and its `residualGradient`.
 pub fn prepare_inference_target_str(input: &str) -> Result<String, String> {
     let request: TargetRequest =
         serde_json::from_str(input).map_err(|error| format!("request: {error}"))?;
@@ -186,7 +199,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     let mut forward = flatppl_determinizer::graft_imports(&forward, &bundle)
         .map_err(|error| fail(error.reason))?
         .module;
-    omit_posterior_evidence(&mut forward);
+    let posterior = omit_posterior_evidence(&mut forward);
     flatppl_determinizer::resolve_fixed_values(&mut forward);
     let _ = flatppl_infer::infer(&mut forward);
     let roots = [
@@ -227,48 +240,21 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
             forward.for_each_child(node, |child| pending.push(child));
         }
     }
-    let mut derived = if has_sample {
-        // The graph VJP transports an explicit sample through its original RNG state.
-        pathwise_gradient(forward)
+    let poisson_fisher = if request.poisson_fisher && posterior {
+        poisson_projection(&forward, roots, has_sample).map(|projection| {
+            let path = unique_path(&query, "__inference_poisson_fisher");
+            derivatives::register_data(&projection, &path, &data_keys, &mut query.resolutions);
+            PoissonFisher {
+                source: flatppl_syntax::print(&projection),
+                path,
+            }
+        })
     } else {
-        // The joint transform exposes the same lifted callbacks to the score and its pullback.
-        flatppl_autodiff::gradient(&forward, &["q"])
-    }
-    .map_err(|error| fail(error.to_string()))?;
-    let output = derived
-        .binding_by_name(derived.symbol("outputs").unwrap())
-        .unwrap();
-    let result =
-        graph::expect_call(&derived, derived.binding(output).rhs, BuiltinId::Tuple).unwrap();
-    let (value, gradient) = (result.args[0], result.args[1]);
-    let point = derived.alloc(Node::Ref(Ref {
-        ns: RefNs::SelfMod,
-        name: derived.symbol("point").unwrap(),
-    }));
-    let fields =
-        [("value", value), ("grad", gradient), ("point", point)].map(|(name, value)| NamedArg {
-            name: derived.intern(name),
-            value,
-            kind: NamedKind::Field,
-        });
-    let result = derived.alloc(Node::Call(Call {
-        head: CallHead::Builtin(BuiltinId::Record),
-        args: Box::new([]),
-        named: fields.into(),
-        inputs: None,
-    }));
-    derived.set_binding_rhs(output, result);
-    let _ = flatppl_infer::infer(&mut derived);
-    let mut derived = flatppl_determinizer::determinize_with_options(
-        &derived,
-        &flatppl_infer::ModuleBundle::new(),
-        Some(&roots[..2]),
-        &Default::default(),
-    )
-    .map_err(|error| fail(error.reason))?;
+        None
+    };
+    let derived =
+        gradient_query(forward, has_sample, roots, ["value", "grad", "point"]).map_err(fail)?;
     derivatives::register_data(&derived, &query_path, &data_keys, &mut query.resolutions);
-    flatppl_autodiff::prepare_source(&mut derived);
-    sort_bindings(&mut derived);
 
     let inverse_chart = domain.chart("point").map_err(fail)?;
     let inverse_source = format!(
@@ -299,6 +285,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         resolutions: query.resolutions,
         dimension,
         fixed_design_check,
+        poisson_fisher,
         input: "q",
         outputs: Outputs {
             value: "value",
@@ -312,6 +299,111 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         },
         domain,
     })
+}
+
+fn poisson_projection(
+    forward: &Module,
+    mut roots: [Symbol; 3],
+    has_sample: bool,
+) -> Option<Module> {
+    // Avoid copying the graph for targets without a Poisson constructor.
+    forward.symbol("Poisson")?;
+    let output = forward.binding_by_name(roots[1])?;
+    // The target appends chart volume to the density. A lowered Bayesian
+    // update adds the likelihood to the prior, in that order. Only split
+    // additions in the likelihood, never subexpressions of another factor.
+    let [density, volume] =
+        *graph::expect_call(forward, forward.binding(output).rhs, BuiltinId::Add)?.args
+    else {
+        return None;
+    };
+    let [likelihood, prior] = *graph::expect_call(forward, density, BuiltinId::Add)?.args else {
+        return None;
+    };
+    let mut pending = vec![likelihood];
+    let mut remaining = Vec::new();
+    let mut rates = Vec::new();
+    let mut m = forward.clone();
+    while let Some(node) = pending.pop() {
+        if let Some(add) = graph::expect_call(forward, node, BuiltinId::Add) {
+            pending.extend(add.args.iter().rev());
+        } else if let Some(rate) = flatppl_determinizer::browser_poisson_rates(&mut m, node) {
+            rates.push(rate);
+        } else {
+            remaining.push(node);
+        }
+    }
+    let rates = match rates.as_slice() {
+        [] => return None,
+        [only] => *only,
+        _ => graph::call(&mut m, BuiltinId::Cat, &rates),
+    };
+    remaining.extend([prior, volume]);
+    let residual = graph::fold_add(&mut m, &remaining);
+    m.set_binding_rhs(output, residual);
+    roots[2] = fresh(&mut m, "__poisson_rates");
+    m.add_binding(Binding {
+        name: roots[2],
+        rhs: rates,
+        public: false,
+        synthetic: true,
+        doc: None,
+    });
+    graph::retain_reachable(&mut m, &roots);
+    let _ = flatppl_infer::infer(&mut m);
+    // The full score can still be sampled when residual AD is unsupported.
+    gradient_query(
+        m,
+        has_sample,
+        roots,
+        ["residual", "residualGradient", "rates"],
+    )
+    .ok()
+}
+
+fn gradient_query(
+    forward: Module,
+    has_sample: bool,
+    roots: [Symbol; 3],
+    names: [&str; 3],
+) -> Result<Module, String> {
+    let mut derived = if has_sample {
+        // The graph VJP transports an explicit sample through its original RNG state.
+        pathwise_gradient(forward)
+    } else {
+        // The joint transform exposes the same lifted callbacks to the score and its pullback.
+        flatppl_autodiff::gradient(&forward, &["q"])
+    }
+    .map_err(|error| error.to_string())?;
+    let output = derived.binding_by_name(roots[1]).unwrap();
+    let result =
+        graph::expect_call(&derived, derived.binding(output).rhs, BuiltinId::Tuple).unwrap();
+    let (value, gradient) = (result.args[0], result.args[1]);
+    let extra = derived.alloc(Node::Ref(Ref {
+        ns: RefNs::SelfMod,
+        name: roots[2],
+    }));
+    let fields = names.map(|name| derived.intern(name));
+    let result = graph::build_record(
+        &mut derived,
+        &[
+            (fields[0], value),
+            (fields[1], gradient),
+            (fields[2], extra),
+        ],
+    );
+    derived.set_binding_rhs(output, result);
+    let _ = flatppl_infer::infer(&mut derived);
+    let mut derived = flatppl_determinizer::determinize_with_options(
+        &derived,
+        &flatppl_infer::ModuleBundle::new(),
+        Some(&roots[..2]),
+        &Default::default(),
+    )
+    .map_err(|error| error.reason)?;
+    flatppl_autodiff::prepare_source(&mut derived);
+    sort_bindings(&mut derived);
+    Ok(derived)
 }
 
 fn pathwise_gradient(mut module: Module) -> Result<Module, flatppl_autodiff::Error> {
@@ -455,7 +547,7 @@ fn require_fixed_support_bounds(module: &Module, root: NodeId) -> Result<(), Str
     Ok(())
 }
 
-fn omit_posterior_evidence(module: &mut Module) {
+fn omit_posterior_evidence(module: &mut Module) -> bool {
     let binding = module
         .binding_by_name(module.symbol("__selected").unwrap())
         .unwrap();
@@ -463,16 +555,18 @@ fn omit_posterior_evidence(module: &mut Module) {
     let mut normalized = false;
     while let Some(call) = graph::expect_call(module, measure, BuiltinId::Normalize) {
         let Some(&inner) = call.args.first() else {
-            return;
+            return false;
         };
         normalized = true;
         measure = graph::resolve_ref(module, inner).0;
     }
     // Only the selected posterior's evidence is constant in all sampled
     // coordinates. Conditional normalizers inside its prior remain in the graph.
-    if normalized && graph::expect_call(module, measure, BuiltinId::Bayesupdate).is_some() {
+    let update = graph::expect_call(module, measure, BuiltinId::Bayesupdate).is_some();
+    if normalized && update {
         module.set_binding_rhs(binding, measure);
     }
+    update || (!normalized && graph::expect_call(module, measure, BuiltinId::Restrict).is_some())
 }
 
 fn unique_path(request: &Request, prefix: &str) -> String {

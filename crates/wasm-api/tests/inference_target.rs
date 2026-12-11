@@ -13,14 +13,17 @@ fn prepare_request(request: Value) -> Value {
 }
 
 fn assert_true(target: &Value, point: &str, predicate: &str) {
-    let source = format!(
-        "m=load_module(\"target\",q={point})\nu=load_module(\"inverse\",point=m.outputs.point)\noutputs={predicate}\n"
+    let mut source = format!(
+        "m=load_module(\"target\",q={point})\nu=load_module(\"inverse\",point=m.outputs.point)\n"
     );
+    let mut sources = json!({"target":target["source"],"inverse":target["inverse"]["source"]});
+    if let Some(projection) = target.get("poissonFisher") {
+        sources["projection"] = projection["source"].clone();
+        source.push_str(&format!("f=load_module(\"projection\",q={point})\n"));
+    }
+    source.push_str(&format!("outputs={predicate}\n"));
     let mut module = flatppl_syntax::parse(&source).unwrap();
-    let sources = serde_json::from_value(
-        json!({"target":target["source"],"inverse":target["inverse"]["source"]}),
-    )
-    .unwrap();
+    let sources = serde_json::from_value(sources).unwrap();
     let bundle = flatppl_mathdoc::render::resolve_bundle(
         &module,
         "test.flatppl",
@@ -50,6 +53,62 @@ fn assert_true(target: &Value, point: &str, predicate: &str) {
         text.contains("stablehlo.constant dense<true>"),
         "{text}\n{target}"
     );
+}
+
+#[test]
+fn poisson_projection_keeps_the_chart_volume_and_original_score() {
+    let source = "x~Exponential(2.0)\ny~Poisson(x)\nP=normalize(bayesupdate(likelihoodof(kernelof(y,x),0),lawof(record(x=x))))";
+    let ordinary = prepare(source, "P");
+    let target = prepare_request(json!({"source":source,"target":"P","poissonFisher":true}));
+    assert!(ordinary.get("poissonFisher").is_none());
+    assert_eq!(ordinary["source"], target["source"]);
+    assert_true(
+        &target,
+        "[log(2.0)]",
+        "land(abs(f.outputs.rates[1]-2.0)<1e-12,land(abs(f.outputs.residual-log(4.0)+4.0)<1e-12,land(abs(f.outputs.residualGradient[1]+3.0)<1e-12,abs(m.outputs.grad[1]+5.0)<1e-12)))",
+    );
+}
+
+#[test]
+fn poisson_projection_preserves_factor_order_and_other_observations() {
+    let source = r#"
+x~Normal(0.0,1.0)
+y~Poisson(x*x)
+ys~Poisson.([2.0*x*x,3.0*x*x])
+zs~iid(Poisson(4.0*x*x),2)
+z~Normal(x,1.0)
+weight(p)=logdensityof(Poisson(2.0*p.x*p.x),3)
+L=joint_likelihood(likelihoodof(kernelof(y,x),0),likelihoodof(kernelof(ys,x),[0,2]),
+                   likelihoodof(kernelof(z,x),4.0),likelihoodof(kernelof(zs,x),[5,3]))
+P=bayesupdate(L,logweighted(weight,lawof(record(x=x))))"#;
+    let target = prepare_request(json!({"source":source,"target":"P","poissonFisher":true}));
+    assert_true(
+        &target,
+        "[1.0]",
+        "land(sum(abs.(f.outputs.rates .- [1.0,2.0,3.0,4.0,4.0]))<1e-12,abs(f.outputs.residualGradient[1]-4.0)<1e-12)",
+    );
+}
+
+#[test]
+fn projected_rate_arrays_follow_the_coordinate_order() {
+    let source = r#"
+x~Normal(0.0,1.0)
+y~Poisson.(array([x*x,2.0*x*x,3.0*x*x,4.0*x*x],[2,2],[2,1]))
+P=restrict(lawof((x=x,y=y)),(y=array([1,2,3,4],[2,2],[1,2])))"#;
+    let target = prepare_request(json!({"source":source,"target":"P","poissonFisher":true}));
+    assert_true(
+        &target,
+        "[1.0]",
+        "sum(abs.(f.outputs.rates .- [1.0,3.0,2.0,4.0]))<1e-12",
+    );
+}
+
+#[test]
+fn a_poisson_log_weight_is_not_an_observation() {
+    let source = "w(x)=logdensityof(Poisson(exp(x)),3)\nP=logweighted(w,Normal(0.0,1.0))";
+    let target = prepare_request(json!({"source":source,"target":"P","poissonFisher":true}));
+    assert!(target.get("poissonFisher").is_none());
+    assert_true(&target, "[0.0]", "abs(m.outputs.grad[1]-2.0)<1e-12");
 }
 
 #[test]
