@@ -326,6 +326,23 @@ outputs=get0.(fill(a*b,4),rows,cols)
     let checked = emit(&checked).unwrap();
     assert!(checked.contains("flatppl.runtime_status"));
     assert!(!checked.contains("\"stablehlo.case\""));
+    for outputs in ["(p,picks)", "(picks,p)"] {
+        let shared = source.replace(
+            "outputs=get0.(fill(a*b,4),rows,cols)",
+            &format!("p=a*b\npicks=get0.(fill(p,4),rows,cols)\noutputs={outputs}"),
+        );
+        let inline = if outputs == "(p,picks)" {
+            "(a*b,picks)"
+        } else {
+            "(picks,a*b)"
+        };
+        let written_twice = shared.replace(outputs, inline);
+        for query in [shared, written_twice] {
+            let ir = emit(&query).unwrap();
+            assert_eq!(ir.matches("stablehlo.dot_general").count(), 1, "{ir}");
+            assert!(!ir.contains("\"stablehlo.case\""));
+        }
+    }
     let dense =
         emit(&source.replace("get0.(fill(a*b,4),rows,cols)", "get0(a*b,rows,cols)")).unwrap();
     assert!(dense.contains("-> tensor<4x4xf32>"), "{dense}");

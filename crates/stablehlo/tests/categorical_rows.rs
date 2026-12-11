@@ -114,6 +114,23 @@ outputs=(sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),words))
         assert!(ir.contains("\"stablehlo.case\""), "{ir}");
         assert!(ir.contains("batching_dims = [0] x [0], contracting_dims = [1] x [1], precision = [HIGHEST, HIGHEST]"));
         assert!(ir.contains("flatppl.runtime_status = 2"), "{ir}");
+        for outputs in ["(prob, score)", "(score, prob)"] {
+            let shared = source.replace("rows=get(mix.(a,fill(rowstack(b),24)),docs)", "prob=mix.(a,fill(rowstack(b),24))\nrows=get(prob,docs)")
+                .replace("outputs=(sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),words)), sum(rowstack(b)))",
+                         &format!("score=sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),words))\noutputs={outputs}"));
+            let written_twice = shared.replace(
+                &format!("outputs={outputs}"),
+                &format!(
+                    "outputs={}",
+                    outputs.replace("prob", "mix.(a,fill(rowstack(b),24))")
+                ),
+            );
+            for query in [shared, written_twice] {
+                let ir = lower(&query, &options);
+                assert_eq!(ir.matches("stablehlo.dot_general").count(), 1, "{ir}");
+                assert!(!ir.contains("\"stablehlo.case\""));
+            }
+        }
         let disabled = lower(
             source,
             &EmitOptions {

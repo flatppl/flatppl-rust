@@ -66,6 +66,7 @@ impl Emitter<'_> {
 
     pub(super) fn selected_categorical(
         &mut self,
+        sum: NodeId,
         cells: NodeId,
         parameter: NodeId,
         observed: NodeId,
@@ -92,7 +93,7 @@ impl Emitter<'_> {
             row_base,
             column_base: category_base,
         };
-        self.selected_product(cells, demand, true)
+        self.selected_product(sum, cells, demand, true)
     }
 
     /// The public paired-read spelling, get.(fill(A * B, n), rows, columns).
@@ -125,16 +126,19 @@ impl Emitter<'_> {
             row_base: base,
             column_base: base,
         };
-        self.selected_product(id, demand, false)
+        self.selected_product(id, id, demand, false)
     }
 
     fn selected_product(
         &mut self,
+        consumer: NodeId,
         cells: NodeId,
         demand: Demand,
         score: bool,
     ) -> Result<Option<Value>, EmitError> {
-        if self.host_batch
+        // The CPU host batch maps this scalar cell. On GPU the native
+        // tensorized forward is faster than serializing its guarded cells.
+        if self.host_batch && self.target == crate::Target::Gpu
             || self.region_depth != 0
             || !self.call_frame.is_empty()
             || !self.broadcast_frame.is_empty()
@@ -195,6 +199,23 @@ impl Emitter<'_> {
             return Ok(None);
         }
 
+        // A second output or consumer already pays for the dense matrix.
+        // Running this before lowering outputs makes the choice order independent.
+        let source = self.resolve_ref_one(product);
+        if let Some(other) = self.shared_dense_product(source, consumer) {
+            if other != source {
+                let dense = match trial.memo.get(&other) {
+                    Some(value) => value.clone(),
+                    None => trial.lower_node(source)?,
+                };
+                if trial.runtime_status == self.runtime_status {
+                    trial.memo.insert(source, dense.clone());
+                    trial.memo.insert(other, dense);
+                    *self = trial;
+                }
+            }
+            return Ok(None);
+        }
         let left_value = trial.lower_node(left)?;
         let right_value = trial.lower_node(right)?;
         // A checked operand must retain its written order among the native
@@ -287,6 +308,38 @@ impl Emitter<'_> {
         }
         *self = trial;
         Ok(Some(result[0].clone()))
+    }
+
+    fn shared_dense_product(&self, product: NodeId, consumer: NodeId) -> Option<NodeId> {
+        let Some(output) = self
+            .m
+            .symbol("outputs")
+            .and_then(|name| self.m.binding_by_name(name))
+        else {
+            return Some(product);
+        };
+        let mut pending = vec![self.m.binding(output).rhs];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node)
+                || self.m.structural_eq(node, consumer)
+                || self
+                    .memo
+                    .get(&node)
+                    .is_some_and(|v| v.ssa.starts_with("%arg"))
+            {
+                continue;
+            }
+            if self.m.structural_eq(node, product) {
+                return Some(node);
+            }
+            let rhs = self.resolve_ref_one(node);
+            if rhs != node {
+                pending.push(rhs);
+            }
+            self.m.for_each_child(node, |child| pending.push(child));
+        }
+        None
     }
 
     /// Both factors have nonnegative finite entries and row sums near one.

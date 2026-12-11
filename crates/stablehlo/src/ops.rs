@@ -1927,7 +1927,7 @@ fn lower_convolution(
 fn lower_sum(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     if e.sufficient_statistics
         && let [arg] = args
-        && let Some(value) = e.reduce_fixed_likelihood(*arg)?
+        && let Some(value) = e.reduce_fixed_likelihood(id, *arg)?
     {
         return Ok(value);
     }

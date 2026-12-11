@@ -176,6 +176,7 @@ impl Emitter<'_> {
 
     pub(crate) fn reduce_fixed_likelihood(
         &mut self,
+        sum: NodeId,
         arg: NodeId,
     ) -> Result<Option<Value>, EmitError> {
         let Some(call) = self.density_call(arg, "broadcast") else {
@@ -196,6 +197,7 @@ impl Emitter<'_> {
             && matches!(ctor.as_str(), "Categorical" | "Categorical0")
         {
             return self.selected_categorical(
+                sum,
                 arg,
                 *rows,
                 observed,
