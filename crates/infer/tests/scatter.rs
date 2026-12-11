@@ -57,6 +57,10 @@ fn the_result_has_shape_size_and_the_kind_of_values() {
     );
     typed("s = scatter([1, 2], 3, [1, 3])\n", array(&[3], Integer));
     typed(
+        "i = integer.([1.0, 3.0])\ns = scatter([2.0, 4.0], 4, i)\n",
+        array(&[4], Real),
+    );
+    typed(
         "s = scatter([1.0, 2.0], [2, 3], all, 2)\n",
         array(&[2, 3], Real),
     );
