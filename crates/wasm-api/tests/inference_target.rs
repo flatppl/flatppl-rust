@@ -314,3 +314,29 @@ fn data_shape_derived_grid_prepares_a_numeric_gradient() {
     assert_eq!(target["dimension"], 1);
     assert_true(&target, "[0.4]", "abs(m.outputs.grad[1]+0.8)<1e-12");
 }
+
+#[test]
+fn guarded_fixed_design_is_optional_and_retains_live_rows() {
+    let source = r#"
+d=load_data("rows.csv",cartpow(cartprod(x=reals,z=reals,y=reals),12))
+a ~ Normal(0.0,1.0)
+b ~ Normal(0.0,1.0)
+y ~ Normal.(d.x .* a .+ d.z .* b, 1.0)
+K=kernelof(record(y=y),a=a,b=b)
+P=bayesupdate(likelihoodof(K,record(y=d.y)),lawof(record(a=a,b=b)))"#;
+    let checked = |source: &str| {
+        prepare_request(json!({"source":source,"target":"P","checkFixedDesign":true}))
+    };
+    let target = checked(source);
+    let guard = target["fixedDesignCheck"].as_str().unwrap();
+    assert!(guard.contains("qr(") && guard.contains("load_data("));
+    assert!(!guard.contains("elementof("));
+    assert!(target["source"].as_str().unwrap().contains("qr("));
+    for original in [
+        prepare(source, "P"),
+        checked(&source.replace("d.x .* a", "(d.x .+ b) .* a")),
+    ] {
+        assert!(original.get("fixedDesignCheck").is_none());
+        assert!(!original["source"].as_str().unwrap().contains("qr("));
+    }
+}

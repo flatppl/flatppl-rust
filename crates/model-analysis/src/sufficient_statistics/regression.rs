@@ -1,5 +1,8 @@
 //! Fixed-design Gaussian residuals, expressed with portable array operations.
 
+mod browser;
+pub use browser::browser_gaussian_regression;
+
 use super::multivariate::{
     cells, dot, entry, finite_data, get, held_cells, real_shape, residual_factor, vector,
 };
@@ -41,6 +44,8 @@ struct Term {
 struct Design {
     terms: Vec<Term>,
     offsets: Vec<(NodeId, f64)>,
+    checks: Vec<Expr>,
+    zero_terms: Vec<Expr>,
 }
 
 fn scalar(m: &Module, id: NodeId) -> bool {
@@ -179,8 +184,8 @@ fn collect(
     design: &mut Design,
 ) -> Option<()> {
     let id = resolve(m, id, &reducer.boundary);
-    if data_only(m, id, &reducer.allowed, &reducer.boundary) {
-        if !finite_data(m, id, reducer) {
+    if fixed_column(reducer, m, id) {
+        if !reducer.browser() && !finite_data(m, id, reducer) {
             return None;
         }
         let value = if scalar(m, id) {
@@ -228,6 +233,13 @@ fn collect(
             if design_columns(reducer, m, a, b, count, sign, design).is_some() {
                 return Some(());
             }
+            if reducer.browser()
+                && call(m, id, "broadcast").is_some()
+                && !scalar(m, a)
+                && !scalar(m, b)
+            {
+                return browser::collect_product(reducer, m, [a, b], count, sign, design);
+            }
             let (column, coefficient) = if scalar(m, a) {
                 (b, a)
             } else if scalar(m, b) {
@@ -236,8 +248,8 @@ fn collect(
                 return None;
             };
             if m.type_of(column).and_then(data_shape).as_deref() != Some(&[count])
-                || !data_only(m, column, &reducer.allowed, &reducer.boundary)
-                || !finite_data(m, column, reducer)
+                || !fixed_column(reducer, m, column)
+                || (!reducer.browser() && !finite_data(m, column, reducer))
             {
                 return None;
             }
@@ -268,8 +280,8 @@ fn design_columns(
     };
     if *rows != count
         || m.type_of(beta).and_then(real_shape).as_deref() != Some(&[*columns])
-        || !data_only(m, x, &reducer.allowed, &reducer.boundary)
-        || !finite_data(m, x, reducer)
+        || !fixed_column(reducer, m, x)
+        || (!reducer.browser() && !finite_data(m, x, reducer))
     {
         return None;
     }
@@ -524,11 +536,11 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
     let f = regression_factor(m, id, reducer)?;
     // From here the factor is a regression candidate: each refusal names its own
     // reason for `--explain-reductions`.
-    if !data_only(m, f.observed, &reducer.allowed, &reducer.boundary) {
+    if !fixed_column(reducer, m, f.observed) {
         reducer.fallback = "observations depend on a scoring input";
         return None;
     }
-    if !finite_data(m, f.observed, reducer) {
+    if !reducer.browser() && !finite_data(m, f.observed, reducer) {
         reducer.fallback = "regression observations are not proven finite";
         return None;
     }
@@ -564,6 +576,12 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
     }
     if design.terms.is_empty() {
         return None;
+    }
+    if reducer.browser() {
+        return row_scales
+            .is_none()
+            .then(|| browser::score(reducer, m, design, f, sigma, count))
+            .flatten();
     }
     let p = design.terms.len();
     let mut key = vec![f.observed];
@@ -809,21 +827,7 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
         map("divide", [residual, Expr::Node(sigma)])
     };
     let quadratic = op("sum", [map("mul", [standardized.clone(), standardized])]);
-    let zero = materialize(m, num(0.0));
-    let (constructor, names) = match f.written {
-        Some(written) => written,
-        None => (m.intern("Normal"), vec![m.intern("mu"), m.intern("sigma")]),
-    };
-    let parameters = names
-        .into_iter()
-        .map(|name| (name, if m.resolve(name) == "mu" { zero } else { sigma }))
-        .collect::<Vec<_>>();
-    let kernel = m.alloc(Node::Const(constructor));
-    let record = flatppl_core::graph::build_record(m, &parameters);
-    let normalizer = op(
-        "builtin_logdensityof",
-        [Expr::Node(kernel), Expr::Node(record), num(0.0)],
-    );
+    let normalizer = normal_at_zero(m, sigma, f.written);
     let score = op(
         "mul",
         [
@@ -836,4 +840,30 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
     } else {
         score
     })
+}
+
+fn fixed_column(reducer: &Reducer, m: &Module, id: NodeId) -> bool {
+    if reducer.browser() {
+        m.phase_of(id) == Some(flatppl_core::Phase::Fixed)
+    } else {
+        reducer.data_only(m, id)
+    }
+}
+
+fn normal_at_zero(m: &mut Module, sigma: NodeId, written: Option<(Symbol, Vec<Symbol>)>) -> Expr {
+    let zero = materialize(m, num(0.0));
+    let (constructor, names) = match written {
+        Some(written) => written,
+        None => (m.intern("Normal"), vec![m.intern("mu"), m.intern("sigma")]),
+    };
+    let parameters = names
+        .into_iter()
+        .map(|name| (name, if m.resolve(name) == "mu" { zero } else { sigma }))
+        .collect::<Vec<_>>();
+    let kernel = m.alloc(Node::Const(constructor));
+    let record = flatppl_core::graph::build_record(m, &parameters);
+    op(
+        "builtin_logdensityof",
+        [Expr::Node(kernel), Expr::Node(record), num(0.0)],
+    )
 }

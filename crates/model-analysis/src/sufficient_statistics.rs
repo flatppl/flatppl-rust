@@ -40,6 +40,7 @@ mod sorted;
 mod structural;
 mod vectorize;
 use flatppl_core::graph::{build_call, build_record};
+pub use regression::browser_gaussian_regression;
 pub use report::{GroupPartition, ReductionDecision, ReductionOutcome, ReductionReport};
 pub use structural::{IidNormalPlan, plan_iid_normal};
 
@@ -697,6 +698,7 @@ fn per_cell_inner(
 #[derive(Clone)]
 struct Reducer {
     preparing: bool,
+    browser_checks: Vec<Expr>,
     precision: RealPrecision,
     boundary: HashSet<Symbol>,
     allowed: HashSet<Symbol>,
@@ -720,6 +722,7 @@ struct Reducer {
 enum ReductionPolicy {
     Disabled,
     Portable,
+    BrowserRegression,
     DeferNormalScale,
     SharedNormalScale,
 }
@@ -739,6 +742,7 @@ impl Reducer {
     ) -> Self {
         Self {
             preparing: precision.is_some(),
+            browser_checks: vec![],
             precision: precision.unwrap_or(RealPrecision::F32),
             boundary,
             allowed,
@@ -846,7 +850,14 @@ impl Reducer {
         )
     }
 
+    fn browser(&self) -> bool {
+        self.policy == ReductionPolicy::BrowserRegression
+    }
+
     fn reduce(&mut self, m: &mut Module, id: NodeId) -> Option<NodeId> {
+        if self.browser() {
+            return self.reduce_regression(m, id);
+        }
         if let Some(result) = sorted::reduce(self, m, id) {
             self.rule = Some(("sorted Laplace distances", None));
             self.count += 1;
