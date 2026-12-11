@@ -22,6 +22,7 @@ pub(crate) mod categorical;
 mod circular;
 mod correlation;
 mod events;
+mod fixed_qr;
 mod grouped;
 mod grouped_counts;
 mod grouped_moments;
@@ -1834,6 +1835,7 @@ fn try_prepare_likelihood(
     let (_, added, shared_normal_scale) =
         reduce(&mut score, allowed.clone(), Some(precision), report, policy);
     let boundary = query::promoted_input_names(&score);
+    let fixed = fixed_qr::prepare(&mut score, &boundary);
     let mut candidates = summary_bindings(&score).peekable();
     if candidates.peek().is_none() {
         return Ok(None);
@@ -1846,7 +1848,8 @@ fn try_prepare_likelihood(
     let mut proofs = HashMap::new();
     let mut summaries = Vec::new();
     for (name, rhs) in candidates.filter(|(name, _)| reached.contains(name)) {
-        if data_only_cached(&score, rhs, &allowed, &boundary, &mut proofs) {
+        if fixed.contains(&name) || data_only_cached(&score, rhs, &allowed, &boundary, &mut proofs)
+        {
             summaries.push(name);
         } else if added.contains(&name) {
             return Err(refuse("a summary depends on a scoring input"));
