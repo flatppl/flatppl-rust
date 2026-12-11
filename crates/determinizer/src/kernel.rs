@@ -246,22 +246,36 @@ pub(crate) fn resolve_closed_reification(m: &Module, id: NodeId) -> Option<NodeI
 /// runs; these two screens stay as the backstop for a caller that ignores
 /// inference's diagnostics.
 pub(crate) fn has_free_local(m: &Module, root: NodeId) -> bool {
-    fn walk(m: &Module, id: NodeId, bound: &mut Vec<Symbol>) -> bool {
-        if let Node::Ref(Ref {
-            ns: RefNs::Local,
-            name,
-        }) = m.node(id)
-        {
-            return !bound.contains(name);
+    // Collect each node's free names before any enclosing bindings apply.
+    // The same node can be closed in one parent and free in another.
+    fn collect(m: &Module, id: NodeId, free: &mut HashMap<NodeId, Vec<Symbol>>) {
+        if free.contains_key(&id) {
+            return;
         }
-        let declared = declared_locals(m, id);
-        let depth = bound.len();
-        bound.extend(declared);
-        let found = m.node(id).children().into_iter().any(|c| walk(m, c, bound));
-        bound.truncate(depth);
-        found
+        let mut names = match m.node(id) {
+            Node::Ref(Ref {
+                ns: RefNs::Local,
+                name,
+            }) => vec![*name],
+            _ => Vec::new(),
+        };
+        m.node(id).for_each_child(|child| {
+            collect(m, child, free);
+            for name in &free[&child] {
+                if !names.contains(name) {
+                    names.push(*name);
+                }
+            }
+        });
+        if !names.is_empty() {
+            let declared = declared_locals(m, id);
+            names.retain(|name| !declared.contains(name));
+        }
+        free.insert(id, names);
     }
-    walk(m, root, &mut Vec::new())
+    let mut free = HashMap::new();
+    collect(m, root, &mut free);
+    !free[&root].is_empty()
 }
 
 /// The placeholders a reification declares for its own scope. Empty for any
@@ -685,7 +699,29 @@ pub(crate) fn declared_body(m: &Module, node: NodeId) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flatppl_core::{Call, Scalar};
+    use flatppl_core::{Call, Scalar, graph};
+
+    #[test]
+    fn shared_local_is_bound_only_under_its_own_reification() {
+        let mut m = Module::new();
+        let local = Ref {
+            ns: RefNs::Local,
+            name: m.intern("x"),
+        };
+        let mut shared = m.alloc(Node::Ref(local));
+        for _ in 0..40 {
+            shared = graph::call(&mut m, BuiltinId::Add, &[shared, shared]);
+        }
+        let closed = m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(BuiltinId::Functionof),
+            args: Box::new([shared]),
+            named: Box::new([]),
+            inputs: Some(Inputs::Spec(Box::new([(local.name, local)]))),
+        }));
+        assert!(!has_free_local(&m, closed));
+        let mixed = graph::call(&mut m, BuiltinId::Tuple, &[closed, shared]);
+        assert!(has_free_local(&m, mixed));
+    }
 
     #[test]
     fn sibling_reifications_preserve_one_captured_draw() {
