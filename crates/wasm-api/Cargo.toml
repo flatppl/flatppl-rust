@@ -20,6 +20,7 @@ flatppl-coordinates = { path = "../coordinates" }
 flatppl-determinizer = { path = "../determinizer" }
 flatppl-data = { path = "../data" }
 flatppl-infer = { path = "../infer" }
+flatppl-optimise = { path = "../optimise" }
 flatppl-fileaccess = { path = "../fileaccess", default-features = false }
 flatppl-hs3 = { path = "../hs3" }
 flatppl-pyhf = { path = "../pyhf" }

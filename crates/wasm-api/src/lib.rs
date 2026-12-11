@@ -23,6 +23,8 @@ mod derivatives;
 pub use derivatives::expand_derivatives_str;
 mod inference;
 pub use inference::prepare_inference_target_str;
+mod optimise;
+pub use optimise::optimise_source_str;
 
 /// Convert a model document to FlatPPL source text.
 ///
@@ -148,6 +150,11 @@ mod wasm {
     #[wasm_bindgen]
     pub fn prepare_inference_target(request: &str) -> Result<String, JsError> {
         super::prepare_inference_target_str(request).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
+    pub fn optimise_source(request: &str) -> Result<String, JsError> {
+        super::optimise_source_str(request).map_err(|error| JsError::new(&error))
     }
 
     #[wasm_bindgen]
