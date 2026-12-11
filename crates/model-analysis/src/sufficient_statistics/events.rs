@@ -202,6 +202,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
     let mut counts = Vec::new();
     let mut reps = Vec::new();
     let mut groups = HashMap::new();
+    let mut last_group = 0;
     for (i, key) in keys.into_iter().enumerate() {
         let g = *groups.entry(key).or_insert_with(|| {
             reps.push(i);
@@ -212,12 +213,20 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
             return None;
         }
         counts[g] += 1;
+        last_group = g;
     }
     let partition = GroupPartition {
         observations: n,
         groups: counts.len(),
         singletons: counts.iter().filter(|&&c| c == 1).count(),
     };
+    // One extra positive-weight lane can complete a 32-lane reduction. Taking
+    // the final event preserves row order and never introduces a zero times infinity.
+    if counts.len() % 32 == 31 && counts.len() < n / 2 && counts[last_group] > 1 {
+        counts[last_group] -= 1;
+        counts.push(1);
+        reps.push(n - 1);
+    }
     let subset = op(
         "get",
         [

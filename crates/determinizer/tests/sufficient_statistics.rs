@@ -1086,3 +1086,28 @@ outputs=logdensityof(iid(event_law,6),obs)";
             .contains("repeated fixed events")
     );
 }
+
+#[test]
+fn a_split_count_keeps_the_final_observation_in_order() {
+    // All 31 counts occur three times. One occurrence of the last count can
+    // fill the last score lane without adding an out-of-support dummy event.
+    let values = (0..93).map(|i| (i % 31).to_string()).collect::<Vec<_>>();
+    let source = format!(
+        "p=elementof(unitinterval)\n\
+         m=normalize(superpose(weighted(p,Binomial(30,p)),weighted(1-p,Dirac(0))))\n\
+         obs=[{}]\ninputs=p\noutputs=logdensityof(iid(m,93),obs)",
+        values.join(",")
+    );
+    let reduced = flatppl_syntax::print(&lower(&source, true));
+    let indices = (1..=31)
+        .chain([93])
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        reduced
+            .split_whitespace()
+            .collect::<String>()
+            .contains(&format!("obs[[{}]]", indices.join(","))),
+        "{reduced}"
+    );
+}
