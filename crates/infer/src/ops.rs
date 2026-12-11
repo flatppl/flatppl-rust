@@ -8265,8 +8265,8 @@ fn broadcast_type(
             "complex" | "cis" | "real" | "imag" | "conj" | "abs" | "abs2" | "exp" | "log" | "sqrt"
             | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh"
             | "acosh" | "atanh" | "invlogit" | "invprobit" | "logit" | "log1p" | "expm1"
-            | "log1mexp" | "softplus" | "logaddexp" | "loggamma" | "boolean" | "floor" | "ceil"
-            | "round",
+            | "log1mexp" | "softplus" | "logaddexp" | "loggamma" | "boolean" | "integer" | "floor"
+            | "ceil" | "round",
             _,
         ) => op_id
             .and_then(|op| function_result(inf, op, &cells))
