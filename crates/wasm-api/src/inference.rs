@@ -194,17 +194,8 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         forward.symbol("outputs").unwrap(),
         forward.symbol("point").unwrap(),
     ];
-    let lowering = flatppl_determinizer::LoweringOptions {
-        disable_optimizations: true,
-        ..Default::default()
-    };
-    let mut forward = flatppl_determinizer::determinize_with_options(
-        &forward,
-        &flatppl_infer::ModuleBundle::new(),
-        Some(&roots),
-        &lowering,
-    )
-    .map_err(|error| fail(error.reason))?;
+    let mut forward = flatppl_determinizer::determinize_before_ad(&forward, &roots)
+        .map_err(|error| fail(error.reason))?;
     let fixed_design_check = request
         .check_fixed_design
         .then(|| flatppl_determinizer::browser_gaussian_regression(&mut forward))

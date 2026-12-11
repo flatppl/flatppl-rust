@@ -129,7 +129,26 @@ pub fn determinize_with_options_and_rules(
     options: &crate::LoweringOptions<'_>,
     rules: &RulePolicy,
 ) -> Result<Module, RefuseError> {
-    determinize_inner(m, bundle, roots, options, None, None, rules, false)
+    determinize_inner(m, bundle, roots, options, None, None, rules, Mode::Ordinary)
+}
+
+/// Lower a grafted numeric query for source AD. Run the portable source
+/// rewrites while preserving the lowered graph for differentiation.
+pub fn determinize_before_ad(m: &Module, roots: &[Symbol]) -> Result<Module, RefuseError> {
+    let options = crate::LoweringOptions {
+        disable_optimizations: true,
+        ..Default::default()
+    };
+    determinize_inner(
+        m,
+        &ModuleBundle::new(),
+        Some(roots),
+        &options,
+        None,
+        None,
+        &RulePolicy::default(),
+        Mode::BeforeAd,
+    )
 }
 
 /// Lower measure queries before expression differentiation, preserving graph
@@ -147,7 +166,16 @@ pub fn prepare_graph_requests(
         disable_sufficient_statistics: true,
         ..*options
     };
-    determinize_inner(module, bundle, roots, &options, None, None, rules, true)
+    determinize_inner(
+        module,
+        bundle,
+        roots,
+        &options,
+        None,
+        None,
+        rules,
+        Mode::GraphRequests,
+    )
 }
 
 /// Trace the actual lowering-time reductions without changing the result.
@@ -177,7 +205,16 @@ pub fn determinize_with_options_report_and_rules(
     report: &mut crate::ReductionReport,
     rules: &RulePolicy,
 ) -> Result<Module, RefuseError> {
-    determinize_inner(m, bundle, roots, options, Some(report), None, rules, false)
+    determinize_inner(
+        m,
+        bundle,
+        roots,
+        options,
+        Some(report),
+        None,
+        rules,
+        Mode::Ordinary,
+    )
 }
 
 /// Inspect source measures after dependency resolution and inference, before
@@ -219,7 +256,7 @@ pub fn determinize_with_sampling_report_and_rules(
         Some(reductions),
         Some(inspect),
         rules,
-        false,
+        Mode::Ordinary,
     )
 }
 
@@ -234,6 +271,13 @@ struct SamplingInspection<'a> {
     refresh: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Ordinary,
+    BeforeAd,
+    GraphRequests,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn determinize_inner(
     m: &Module,
@@ -243,8 +287,9 @@ fn determinize_inner(
     mut report: Option<&mut crate::ReductionReport>,
     mut observer: Option<&mut dyn SamplingObserver>,
     rules: &RulePolicy,
-    graph_requests: bool,
+    mode: Mode,
 ) -> Result<Module, RefuseError> {
+    let graph_requests = mode == Mode::GraphRequests;
     let mut work = m.clone();
     let mut imports = crate::crossmodule::GraftState::default();
 
@@ -293,7 +338,7 @@ fn determinize_inner(
     }
 
     let mut specialize_sequences = true;
-    let mut optimise_source = !options.disable_optimizations;
+    let mut optimise_source = !options.disable_optimizations || mode == Mode::BeforeAd;
     let mut has_mass_queries = false;
     let mut sampling = SamplingInspection {
         observer,
