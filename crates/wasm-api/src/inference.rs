@@ -18,6 +18,8 @@ struct TargetRequest {
     #[serde(flatten)]
     model: Request,
     target: String,
+    #[serde(default, rename = "checkFixedDesign")]
+    check_fixed_design: bool,
     #[serde(default, rename = "fixedCalls")]
     fixed_calls: fixed::Fixed,
 }
@@ -28,6 +30,8 @@ struct Target {
     path: String,
     sources: BTreeMap<String, String>,
     resolutions: BTreeMap<String, derivatives::Edges>,
+    #[serde(rename = "fixedDesignCheck", skip_serializing_if = "Option::is_none")]
+    fixed_design_check: Option<String>,
     dimension: u32,
     input: &'static str,
     outputs: Outputs,
@@ -55,6 +59,9 @@ struct Inverse {
 /// to the same vector layout. Errors use the derivative API's source locations.
 /// Optional `fixedCalls` maps original importer paths and UTF-16 `load_data`
 /// call starts to host-decoded JSON values for support and shape inference.
+/// If the host requests `checkFixedDesign`, the result may include a
+/// `fixedDesignCheck` query. Use that result only when the check evaluates
+/// to true with the same fixed data. Otherwise prepare with the flag off.
 pub fn prepare_inference_target_str(input: &str) -> Result<String, String> {
     let request: TargetRequest =
         serde_json::from_str(input).map_err(|error| format!("request: {error}"))?;
@@ -189,13 +196,22 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         disable_optimizations: true,
         ..Default::default()
     };
-    let forward = flatppl_determinizer::determinize_with_options(
+    let mut forward = flatppl_determinizer::determinize_with_options(
         &forward,
         &flatppl_infer::ModuleBundle::new(),
         Some(&roots),
         &lowering,
     )
     .map_err(|error| fail(error.reason))?;
+    let fixed_design_check = request
+        .check_fixed_design
+        .then(|| flatppl_determinizer::browser_gaussian_regression(&mut forward))
+        .flatten()
+        .map(|mut check| {
+            derivatives::register_data(&check, &query_path, &data_keys, &mut query.resolutions);
+            sort_bindings(&mut check);
+            flatppl_syntax::print(&check)
+        });
     let mut seen = HashSet::new();
     let mut has_sample = false;
     for (_, binding) in forward.bindings() {
@@ -289,6 +305,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         sources: BTreeMap::new(),
         resolutions: query.resolutions,
         dimension,
+        fixed_design_check,
         input: "q",
         outputs: Outputs {
             value: "value",

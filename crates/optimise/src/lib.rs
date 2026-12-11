@@ -24,7 +24,7 @@ pub use demand::{ScanOutputDemand, scan_output_demand, scan_output_demand_with_r
 use flatppl_core::{Module, Symbol};
 pub use matrix_projection::{
     MatrixProjection, MatrixProjectionFact, plan_matrix_projection,
-    plan_matrix_projection_with_rules,
+    plan_matrix_projection_with_rules, plan_selected_product,
 };
 pub use ordered_scan::{
     ordered_scan_width, ordered_scan_width_with_rules, plan_ordered_scan_index,
