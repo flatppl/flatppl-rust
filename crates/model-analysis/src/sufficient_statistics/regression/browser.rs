@@ -164,13 +164,23 @@ pub(super) fn score(
             .map(|t| t.coefficient)
             .chain([num(-1.0)]),
     );
-    let residual = map("divide", [op("mul", [r, coefficients]), Expr::Node(sigma)]);
+    // Each compressed coordinate is an orthogonal projection. Work at the
+    // per-row RMS scale so the triangular product cannot grow by sqrt(count)
+    // before division by a large noise scale.
+    let rms = setup(m, map("divide", [r, num((count as f64).sqrt())]));
+    let residual = map(
+        "divide",
+        [op("mul", [rms, coefficients]), Expr::Node(sigma)],
+    );
     let normalizer = normal_at_zero(m, sigma, factor.written);
     let score = op(
         "sub",
         [
             op("mul", [num(count as f64), normalizer]),
-            op("mul", [num(0.5), dot(residual.clone(), residual)]),
+            op(
+                "mul",
+                [num(0.5 * count as f64), dot(residual.clone(), residual)],
+            ),
         ],
     );
     Some(
