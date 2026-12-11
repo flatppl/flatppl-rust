@@ -519,8 +519,12 @@ impl Scan {
         let tick = callbacks::callback_input(m, "ad_scan_reverse_index", &mut inputs);
         let context = callbacks::callback_input(m, "ad_scan_reverse_context", &mut inputs);
 
-        let tape = self.carried(m, primal_scan);
-        let bars = self.carried(m, bar);
+        let tape = self.history(m, primal_scan);
+        let bars = self.history(m, bar);
+        let times = match &self.element {
+            Type::Record(columns) => history_columns(m, self.sequence, columns, None),
+            _ => self.sequence,
+        };
         let mut context_fields = Vec::new();
         if !self.parameters.is_empty() {
             let parameters = named(m, &symbols.parameters, &self.parameters);
@@ -529,7 +533,7 @@ impl Scan {
         context_fields.extend([
             (symbols.tape, tape),
             (symbols.initial, initial),
-            (symbols.times, self.sequence),
+            (symbols.times, times),
             (symbols.bar, bars),
         ]);
         let context_value = build_record(m, &context_fields);
@@ -559,7 +563,10 @@ impl Scan {
             incoming_leaves.push(graph::call(m, BuiltinId::Add, &[accumulated, cell]));
         }
         let state = self.assemble(m, &previous_leaves);
-        let time = at(m, context_times, tick);
+        let time = match &self.element {
+            Type::Record(columns) => history_columns(m, context_times, columns, Some(tick)),
+            _ => at(m, context_times, tick),
+        };
         let args = match context_params {
             Some(params) => fields(m, params, &symbols.parameters),
             None => Vec::new(),
@@ -725,7 +732,17 @@ impl Scan {
         }
     }
 
-    /// A state, history or cotangent as the derivative scans carry it: a tuple becomes
+    /// A record state's scan history is a table. Only its numeric columns
+    /// belong inside the record passed to the reverse step.
+    fn history(&self, module: &mut Module, value: NodeId) -> NodeId {
+        if let State::Record(columns) = &self.state {
+            history_columns(module, value, columns, None)
+        } else {
+            self.carried(module, value)
+        }
+    }
+
+    /// A state or cotangent as the derivative scans carry it: a tuple becomes
     /// a record of its items.
     fn carried(&self, module: &mut Module, value: NodeId) -> NodeId {
         let State::Tuple(items) = &self.state else {
@@ -1120,6 +1137,28 @@ fn fields(module: &mut Module, record: NodeId, names: &[Symbol]) -> Vec<NodeId> 
 fn field(module: &mut Module, record: NodeId, name: Symbol) -> NodeId {
     let key = module.alloc(Node::Lit(Scalar::Str(module.resolve(name).into())));
     at(module, record, key)
+}
+
+/// Store a table's numeric columns in a record, or read one row of that record.
+/// A nested table contributes a nested record in both directions (§03).
+fn history_columns(
+    module: &mut Module,
+    history: NodeId,
+    columns: &[(Symbol, Type)],
+    row: Option<NodeId>,
+) -> NodeId {
+    let fields = columns
+        .iter()
+        .map(|(name, cell)| {
+            let column = field(module, history, *name);
+            let value = match cell {
+                Type::Record(inner) => history_columns(module, column, inner, row),
+                _ => row.map_or(column, |i| at(module, column, i)),
+            };
+            (*name, value)
+        })
+        .collect::<Vec<_>>();
+    build_record(module, &fields)
 }
 
 fn at(module: &mut Module, container: NodeId, selector: NodeId) -> NodeId {
