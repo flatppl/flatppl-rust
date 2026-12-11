@@ -32,6 +32,10 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("ordered_scan.egg", include_str!("rules/ordered_scan.egg")),
     ("portable.egg", include_str!("rules/portable.egg")),
     ("scan_demand.egg", include_str!("rules/scan_demand.egg")),
+    (
+        "selected_product.egg",
+        include_str!("rules/selected_product.egg"),
+    ),
     ("schema.egg", include_str!("rules/schema.egg")),
     ("sharing.egg", include_str!("rules/sharing.egg")),
     (

@@ -191,6 +191,17 @@ impl Emitter<'_> {
         let Some((ctor, fields, observed)) = self.per_cell_density(call.args.as_ref()) else {
             return Ok(None);
         };
+        if let [(name, rows)] = fields.as_slice()
+            && name == "p"
+            && matches!(ctor.as_str(), "Categorical" | "Categorical0")
+        {
+            return self.selected_categorical(
+                arg,
+                *rows,
+                observed,
+                i64::from(ctor == "Categorical"),
+            );
+        }
         if ctor == "Bernoulli"
             && let [(name, probability)] = fields.as_slice()
             && name == "p"

@@ -76,6 +76,8 @@ mod matrix_eigen;
 mod matrix_exp;
 #[path = "matrix_projection.rs"]
 mod matrix_projection;
+#[path = "selected_product.rs"]
+mod selected_product;
 
 #[path = "matrix_svd.rs"]
 mod matrix_svd;
@@ -5457,6 +5459,9 @@ impl<'m> Emitter<'m> {
         id: NodeId,
         args: &[NodeId],
     ) -> Result<Value, EmitError> {
+        if let Some(value) = self.selected_reads(id, args)? {
+            return Ok(value);
+        }
         if let Some(value) = self.lower_companion_history(args) {
             return value;
         }
