@@ -21,6 +21,7 @@ use crate::RealPrecision;
 pub(crate) mod categorical;
 mod circular;
 mod correlation;
+mod events;
 mod grouped;
 mod grouped_counts;
 mod grouped_moments;
@@ -909,6 +910,9 @@ impl Reducer {
         }
         if let Some(result) = self.reduce_moments(m, id) {
             self.rule = Some(("scalar moments", None));
+            return Some(result);
+        }
+        if let Some(result) = events::reduce(self, m, id) {
             return Some(result);
         }
         let factor = per_cell(m, id, &self.boundary)?;
