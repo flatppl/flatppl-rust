@@ -42,7 +42,7 @@ pub use flatppl_model_analysis::{
     IncrementalScorePlan, IncrementalTerm, InputArray, InputCell, InputPath, ModelAnalysis,
     NormalCoordinate, NormalCoordinateQueries, NormalCoordinatesQueries, OutputTerm,
     PreparationOptions, PreparedLikelihood, RealPrecision, ReductionDecision, ReductionOutcome,
-    ReductionReport, browser_gaussian_regression, prepare_fixed_likelihood,
+    ReductionReport, browser_gaussian_regression, browser_poisson_rates, prepare_fixed_likelihood,
     prepare_fixed_likelihood_for_precision, sufficient_statistics,
     sufficient_statistics_for_target, sufficient_statistics_with_report,
 };
