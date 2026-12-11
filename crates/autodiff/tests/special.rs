@@ -80,6 +80,32 @@ outputs = logdensityof(reg.NormalGLM.(x, alpha, beta, sigma), y)
 }
 
 #[test]
+fn native_regression_pullbacks_share_the_row_slope() {
+    let module = lower(
+        r#"
+reg = standard_module("regression", "0.1")
+X = rowstack([[1.0, 0.5], [2.0, 1.0], [3.0, 1.5]])
+alpha = elementof(reals)
+beta = elementof(cartpow(reals, 2))
+inputs = (alpha, beta)
+outputs = logdensityof(reg.BernoulliLogitGLM(X, alpha, beta), [true, false, false])
+"#,
+    );
+    let derivative = gradient(&module, &["alpha", "beta"]).unwrap();
+    let outputs = derivative.symbol("outputs").unwrap();
+    let lowered = flatppl_determinizer::determinize_with_roots(
+        &derivative,
+        &ModuleBundle::new(),
+        Some(&[outputs]),
+    )
+    .unwrap();
+    let printed = flatppl_syntax::print(&lowered);
+    assert_eq!(printed.matches("invlogit.(").count(), 2, "{printed}");
+    let reparsed = lower(&printed);
+    flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+}
+
+#[test]
 fn bessel_projections_remain_differentiable_after_complex_arithmetic() {
     let module = lower(
         r#"

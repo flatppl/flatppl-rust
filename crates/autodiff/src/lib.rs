@@ -568,6 +568,20 @@ fn reverse_values(
         let integral = scope
             .map(|scope| Ok::<_, Error>((scope, scope.integrand_adjoints(emitter, rules, mode)?)))
             .transpose()?;
+        // The GLM argument templates use the same predictor and row slopes.
+        // Scope their memo to this step unless the request already shares one.
+        let share_glm = emitter.numeric_terms.is_none()
+            && step.op.ends_with(" GLM log density")
+            && step
+                .targets
+                .iter()
+                .filter(|target| target.is_some_and(|key| plan.activity[&key]))
+                .take(2)
+                .count()
+                == 2;
+        if share_glm {
+            emitter.numeric_terms = Some(HashMap::new());
+        }
         for (slot, target) in step.targets.iter().enumerate() {
             let Some(target) = target.filter(|key| plan.activity[key]) else {
                 continue;
@@ -598,6 +612,9 @@ fn reverse_values(
                 .entry(target)
                 .or_default()
                 .push(record::Cotangent::Whole(contribution));
+        }
+        if share_glm {
+            emitter.numeric_terms = None;
         }
     }
     Ok(contributions)
