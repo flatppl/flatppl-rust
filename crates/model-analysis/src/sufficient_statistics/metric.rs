@@ -14,9 +14,9 @@ mod priors;
 use priors::PriorMap;
 
 pub struct GaussianProjection {
-    /// Log likelihood plus the standard normal log density, and the original point.
+    /// Log score and the original point.
     pub target: Module,
-    /// Map a flat model point to independent standard normal coordinates.
+    /// Map a flat model point to the query coordinates.
     pub inverse: Module,
     /// Likelihood parameters, with fixed multivariate covariances whitened.
     pub response: Module,
@@ -939,6 +939,127 @@ pub fn geometric_projection(
     projection(m, roots, likelihood, prior, dimension, true)
 }
 
+/// Select conditional Gaussian coordinates of a factorized prior. Parameters
+/// of any prior factor stay outside the field, even when Gaussian themselves.
+/// Indices refer to the zero-based, flat model layout used by the host.
+pub fn gaussian_blocks(m: &Module, prior: NodeId) -> Vec<u32> {
+    let Some(q) = m.symbol("q") else {
+        return Vec::new();
+    };
+    let mut latent = std::collections::BTreeSet::new();
+    let mut pending = Vec::new();
+    for term in terms(m, prior) {
+        if let Some(f) = factor(m, term)
+            && matches!(m.resolve(f.constructor), "Normal" | "MvNormal")
+            && let Some(b) = block(m, q, graph::resolve_ref(m, f.observed).0)
+        {
+            latent.extend(b.start..b.start + b.size);
+            pending.extend(f.parameters.into_iter().map(|(_, id)| id));
+        } else {
+            pending.push(term);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if graph::is_input_ref(m, node, q) {
+            return Vec::new();
+        }
+        if let Some(b) = block(m, q, node) {
+            for i in b.start..b.start + b.size {
+                latent.remove(&i);
+            }
+        } else if let (rhs, Some(_)) = graph::resolve_ref_one(m, node) {
+            pending.push(rhs);
+        } else {
+            pending.extend(m.node(node).children());
+        }
+    }
+    latent.into_iter().map(|i| (i - 1) as u32).collect()
+}
+
+/// Project just the likelihood for Fisher scoring in the optimizer's
+/// coordinates. The score and response act on the same input vector.
+pub fn likelihood_projection(
+    mut m: Module,
+    roots: [Symbol; 3],
+    likelihood: NodeId,
+) -> Result<GaussianProjection, String> {
+    let input = m.binding(m.binding_by_name(roots[0]).unwrap()).rhs;
+    let (response, weights, count, _) = observations(&mut m, likelihood, false)?;
+    Ok(GaussianProjection {
+        inverse: project(&m, input, &roots[..2]),
+        nb2_dispersions: count,
+        local_geometry: false,
+        response: project(&m, response, &roots[..2]),
+        weights: project(&m, weights, &roots[..2]),
+        target: project(&m, likelihood, &roots),
+    })
+}
+
+fn observations(
+    m: &mut Module,
+    likelihood: NodeId,
+    geometric: bool,
+) -> Result<(NodeId, NodeId, usize, bool), String> {
+    let mut response = Vec::new();
+    let mut weights = Vec::new();
+    let mut dispersion = Dispersion::default();
+    for term in terms(m, likelihood) {
+        if let Some((p, n)) = category_probabilities(m, term)
+            .map(|p| (p, 1.))
+            .or_else(|| mixtures::probabilities(m, term))
+        {
+            if geometric {
+                weights.push(op("ones", [op("sizeof", [p.clone()])]));
+                response.push(map("mul", [num(2. * n.sqrt()), probability_root(p)]));
+            } else {
+                weights.push(count_weight(num(n), p.clone()));
+                response.push(p);
+            }
+            continue;
+        }
+        if let Some(parts) = student_information(m, term) {
+            dispersion.local |= geometric;
+            for (r, w) in parts {
+                response.push(op("vector", [r]));
+                weights.push(op("vector", [w]));
+            }
+            continue;
+        }
+        let f = factor(m, term)
+            .ok_or("Fisher needs independent observed factors. Cannot separate this likelihood.")?;
+        let terms = information(m, &f, &mut dispersion, geometric).ok_or_else(|| {
+            format!(
+                "Fisher information is unavailable for this {} likelihood.",
+                m.resolve(f.constructor)
+            )
+        })?;
+        for (r, w) in terms {
+            response.push(r);
+            weights.push(w);
+        }
+    }
+    // Keep each observation's dispersion response even for a common shape.
+    // The host computes its expected information once per metric, outside AD.
+    response.extend(dispersion.shapes.iter().cloned());
+    weights.extend(dispersion.means);
+    weights.extend(dispersion.shapes);
+    if response.is_empty() {
+        return Err("Fisher needs a parameter-dependent likelihood.".into());
+    }
+    let response = materialize(m, cat(response));
+    let weights = materialize(m, cat(weights));
+    Ok((
+        response,
+        weights,
+        dispersion.count,
+        geometric && (dispersion.local || dispersion.count > 0),
+    ))
+}
+
 fn projection(
     mut m: Module,
     roots: [Symbol; 3],
@@ -993,54 +1114,7 @@ fn projection(
     }
     let inverse = materialize(&mut m, cat(inverse));
     let inverse = project(&m, inverse, &roots[..2]);
-    let mut response = Vec::new();
-    let mut weights = Vec::new();
-    let mut dispersion = Dispersion::default();
-    for term in terms(&m, likelihood) {
-        if let Some((p, n)) = category_probabilities(&mut m, term)
-            .map(|p| (p, 1.))
-            .or_else(|| mixtures::probabilities(&mut m, term))
-        {
-            if geometric {
-                weights.push(op("ones", [op("sizeof", [p.clone()])]));
-                response.push(map("mul", [num(2. * n.sqrt()), probability_root(p)]));
-            } else {
-                weights.push(count_weight(num(n), p.clone()));
-                response.push(p);
-            }
-            continue;
-        }
-        if let Some(parts) = student_information(&mut m, term) {
-            dispersion.local |= geometric;
-            for (r, w) in parts {
-                response.push(op("vector", [r]));
-                weights.push(op("vector", [w]));
-            }
-            continue;
-        }
-        let f = factor(&m, term)
-            .ok_or("Fisher needs independent observed factors. Cannot separate this likelihood.")?;
-        let terms = information(&m, &f, &mut dispersion, geometric).ok_or_else(|| {
-            format!(
-                "Fisher information is unavailable for this {} likelihood.",
-                m.resolve(f.constructor)
-            )
-        })?;
-        for (r, w) in terms {
-            response.push(r);
-            weights.push(w);
-        }
-    }
-    // Keep each observation's dispersion response even for a common shape.
-    // The host computes its expected information once per metric, outside AD.
-    response.extend(dispersion.shapes.iter().cloned());
-    weights.extend(dispersion.means);
-    weights.extend(dispersion.shapes);
-    if response.is_empty() {
-        return Err("Fisher needs a parameter-dependent likelihood.".into());
-    }
-    let response = materialize(&mut m, cat(response));
-    let weights = materialize(&mut m, cat(weights));
+    let (response, weights, count, local_geometry) = observations(&mut m, likelihood, geometric)?;
     let mut memo = HashMap::new();
     let mut rewrite =
         |m: &mut Module, id| substitute(m, id, q, &replacements, &mut memo).ok_or_else(layout);
@@ -1102,8 +1176,8 @@ fn projection(
     );
     Ok(GaussianProjection {
         inverse,
-        nb2_dispersions: dispersion.count,
-        local_geometry: geometric && (dispersion.local || dispersion.count > 0),
+        nb2_dispersions: count,
+        local_geometry,
         response: project(&m, response, &roots[..2]),
         weights: project(&m, weights, &roots[..2]),
         target: project(&m, score, &roots),
