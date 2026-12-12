@@ -121,6 +121,38 @@ fn fit_map_identifies_conditional_gaussian_coordinates() {
 }
 
 #[test]
+fn fit_zero_sum_field_keeps_the_scale_in_model_coordinates() {
+    let source = "n = sum([1, 2])\n\
+                  scale ~ Exponential(1.0)\n\
+                  b ~ tilt(iid(Normal(0.0, scale), n), Lebesgue(zerosum(n)))\n\
+                  obs ~ Normal.(b, 1.0)\n\
+                  L = likelihoodof(kernelof(obs, b, scale), [1.0, -1.0, 0.0])\n\
+                  P = bayesupdate(L, lawof((b = b, scale = scale)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"map"}));
+    assert_eq!(target["dimension"], 3);
+    assert_eq!(target["gaussianBlocks"], json!([0, 1]));
+    assert!(target.get("charted").is_none());
+    assert_true(
+        &target,
+        "[0.5,-0.25,2.0]",
+        "abs(m.outputs.point.b[3]+0.25)+abs(m.outputs.point.scale-2.0)\
+        +sum(abs.(u.outputs .- [0.5,-0.25,2.0]))\
+        +sum(abs.(m.outputs.grad .- [0.0625,-1.0,-1.953125]))<1e-12",
+    );
+}
+
+#[test]
+fn fit_zero_sum_normals_exclude_their_mean_parameter() {
+    let source = "a ~ Normal(0.0, 1.0)\n\
+                  b ~ tilt(Normal.([a, 0.0], [1.0, 2.0]), Lebesgue(zerosum(2)))\n\
+                  y ~ Normal.(b, 1.0)\n\
+                  L = likelihoodof(kernelof(y, a, b), [1.0, -1.0])\n\
+                  P = bayesupdate(L, lawof((a = a, b = b)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"map"}));
+    assert_eq!(target["gaussianBlocks"], json!([1]));
+}
+
+#[test]
 fn fit_raw_nested_coordinates_include_interval_endpoints() {
     let source = "P=Lebesgue(cartprod(params=cartprod(s=posreals,f=cartpow(interval(-1,1),[2,2])),p=unitinterval))";
     let target = prepare_request(json!({"source":source,"target":"P","fit":"map"}));

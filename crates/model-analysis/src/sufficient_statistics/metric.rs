@@ -939,6 +939,56 @@ pub fn geometric_projection(
     projection(m, roots, likelihood, prior, dimension, true)
 }
 
+// The determinizer lowers a Normal tilted onto zerosum(n) to a support
+// check and a squared residual. Only the n-1 free entries form the field.
+fn zero_sum_normal(
+    m: &Module,
+    q: Symbol,
+    term: NodeId,
+    pending: &mut Vec<NodeId>,
+) -> Option<Block> {
+    fn args<const N: usize>(m: &Module, id: NodeId, name: &str) -> Option<[NodeId; N]> {
+        call(m, graph::resolve_ref(m, id).0, name)?
+            .args
+            .as_ref()
+            .try_into()
+            .ok()
+    }
+    let mapped = |id, name: &str| {
+        let [head, a, b] = args(m, id, "broadcast")?;
+        matches!(m.node(head), Node::Const(op) if m.resolve(*op) == name).then_some((a, b))
+    };
+    let [support, density, _] = args(m, term, "ifelse")?;
+    let [point, set] = args(m, support, "in")?;
+    // The tilt lowering has already checked the size, which may be an expression.
+    let [_] = args(m, set, "zerosum")?;
+    let [free, last] = args(m, point, "cat")?;
+    let field = block(m, q, graph::resolve_ref(m, free).0)?;
+    let [tail] = args(m, last, "vector")?;
+    let [sum] = args(m, tail, "neg")?;
+    let [entries] = args(m, sum, "sum")?;
+    if !m.structural_eq(entries, free) {
+        return None;
+    }
+    let [offset, penalty] = args(m, density, "sub")?;
+    let [half, total] = args(m, penalty, "mul")?;
+    let [square] = args(m, total, "sum")?;
+    let (a, b) = mapped(square, "mul")?;
+    if !matches!(m.node(half), Node::Lit(Scalar::Real(0.5))) || !m.structural_eq(a, b) {
+        return None;
+    }
+    let (residual, scale) = mapped(a, "divide")?;
+    if !m.structural_eq(residual, point) {
+        let (x, mean) = mapped(residual, "sub")?;
+        if !m.structural_eq(x, point) {
+            return None;
+        }
+        pending.push(mean);
+    }
+    pending.extend([offset, scale, set]);
+    Some(field)
+}
+
 /// Select conditional Gaussian coordinates of a factorized prior. Parameters
 /// of any prior factor stay outside the field, even when Gaussian themselves.
 /// Indices refer to the zero-based, flat model layout used by the host.
@@ -955,6 +1005,8 @@ pub fn gaussian_blocks(m: &Module, prior: NodeId) -> Vec<u32> {
         {
             latent.extend(b.start..b.start + b.size);
             pending.extend(f.parameters.into_iter().map(|(_, id)| id));
+        } else if let Some(b) = zero_sum_normal(m, q, term, &mut pending) {
+            latent.extend(b.start..b.start + b.size);
         } else {
             pending.push(term);
         }
