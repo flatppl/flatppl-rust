@@ -36,10 +36,10 @@ pub use normal_coordinates::{
 };
 
 pub use sufficient_statistics::{
-    GroupPartition, IidNormalPlan, PreparationError, PreparationOptions, PreparedLikelihood,
-    ReductionDecision, ReductionOutcome, ReductionReport, browser_gaussian_regression,
-    browser_poisson_rates, plan_iid_normal, prepare_fixed_likelihood,
-    prepare_fixed_likelihood_for_precision, prepare_likelihood, prepare_likelihood_with_options,
-    prepare_likelihood_with_report, sufficient_statistics, sufficient_statistics_for_target,
-    sufficient_statistics_with_report,
+    GaussianProjection, GroupPartition, IidNormalPlan, PreparationError, PreparationOptions,
+    PreparedLikelihood, ReductionDecision, ReductionOutcome, ReductionReport,
+    browser_gaussian_regression, browser_poisson_rates, gaussian_projection, plan_iid_normal,
+    prepare_fixed_likelihood, prepare_fixed_likelihood_for_precision, prepare_likelihood,
+    prepare_likelihood_with_options, prepare_likelihood_with_report, sufficient_statistics,
+    sufficient_statistics_for_target, sufficient_statistics_with_report,
 };
