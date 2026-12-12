@@ -611,19 +611,12 @@ fn information(
             "Normal" | "LogNormal" | "NormalGLM" if !fixed(par("sigma")?) => {
                 let s = v("sigma")?;
                 let log_s = map("log", [s.clone()]);
-                if law != "NormalGLM" && fixed(par("mu")?) {
-                    coordinate(map("mul", [num(std::f64::consts::SQRT_2), log_s]))?;
-                } else {
-                    // Frank et al. (2021), Appendix A, Eq. A5. The pullback
-                    // equals Fisher in expectation over the observation.
-                    let y = if law == "LogNormal" {
-                        map("log", [observed.clone()])
-                    } else {
-                        observed.clone()
-                    };
+                // Freeze the location weight at the center. In (mu, log sigma)
+                // the expected information is diagonal with entries 1/sigma² and 2.
+                coordinate(map("mul", [num(std::f64::consts::SQRT_2), log_s]))?;
+                if law == "NormalGLM" || !fixed(par("mu")?) {
                     let mu = if law == "NormalGLM" { eta()? } else { v("mu")? };
-                    coordinate(map("divide", [map("sub", [y, mu]), s]))?;
-                    coordinate(log_s)?;
+                    terms.push((expand(mu)?, expand(one(s))?));
                     dispersion.local = true;
                 }
             }
@@ -730,7 +723,8 @@ fn information(
         }
         "NegativeBinomial2" => {
             // mu and psi are orthogonal. The mean information is 1/Var(Y).
-            let mu = Expr::Node(par("mu")?);
+            let mean = par("mu")?;
+            let mu = Expr::Node(mean);
             let psi = par("psi")?;
             let variance = map(
                 "mul",
@@ -742,7 +736,21 @@ fn information(
                     ),
                 ],
             );
-            push(mu.clone(), count_weight(num(1.), variance))?;
+            if geometric && !fixed(mean) {
+                // In the overdispersed regime the Fisher length grows with
+                // log(mu). Use log1p to include zero, with the chain rule
+                // restoring the mean information at the expansion point.
+                let weight = map(
+                    "mul",
+                    [
+                        map("add", [num(1.), mu.clone()]),
+                        count_weight(num(1.), variance),
+                    ],
+                );
+                push(map("log1p", [mu.clone()]), weight)?;
+            } else {
+                push(mu.clone(), count_weight(num(1.), variance))?;
+            }
             if !fixed(psi) {
                 dispersion.means.push(expand(mu)?);
                 dispersion.shapes.push(expand(Expr::Node(psi))?);

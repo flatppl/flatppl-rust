@@ -34,10 +34,13 @@ fn assert_true(target: &Value, point: &str, predicate: &str) {
         source.push_str(&format!(
             "z=load_module(\"metric_inverse\",q=u.outputs)\nw=load_module(\"metric_weights\",q={point})\n"
         ));
-        for (key, direction) in [("jvp", 2.0), ("vjp", 3.0)] {
+        for (key, direction) in [
+            ("jvp", "[2.0]"),
+            ("vjp", "fill(3.0,lengthof(jvp_product.outputs))"),
+        ] {
             let name = metric[key]["direction"].as_str().unwrap();
             source.push_str(&format!(
-                "{key}_product=load_module(\"metric_{key}\",q={point},{name}=[{direction:.1}])\n"
+                "{key}_product=load_module(\"metric_{key}\",q={point},{name}={direction})\n"
             ));
         }
     }
@@ -98,6 +101,28 @@ fn poisson_geometry_returns_finite_displacements_and_matching_products() {
         "[0.0]",
         "sum(abs.([c.outputs[1]-2.0,w.outputs[1]-1.0,jvp_product.outputs[1]-2.0,vjp_product.outputs[1]-3.0]))<1e-10",
     );
+}
+
+#[test]
+fn geometric_coordinates_keep_the_local_fisher_weights() {
+    // At x=0 both the mean and the scale or shape equal one.
+    for (law, predicate) in [
+        (
+            "Normal(exp(x),exp(x))",
+            "abs(c.outputs[1])+abs(c.outputs[2]-1.0)+abs(jvp_product.outputs[1]-2.0*sqrt(2.0))+abs(vjp_product.outputs[1]-3.0*(1.0+sqrt(2.0)))<1e-10",
+        ),
+        (
+            "NegativeBinomial2(exp(x),exp(x))",
+            "abs(c.outputs[1]-log(2.0))+abs(w.outputs[1]-sqrt(2.0))+abs(jvp_product.outputs[1]-1.0)+abs(vjp_product.outputs[1]-4.5)<1e-10",
+        ),
+    ] {
+        let source = format!(
+            "x~Normal(0.0,1.0)\ny~{law}\nP=bayesupdate(likelihoodof(kernelof(y,x),3),lawof((x=x)))"
+        );
+        let target =
+            prepare_request(json!({"source":source,"target":"P","fisher":true,"geometric":true}));
+        assert_true(&target, "[0.0]", predicate);
+    }
 }
 
 #[test]
