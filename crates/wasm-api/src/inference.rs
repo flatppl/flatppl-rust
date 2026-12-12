@@ -69,6 +69,8 @@ struct PoissonFisher {
 
 #[derive(Serialize)]
 struct Fisher {
+    #[serde(rename = "nb2Dispersions")]
+    nb2_dispersions: usize,
     inverse: Companion,
     weights: Companion,
     jvp: Companion,
@@ -169,7 +171,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         .ok_or_else(|| fail("the free coordinate layout is unresolved".into()))?;
     let mut dimension = 0;
     let unpack = unpack(&free, free_ty, "q", &mut dimension).map_err(fail)?;
-    let pack = pack(&free, free_ty, "__free").map_err(fail)?;
+    let pack = pack(&free, free_ty, "__free", request.fisher.then_some(&domain)).map_err(fail)?;
 
     let alias = fresh(&mut model, "flatpplInferenceTarget");
     let target_ref = model.alloc(Node::Ref(Ref {
@@ -304,6 +306,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
             companion(module, name, Some(direction))
         };
         Some(Fisher {
+            nb2_dispersions: projection.nb2_dispersions,
             jvp: product(
                 "__fisher_jvp",
                 flatppl_autodiff::jvp(&projection.response, &["q"]),
@@ -799,18 +802,37 @@ fn unpack(module: &Module, ty: &Type, input: &str, offset: &mut u32) -> Result<S
     }
 }
 
-fn pack(module: &Module, ty: &Type, input: &str) -> Result<String, String> {
+fn pack(
+    module: &Module,
+    ty: &Type,
+    input: &str,
+    physical: Option<&Domain>,
+) -> Result<String, String> {
     match ty {
         Type::Scalar(ScalarType::Real) => Ok(format!("[{input}]")),
         Type::Record(fields) => Ok(concatenate(
             fields
                 .iter()
-                .map(|(name, ty)| pack(module, ty, &format!("({input}).{}", module.resolve(*name))))
+                .map(|(name, ty)| {
+                    let name = module.resolve(*name);
+                    let field = match physical {
+                        Some(Domain::Record { fields }) => {
+                            fields.iter().find(|f| f.name == name).map(|f| &f.set)
+                        }
+                        _ => None,
+                    };
+                    pack(module, ty, &format!("({input}).{name}"), field)
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         )),
         Type::Array { elem, shape: dims } => {
             let dims = shape(dims)?;
             if dims.len() == 1 && matches!(elem.as_ref(), Type::Scalar(ScalarType::Real)) {
+                // A raw simplex point has one more entry than its free coordinates.
+                if matches!(physical, Some(Domain::StdSimplex { .. })) {
+                    let indices = vector((1..=dims[0]).map(|i| i.to_string()));
+                    return Ok(format!("({input})[{indices}]"));
+                }
                 return Ok(input.into());
             }
             let mut indices = vec![Vec::new()];
@@ -829,7 +851,14 @@ fn pack(module: &Module, ty: &Type, input: &str) -> Result<String, String> {
             Ok(concatenate(
                 indices
                     .into_iter()
-                    .map(|indices| pack(module, elem, &format!("({input})[{}]", indices.join(","))))
+                    .map(|indices| {
+                        pack(
+                            module,
+                            elem,
+                            &format!("({input})[{}]", indices.join(",")),
+                            None,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?,
             ))
         }
@@ -844,6 +873,7 @@ fn pack(module: &Module, ty: &Type, input: &str) -> Result<String, String> {
                             shape: Box::new([*nrows]),
                         },
                         &format!("({input}).{}", module.resolve(*name)),
+                        None,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?,

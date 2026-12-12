@@ -8,6 +8,8 @@ use flatppl_core::{
 };
 use std::collections::{BTreeMap, HashMap};
 
+mod priors;
+
 pub struct GaussianProjection {
     /// Log likelihood plus the standard normal log density, and the original point.
     pub target: Module,
@@ -15,8 +17,11 @@ pub struct GaussianProjection {
     pub inverse: Module,
     /// Likelihood parameters, with fixed multivariate covariances whitened.
     pub response: Module,
-    /// Diagonal of the square root of the expected information in response space.
+    /// Diagonal of the square root of the expected information, followed
+    /// by the means and dispersions needed for the non-elementary terms.
     pub weights: Module,
+    /// Number of NegativeBinomial2 dispersion coordinates at the end of the response.
+    pub nb2_dispersions: usize,
 }
 
 fn factor(m: &Module, term: NodeId) -> Option<Factor> {
@@ -40,7 +45,7 @@ fn factor(m: &Module, term: NodeId) -> Option<Factor> {
     })
 }
 
-fn factors(m: &Module, term: NodeId, part: &str) -> Result<Vec<Factor>, String> {
+fn terms(m: &Module, term: NodeId) -> Vec<NodeId> {
     let mut pending = vec![term];
     let mut result = Vec::new();
     while let Some(node) = pending.pop() {
@@ -48,12 +53,10 @@ fn factors(m: &Module, term: NodeId, part: &str) -> Result<Vec<Factor>, String> 
         if let Some(sum) = call(m, term, "add") {
             pending.extend(sum.args.iter().rev());
         } else {
-            result.push(factor(m, term).ok_or_else(|| format!(
-                "Fisher needs independent observed factors and explicit continuous priors. Cannot separate this {part}."
-            ))?);
+            result.push(term);
         }
     }
-    Ok(result)
+    result
 }
 
 fn parameter(m: &Module, f: &Factor, name: &str) -> Option<NodeId> {
@@ -151,7 +154,20 @@ fn substitute(
     Some(result)
 }
 
-fn transport(m: &mut Module, f: &Factor, scalar: bool, inverse: bool) -> Option<Expr> {
+fn transport(
+    m: &mut Module,
+    f: &Factor,
+    block: Block,
+    support: Option<NodeId>,
+    inverse: bool,
+) -> Option<Expr> {
+    let scalar = block.scalar;
+    if let Some(support) = support {
+        return priors::truncated(m, f, support, inverse);
+    }
+    if !scalar && m.resolve(f.constructor) == "Dirichlet" {
+        return priors::simplex(m, f, block.size, inverse);
+    }
     let par = |name| parameter(m, f, name).map(Expr::Node);
     let x = Expr::Node(f.observed);
     let unary = |name, x| {
@@ -221,8 +237,13 @@ fn transport(m: &mut Module, f: &Factor, scalar: bool, inverse: bool) -> Option<
                 binary("divide", unary("neg", tail), rate)
             }
         }
-        "Uniform" if scalar => {
-            let support = graph::resolve_ref(m, parameter(m, f, "support")?).0;
+        "Uniform" => {
+            let mut support = graph::resolve_ref(m, parameter(m, f, "support")?).0;
+            // iid broadcasts one interval over all entries of a vector.
+            if !scalar && let Some(v) = call(m, support, "vector") {
+                let [set] = *v.args else { return None };
+                support = graph::resolve_ref(m, set).0;
+            }
             if matches!(m.node(support),Node::Const(name) if m.resolve(*name)=="unitinterval") {
                 return Some(unary(if inverse { "probit" } else { "invprobit" }, x));
             }
@@ -232,9 +253,9 @@ fn transport(m: &mut Module, f: &Factor, scalar: bool, inverse: bool) -> Option<
             let lo = Expr::Node(lo);
             let width = op("sub", [Expr::Node(hi), lo.clone()]);
             if inverse {
-                op("probit", [op("divide", [op("sub", [x, lo]), width])])
+                unary("probit", binary("divide", binary("sub", x, lo), width))
             } else {
-                op("add", [lo, op("mul", [width, op("invprobit", [x])])])
+                binary("add", lo, binary("mul", width, unary("invprobit", x)))
             }
         }
         "Beta" | "Cauchy" | "Logistic" | "Gamma" if scalar => {
@@ -280,7 +301,7 @@ fn transport(m: &mut Module, f: &Factor, scalar: bool, inverse: bool) -> Option<
 
 // For independent observations F is block diagonal. In Normal (mu,sigma)
 // coordinates the two scores are orthogonal with information 1/s² and 2/s².
-fn information(m: &Module, f: &Factor) -> Option<Vec<(Expr, Expr)>> {
+fn information(m: &Module, f: &Factor, dispersion: &mut Dispersion) -> Option<Vec<(Expr, Expr)>> {
     if m.phase_of(f.observed) != Some(Phase::Fixed) {
         return None;
     }
@@ -314,19 +335,19 @@ fn information(m: &Module, f: &Factor) -> Option<Vec<(Expr, Expr)>> {
             ],
         )
     };
+    let expand = |v: Expr| match m.type_of(f.observed)? {
+        Type::Scalar(_) => Some(op("vector", [v])),
+        Type::Array { shape, .. } if !shape.contains(&Dim::Dynamic) => {
+            let cells = map("add", [v, op("zeros", [op("sizeof", [observed.clone()])])]);
+            flatten(cells, shape)
+        }
+        _ => None,
+    };
     let mut terms = Vec::new();
     let mut push = |value: Expr, weight: Expr| -> Option<()> {
         if matches!(&value,Expr::Node(id) if fixed(*id)) {
             return Some(());
         }
-        let expand = |v: Expr| match m.type_of(f.observed)? {
-            Type::Scalar(_) => Some(op("vector", [v])),
-            Type::Array { shape, .. } if !shape.contains(&Dim::Dynamic) => {
-                let cells = map("add", [v, op("zeros", [op("sizeof", [observed.clone()])])]);
-                flatten(cells, shape)
-            }
-            _ => None,
-        };
         terms.push((expand(value)?, expand(weight)?));
         Some(())
     };
@@ -380,12 +401,42 @@ fn information(m: &Module, f: &Factor) -> Option<Vec<(Expr, Expr)>> {
             };
             push(eta, map("sqrt", [info]))?;
         }
-        "Exponential" | "Poisson" => {
+        "NegativeBinomial2" => {
+            // mu and psi are orthogonal. The mean information is 1/Var(Y).
+            let mu = Expr::Node(par("mu")?);
+            let psi = par("psi")?;
+            let variance = map(
+                "mul",
+                [
+                    mu.clone(),
+                    map(
+                        "add",
+                        [num(1.), map("divide", [mu.clone(), Expr::Node(psi)])],
+                    ),
+                ],
+            );
+            push(mu.clone(), count_weight(num(1.), variance))?;
+            if !fixed(psi) {
+                dispersion.means.push(expand(mu)?);
+                dispersion.shapes.push(expand(Expr::Node(psi))?);
+                dispersion.count += match m.type_of(f.observed)? {
+                    Type::Scalar(_) => 1,
+                    Type::Array { shape, .. } => shape.iter().try_fold(1usize, |n, d| match d {
+                        Dim::Static(k) => n.checked_mul(*k as usize),
+                        Dim::Dynamic => None,
+                    })?,
+                    _ => return None,
+                };
+            }
+        }
+        // ContinuedPoisson extends the same log likelihood to fractional
+        // counts. Use Poisson curvature at the mean, keeping its exact score.
+        "Exponential" | "Poisson" | "ContinuedPoisson" => {
             let rate = par("rate")?;
             let weight = one(Expr::Node(rate));
             push(
                 Expr::Node(rate),
-                if m.resolve(f.constructor) == "Poisson" {
+                if law != "Exponential" {
                     count_weight(num(1.0), Expr::Node(rate))
                 } else {
                     weight
@@ -414,6 +465,13 @@ fn information(m: &Module, f: &Factor) -> Option<Vec<(Expr, Expr)>> {
     Some(terms)
 }
 
+#[derive(Default)]
+struct Dispersion {
+    means: Vec<Expr>,
+    shapes: Vec<Expr>,
+    count: usize,
+}
+
 fn project(m: &Module, value: NodeId, roots: &[Symbol]) -> Module {
     let mut result = m.clone();
     result.set_binding_rhs(result.binding_by_name(roots[1]).unwrap(), value);
@@ -435,21 +493,22 @@ pub fn gaussian_projection(
     let input = m.binding(m.binding_by_name(roots[0]).unwrap()).rhs;
     let mut blocks = BTreeMap::new();
     let layout = || "Fisher needs one continuous prior per scalar or vector block.".to_string();
-    for f in factors(&m, prior, "prior")? {
+    for term in terms(&m, prior) {
+        let (f, support) = priors::extract(&m, term).ok_or("Fisher needs independent observed factors and explicit continuous priors. Cannot separate this prior.")?;
         let b = block(&m, q, f.observed).ok_or_else(layout)?;
-        if blocks.insert(b, f).is_some() {
+        if blocks.insert(b, (f, support)).is_some() {
             return Err(layout());
         }
     }
     let mut offset = 1;
     let mut replacements = BTreeMap::new();
     let mut inverse = Vec::new();
-    for (b, f) in &blocks {
+    for (b, (f, support)) in &blocks {
         if b.start != offset {
             return Err(layout());
         }
         offset += b.size;
-        let back = transport(&mut m, f, b.scalar, true).ok_or_else(|| {
+        let back = transport(&mut m, f, *b, *support, true).ok_or_else(|| {
             format!(
                 "Fisher cannot standardize this {} prior.",
                 m.resolve(f.constructor)
@@ -477,8 +536,11 @@ pub fn gaussian_projection(
     let inverse = project(&m, inverse, &roots[..2]);
     let mut response = Vec::new();
     let mut weights = Vec::new();
-    for f in factors(&m, likelihood, "likelihood")? {
-        let terms = information(&m, &f).ok_or_else(|| {
+    let mut dispersion = Dispersion::default();
+    for term in terms(&m, likelihood) {
+        let f = factor(&m, term)
+            .ok_or("Fisher needs independent observed factors. Cannot separate this likelihood.")?;
+        let terms = information(&m, &f, &mut dispersion).ok_or_else(|| {
             format!(
                 "Fisher information is unavailable for this {} likelihood.",
                 m.resolve(f.constructor)
@@ -489,6 +551,11 @@ pub fn gaussian_projection(
             weights.push(w);
         }
     }
+    // Keep each observation's dispersion response even for a common shape.
+    // The host computes its expected information once per metric, outside AD.
+    response.extend(dispersion.shapes.iter().cloned());
+    weights.extend(dispersion.means);
+    weights.extend(dispersion.shapes);
     if response.is_empty() {
         return Err("Fisher needs a parameter-dependent likelihood.".into());
     }
@@ -510,11 +577,11 @@ pub fn gaussian_projection(
         let rhs = rewrite(&mut m, rhs)?;
         m.set_binding_rhs(id, rhs);
     }
-    for (b, mut f) in blocks {
+    for (b, (mut f, support)) in blocks {
         for (_, param) in &mut f.parameters {
             *param = rewrite(&mut m, *param)?;
         }
-        let rhs = transport(&mut m, &f, b.scalar, false).ok_or_else(layout)?;
+        let rhs = transport(&mut m, &f, b, support, false).ok_or_else(layout)?;
         let rhs = materialize(&mut m, rhs);
         let Node::Ref(r) = m.node(replacements[&b]) else {
             unreachable!()
@@ -555,6 +622,7 @@ pub fn gaussian_projection(
     );
     Ok(GaussianProjection {
         inverse,
+        nb2_dispersions: dispersion.count,
         response: project(&m, response, &roots[..2]),
         weights: project(&m, weights, &roots[..2]),
         target: project(&m, score, &roots),
