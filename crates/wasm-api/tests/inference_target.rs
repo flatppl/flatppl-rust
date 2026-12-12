@@ -113,6 +113,8 @@ fn fisher_preserves_scalar_coordinates_under_power_and_truncation() {
         "v~InverseGamma(2,1)\nx=sqrt(v)",
         "x~normalize(truncate(Cauchy(0,2),interval(0,inf)))",
         "x~Laplace(0.0,1.0)",
+        "x~locscale(StudentT(inf),2,3)",
+        "x~normalize(truncate(locscale(StudentT(3),0,2),posreals))",
     ] {
         let source = format!(
             "{model}\ny~Normal(x,1.0)\nP=bayesupdate(likelihoodof(kernelof(y,x),1.0),lawof((x=x)))"
