@@ -43,7 +43,10 @@ mod sorted;
 mod structural;
 mod vectorize;
 use flatppl_core::graph::{build_call, build_record};
-pub use metric::{GaussianProjection, gaussian_projection, geometric_projection};
+pub use metric::{
+    GaussianProjection, gaussian_blocks, gaussian_projection, geometric_projection,
+    likelihood_projection,
+};
 pub use poisson::browser_poisson_rates;
 pub use regression::browser_gaussian_regression;
 pub use report::{GroupPartition, ReductionDecision, ReductionOutcome, ReductionReport};

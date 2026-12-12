@@ -79,6 +79,134 @@ fn assert_true(target: &Value, point: &str, predicate: &str) {
 }
 
 #[test]
+fn fit_mle_keeps_joint_observations_and_map_keeps_the_prior() {
+    let source = "x~Exponential(3.0)
+y~Normal(x,1.0)
+z~Normal(2.0*x,0.5)
+L=joint_likelihood(likelihoodof(kernelof(y,x),1.0),likelihoodof(kernelof(z,x),3.0))
+weight(p)=-p.x^2
+P=normalize(bayesupdate(L,logweighted(weight,lawof((x=x)))))";
+    let fit = |mode: &str| prepare_request(json!({"source":source,"target":"P","fit":mode}));
+    let mle = fit("mle");
+    assert_eq!(mle["domain"]["fields"][0]["set"]["set"], "nonnegreals");
+    assert_true(
+        &mle,
+        "[1.0]",
+        "abs(m.outputs.value+log(pi)+2.0)+abs(m.outputs.grad[1]-8.0)<1e-12",
+    );
+    assert_true(
+        &fit("map"),
+        "[1.0]",
+        "abs(m.outputs.grad[1]-3.0)+abs(u.outputs[1]-1.0)<1e-12",
+    );
+}
+
+#[test]
+fn fit_mle_fisher_products_use_model_coordinates() {
+    let source = "x~Normal(1.0,2.0)\ny~Normal(x,0.5)\nP=bayesupdate(likelihoodof(kernelof(y,x),1.0),lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle","fisher":true}));
+    assert_true(
+        &target,
+        "[1.5]",
+        "sum(abs.([m.outputs.point.x-1.5,z.outputs[1]-1.5,m.outputs.grad[1]+2.0,w.outputs[1]-2.0,jvp_product.outputs[1]-2.0,vjp_product.outputs[1]-3.0]))<1e-10",
+    );
+}
+
+#[test]
+fn fit_map_identifies_conditional_gaussian_coordinates() {
+    let source = "a~Normal(1.0,2.0)\nx~Normal(a,3.0)\ny~Normal(x+a,1.0)\nP=bayesupdate(likelihoodof(kernelof(y,a,x),4.0),lawof((a=a,x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"map"}));
+    assert_eq!(target["gaussianBlocks"], json!([1]));
+    assert_true(&target, "[1.0,2.0]", "abs(m.outputs.grad[2]-8.0/9.0)<1e-12");
+}
+
+#[test]
+fn fit_raw_nested_coordinates_include_interval_endpoints() {
+    let source = "P=Lebesgue(cartprod(params=cartprod(s=posreals,f=cartpow(interval(-1,1),[2,2])),p=unitinterval))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"map"}));
+    assert!(target.get("charted").is_none());
+    let q = "[2.0,-1.0,-0.5,0.5,1.0,0.0]";
+    assert_true(
+        &target,
+        q,
+        &format!(
+            "abs(m.outputs.point.params.s-2.0)+abs(m.outputs.point.params.f[2,1]-0.5)+abs(m.outputs.point.p)+sum(abs.(u.outputs .- {q}))<1e-12"
+        ),
+    );
+}
+
+#[test]
+fn fit_structured_coordinates_omit_chart_volume() {
+    let source = "P=Lebesgue(cartprod(w=stdsimplex(3),s=posreals))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"map"}));
+    assert_eq!(target["charted"], true);
+    let q = "[0.0,0.0,log(2.0)]";
+    assert_true(
+        &target,
+        q,
+        &format!(
+            "abs(m.outputs.point.s-2.0)+abs(m.outputs.point.w[3]-1.0/3.0)+abs(m.outputs.value)+sum(abs.(m.outputs.grad))+sum(abs.(u.outputs .- {q}))<1e-12"
+        ),
+    );
+}
+
+#[test]
+fn fit_mle_accepts_an_explicit_likelihood_domain() {
+    let source = "x=elementof(reals)\ny~Normal(x,1.0)\nL=likelihoodof(kernelof(y,x),3.0)\nL_domain=cartprod(x=interval(0.0,2.0))";
+    let target = prepare_request(json!({"source":source,"target":"L","fit":"mle"}));
+    assert_eq!(target["domain"]["fields"][0]["set"]["hi"], 2.0);
+    assert_true(&target, "[2.0]", "abs(m.outputs.grad[1]-1.0)<1e-12");
+}
+
+#[test]
+fn fit_conditions_on_observations_with_or_without_normalization() {
+    let source =
+        "x~Normal(0.0,1.0)\ny~Normal(x,1.0)\nM=lawof((x=x,y=y))\nP=normalize(restrict(M,(y=2.0)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    assert_true(&target, "[2.0]", "abs(m.outputs.grad[1])<1e-12");
+}
+
+#[test]
+fn mle_cannot_drop_unresolved_parameter_bounds() {
+    for prior in [
+        "Uniform(interval(0.0,a))",
+        "locscale(Exponential(1.0),2.0,1.0)",
+    ] {
+        let source = format!(
+            "a~Uniform(interval(1.0,2.0))\nx~{prior}\ny~Normal(x,1.0)\nz~Normal(a,1.0)\nP=bayesupdate(likelihoodof(kernelof((y=y,z=z),a,x),(y=4.0,z=1.5)),lawof((a=a,x=x)))"
+        );
+        let text = prepare_inference_target_str(
+            &json!({"source":source,"target":"P","fit":"mle"}).to_string(),
+        )
+        .unwrap();
+        assert!(text.contains("bounds"), "{text}");
+    }
+}
+
+#[test]
+fn mle_does_not_evaluate_the_prior_normalizer() {
+    let source = "x~normalize(truncate(Normal(0.0,1.0),posreals))\ny~Normal(x,1.0)\nP=bayesupdate(likelihoodof(kernelof(y,x),2.0),lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle","fisher":true}));
+    assert_true(&target, "[2.0]", "abs(m.outputs.grad[1])<1e-12");
+}
+
+#[test]
+fn fit_mle_never_guesses_a_likelihood_from_a_log_weight() {
+    let source = "w(x)=logdensityof(Poisson(exp(x)),3)\nP=logweighted(w,Normal(0.0,1.0))";
+    let response = prepare_inference_target_str(
+        &json!({"source":source,"target":"P","fit":"mle"}).to_string(),
+    )
+    .unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("likelihood")),
+        "{response}"
+    );
+}
+
+#[test]
 fn fisher_uses_standard_prior_coordinates_for_both_products() {
     let source = "x~Normal(1.0,2.0)\ny~Normal(x,0.5)\nP=bayesupdate(likelihoodof(kernelof(y,x),1.0),lawof((x=x)))";
     let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));

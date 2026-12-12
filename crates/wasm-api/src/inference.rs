@@ -1,4 +1,4 @@
-//! Prepare one canonical free-coordinate target for a host evaluator.
+//! Prepare a flat sampling or point-estimation target for a host evaluator.
 
 mod fixed;
 
@@ -13,11 +13,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::derivatives::{self, Failure, Request, failure};
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Fit {
+    Map,
+    Mle,
+}
+
 #[derive(Deserialize)]
 struct TargetRequest {
     #[serde(flatten)]
     model: Request,
     target: String,
+    fit: Option<Fit>,
     #[serde(default, rename = "checkFixedDesign")]
     check_fixed_design: bool,
     #[serde(default, rename = "poissonFisher")]
@@ -42,6 +50,10 @@ struct Target {
     poisson_fisher: Option<PoissonFisher>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fisher: Option<Fisher>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    charted: bool,
+    #[serde(rename = "gaussianBlocks", skip_serializing_if = "Vec::is_empty")]
+    gaussian_blocks: Vec<u32>,
     dimension: u32,
     input: &'static str,
     outputs: Outputs,
@@ -105,6 +117,10 @@ struct Companion {
 /// (`residual`, including chart volume), and its `residualGradient`.
 /// With `fisher`, use independent standard normal coordinates and return the
 /// inverse prior map and likelihood metric products. Refuse incomplete maps.
+/// With `fit`, evaluate the original density (`map`) or only the likelihood
+/// (`mle`) without a chart Jacobian. The host enforces rectangular bounds on
+/// the flat model point. Coupled domains return `charted: true` and use the
+/// chart for the search. MLE Fisher products use these same search coordinates.
 pub fn prepare_inference_target_str(input: &str) -> Result<String, String> {
     let request: TargetRequest =
         serde_json::from_str(input).map_err(|error| format!("request: {error}"))?;
@@ -132,9 +148,35 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     let target =
         target.ok_or_else(|| fail(format!("no target binding named `{}`", request.target)))?;
     let target_name = model.binding(target).name;
+    let mle = request.fit == Some(Fit::Mle);
+    if request.fit.is_some() && (request.geometric || (request.fisher && !mle)) {
+        return Err(fail(
+            "Only MLE supports Fisher scoring for point fits.".into(),
+        ));
+    }
+    if mle {
+        // A standalone likelihood can supply the parameter set explicitly.
+        // Use the ordinary update path to check the kernel's input interface.
+        let _ = flatppl_infer::infer_module(&mut model, &bundle, flatppl_infer::Level::Shape);
+        let rhs = model.binding(target).rhs;
+        if matches!(model.type_of(rhs), Some(Type::Likelihood { .. })) {
+            let name = format!("{}_domain", request.target);
+            let domain = model
+                .symbol(&name)
+                .filter(|&s| model.binding_by_name(s).is_some())
+                .ok_or_else(|| fail(format!("MLE of this likelihood requires `{name}`.")))?;
+            let set = model.alloc(Node::Ref(Ref {
+                ns: RefNs::SelfMod,
+                name: domain,
+            }));
+            let base = graph::call(&mut model, BuiltinId::Lebesgue, &[set]);
+            let update = graph::call(&mut model, BuiltinId::Bayesupdate, &[rhs, base]);
+            model.set_binding_rhs(target, update);
+        }
+    }
     graph::retain_reachable(&mut model, &[target_name]);
     let _ = flatppl_infer::infer_module(&mut model, &bundle, flatppl_infer::Level::Shape);
-    let mut domain = coordinate_domain(&model, &bundle, target_name);
+    let mut domain = coordinate_domain(&model, &bundle, target_name, mle);
     let mut changed = BTreeMap::new();
     if !request.fixed_calls.is_empty() {
         let needs_values = domain.is_err() || fixed::domain_uses_files(&model, target);
@@ -149,7 +191,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         )
         .map_err(fail)?;
         if let Some(symbolic) = symbolic {
-            let hydrated = coordinate_domain(&model, &bundle, target_name);
+            let hydrated = coordinate_domain(&model, &bundle, target_name, mle);
             // Fixed data can refine an apparently real support to a bounded one.
             if domain.is_ok() && domain == hydrated {
                 model = symbolic;
@@ -160,6 +202,12 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     }
     let domain =
         domain.map_err(|message| fail(format!("target `{}`: {message}", request.target)))?;
+    let raw = if request.fit.is_some() {
+        rectangular(&domain)
+    } else {
+        request.fisher
+    };
+    let charted = request.fit.is_some() && !raw;
     let chart = domain
         .chart("__free")
         .map_err(|message| fail(message.replace("__free", &request.target)))?;
@@ -177,7 +225,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         .ok_or_else(|| fail("the free coordinate layout is unresolved".into()))?;
     let mut dimension = 0;
     let unpack = unpack(&free, free_ty, "q", &mut dimension).map_err(fail)?;
-    let pack = pack(&free, free_ty, "__free", request.fisher.then_some(&domain)).map_err(fail)?;
+    let pack = pack(&free, free_ty, "__free", raw.then_some(&domain)).map_err(fail)?;
 
     let alias = fresh(&mut model, "flatpplInferenceTarget");
     let target_ref = model.alloc(Node::Ref(Ref {
@@ -210,18 +258,16 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         .or_default()
         .modules
         .insert("__model".into(), path.into());
+    let volume = if mle {
+        String::new()
+    } else if request.fisher || request.fit.is_some() {
+        "+(0.0)".to_owned()
+    } else {
+        format!("+({})", chart.log_det)
+    };
     query.source = format!(
-        "m=load_module(\"__model\")\n__selected=m.{alias}\nq=elementof(cartpow(reals,{dimension}))\n__free={unpack}\npoint={}\ninputs=q\noutputs=logdensityof(__selected,point)+({})\n",
-        if request.fisher {
-            "__free"
-        } else {
-            &chart.constrain
-        },
-        if request.fisher {
-            "0.0"
-        } else {
-            &chart.log_det
-        }
+        "m=load_module(\"__model\")\n__selected=m.{alias}\nq=elementof(cartpow(reals,{dimension}))\n__free={unpack}\npoint={}\ninputs=q\noutputs=logdensityof(__selected,point){volume}\n",
+        if raw { "__free" } else { &chart.constrain },
     );
     let expanded = derivatives::expand(&query, &query_path)?;
     query.source = expanded.source;
@@ -238,7 +284,16 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     let mut forward = flatppl_determinizer::graft_imports(&forward, &bundle)
         .map_err(|error| fail(error.reason))?
         .module;
-    let posterior = omit_posterior_evidence(&mut forward);
+    if request.fit.is_some() {
+        flatppl_determinizer::desugar_restrict_and_disintegrate(&mut forward)
+            .map_err(|error| fail(error.reason))?;
+    }
+    let posterior = select_objective(&mut forward, mle);
+    if mle && !posterior {
+        return Err(fail(
+            "MLE requires a likelihood, bayesupdate or restrict target.".into(),
+        ));
+    }
     flatppl_determinizer::resolve_fixed_values(&mut forward);
     let _ = flatppl_infer::infer(&mut forward);
     let roots = [
@@ -248,24 +303,33 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     ];
     let mut forward = flatppl_determinizer::determinize_before_ad(&forward, &roots)
         .map_err(|error| fail(error.reason))?;
+    let output = forward.binding_by_name(roots[1]).unwrap();
+    let parts = posterior
+        .then(|| split_posterior(&forward, forward.binding(output).rhs))
+        .flatten();
+    let gaussian_blocks = match (request.fit, charted, parts) {
+        (Some(Fit::Map), false, Some((_, prior, _))) => {
+            flatppl_determinizer::gaussian_blocks(&forward, prior)
+        }
+        _ => Vec::new(),
+    };
     let fisher = if request.fisher {
         let err = || {
             fail("Fisher requires a Bayesian update with a factored likelihood and continuous priors.".to_string())
         };
-        let output = forward
-            .binding(forward.binding_by_name(roots[1]).unwrap())
-            .rhs;
-        let (likelihood, prior) = posterior
-            .then(|| split_posterior(&forward, output))
-            .flatten()
-            .map(|(l, p, _)| (l, p))
-            .ok_or_else(err)?;
-        let project = if request.geometric {
-            flatppl_determinizer::geometric_projection
+        let mut projection = if mle {
+            let likelihood = forward.binding(output).rhs;
+            flatppl_determinizer::likelihood_projection(forward, roots, likelihood)
         } else {
-            flatppl_determinizer::gaussian_projection
-        };
-        let mut projection = project(forward, roots, likelihood, prior, dimension).map_err(fail)?;
+            let (likelihood, prior, _) = parts.ok_or_else(err)?;
+            let project = if request.geometric {
+                flatppl_determinizer::geometric_projection
+            } else {
+                flatppl_determinizer::gaussian_projection
+            };
+            project(forward, roots, likelihood, prior, dimension)
+        }
+        .map_err(fail)?;
         forward = projection.target;
         for module in [&mut forward, &mut projection.response] {
             sort_bindings(module);
@@ -371,18 +435,19 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
             forward.for_each_child(node, |child| pending.push(child));
         }
     }
-    let poisson_fisher = if request.poisson_fisher && posterior && !request.fisher {
-        poisson_projection(&forward, roots, has_sample).map(|projection| {
-            let path = unique_path(&query, "__inference_poisson_fisher");
-            derivatives::register_data(&projection, &path, &data_keys, &mut query.resolutions);
-            PoissonFisher {
-                source: flatppl_syntax::print(&projection),
-                path,
-            }
-        })
-    } else {
-        None
-    };
+    let poisson_fisher =
+        if request.poisson_fisher && posterior && !request.fisher && request.fit.is_none() {
+            poisson_projection(&forward, roots, has_sample).map(|projection| {
+                let path = unique_path(&query, "__inference_poisson_fisher");
+                derivatives::register_data(&projection, &path, &data_keys, &mut query.resolutions);
+                PoissonFisher {
+                    source: flatppl_syntax::print(&projection),
+                    path,
+                }
+            })
+        } else {
+            None
+        };
     let derived =
         gradient_query(forward, has_sample, roots, ["value", "grad", "point"]).map_err(fail)?;
     derivatives::register_data(&derived, &query_path, &data_keys, &mut query.resolutions);
@@ -391,7 +456,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     let inverse_source = format!(
         "point=elementof({})\n__free={}\ninputs=point\noutputs={pack}\n",
         inverse_chart.domain,
-        if request.fisher {
+        if raw {
             "point"
         } else {
             &inverse_chart.unconstrain
@@ -423,6 +488,8 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         fixed_design_check,
         poisson_fisher,
         fisher,
+        charted,
+        gaussian_blocks,
         input: "q",
         outputs: Outputs {
             value: "value",
@@ -436,6 +503,20 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         },
         domain,
     })
+}
+
+fn rectangular(domain: &Domain) -> bool {
+    match domain {
+        Domain::Reals
+        | Domain::PosReals
+        | Domain::NonNegReals
+        | Domain::UnitInterval
+        | Domain::Interval { .. } => true,
+        Domain::CartPow { of, .. } => rectangular(of),
+        Domain::CartProd { of } => of.iter().all(rectangular),
+        Domain::Record { fields } => fields.iter().all(|field| rectangular(&field.set)),
+        _ => false,
+    }
 }
 
 fn split_posterior(forward: &Module, output: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
@@ -578,6 +659,7 @@ fn coordinate_domain(
     model: &Module,
     bundle: &flatppl_infer::ModuleBundle,
     target: Symbol,
+    mle: bool,
 ) -> Result<Domain, String> {
     let mut metadata = flatppl_determinizer::graft_imports(model, bundle)
         .map_err(|error| error.reason)?
@@ -604,7 +686,7 @@ fn coordinate_domain(
     let rhs = metadata
         .binding(metadata.binding_by_name(target).unwrap())
         .rhs;
-    require_fixed_support_bounds(&metadata, rhs)?;
+    require_fixed_support_bounds(&metadata, rhs, mle)?;
     let Some(Type::Measure { domain, .. }) = metadata.type_of(rhs) else {
         return Err("the selected binding must be a measure".into());
     };
@@ -614,7 +696,7 @@ fn coordinate_domain(
     Ok(Domain::of_value(&metadata, set, domain))
 }
 
-fn require_fixed_support_bounds(module: &Module, root: NodeId) -> Result<(), String> {
+fn require_fixed_support_bounds(module: &Module, root: NodeId, mle: bool) -> Result<(), String> {
     let mut pending = vec![root];
     let mut seen = HashSet::new();
     while let Some(node) = pending.pop() {
@@ -646,6 +728,9 @@ fn require_fixed_support_bounds(module: &Module, root: NodeId) -> Result<(), Str
                             module.const_ref(arg) == Some(ConstRef::Builtin(BuiltinId::Inf))
                         })
                     });
+                if mle && !literal && module.phase_of(bound) != Some(Phase::Fixed) {
+                    return Err("MLE needs fixed parameter bounds. Select the likelihood with an explicit domain.".into());
+                }
                 if !literal && module.phase_of(bound) == Some(Phase::Fixed) {
                     return Err("a fixed interval bound is unresolved; supply its host-decoded load_data value before preparing inference".into());
                 }
@@ -655,6 +740,15 @@ fn require_fixed_support_bounds(module: &Module, root: NodeId) -> Result<(), Str
         // Follow supports, rather than likelihood parameters or normalization
         // constants which do not determine the selected variate's chart.
         match op {
+            BuiltinId::Locscale
+                if mle
+                    && !matches!(
+                        module.valueset_of(call.args[0]),
+                        Some(flatppl_core::ValueSet::Reals)
+                    ) =>
+            {
+                return Err("MLE needs the transformed bounds. Select the likelihood with an explicit domain.".into());
+            }
             BuiltinId::Bayesupdate
             | BuiltinId::Weighted
             | BuiltinId::Logweighted
@@ -687,7 +781,7 @@ fn require_fixed_support_bounds(module: &Module, root: NodeId) -> Result<(), Str
     Ok(())
 }
 
-fn omit_posterior_evidence(module: &mut Module) -> bool {
+fn select_objective(module: &mut Module, mle: bool) -> bool {
     let binding = module
         .binding_by_name(module.symbol("__selected").unwrap())
         .unwrap();
@@ -702,11 +796,17 @@ fn omit_posterior_evidence(module: &mut Module) -> bool {
     }
     // Only the selected posterior's evidence is constant in all sampled
     // coordinates. Conditional normalizers inside its prior remain in the graph.
-    let update = graph::expect_call(module, measure, BuiltinId::Bayesupdate).is_some();
-    if normalized && update {
-        module.set_binding_rhs(binding, measure);
+    if let Some(update) = graph::expect_call(module, measure, BuiltinId::Bayesupdate) {
+        // Select the kernel before lowering the density. A likelihood fit
+        // does not need the prior density or its normalization.
+        if mle {
+            module.set_binding_rhs(binding, update.args[0]);
+        } else if normalized {
+            module.set_binding_rhs(binding, measure);
+        }
+        return true;
     }
-    update || (!normalized && graph::expect_call(module, measure, BuiltinId::Restrict).is_some())
+    !mle && !normalized && graph::expect_call(module, measure, BuiltinId::Restrict).is_some()
 }
 
 fn unique_path(request: &Request, prefix: &str) -> String {
