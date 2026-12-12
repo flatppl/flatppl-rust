@@ -48,11 +48,59 @@ fn power(m: &Module, term: NodeId) -> Option<(Factor, NodeId, PriorMap)> {
     Some((f, x, PriorMap::Power(k)))
 }
 
+// locscale lowers to a standardized observation and its log Jacobian.
+pub(super) fn location_scale(m: &Module, term: NodeId) -> Option<(Factor, NodeId, NodeId)> {
+    let [base, volume] = *call(m, term, "sub")?.args else {
+        return None;
+    };
+    let mut f = factor(m, base)?;
+    let [centered, scale] = *call(m, f.observed, "divide")?.args else {
+        return None;
+    };
+    let [observed, location] = *call(m, centered, "sub")?.args else {
+        return None;
+    };
+    if !m.structural_eq(
+        scale,
+        call(m, call(m, volume, "log")?.args[0], "abs")?.args[0],
+    ) {
+        return None;
+    }
+    f.observed = observed;
+    Some((f, location, scale))
+}
+
+fn density(m: &mut Module, term: NodeId) -> Option<Factor> {
+    if let Some(f) = factor(m, term) {
+        return Some(f);
+    }
+    let (mut f, loc, scale) = location_scale(m, term)?;
+    if m.resolve(f.constructor) != "StudentT" {
+        return None;
+    }
+    f.parameters
+        .extend([(m.intern("location"), loc), (m.intern("scale"), scale)]);
+    Some(f)
+}
+
 /// Recognize the support guard emitted for truncate. A conditional truncation
 /// can have a parameter-dependent mass, which must not disappear from the score.
-pub(super) fn extract(m: &Module, term: NodeId) -> Option<(Factor, PriorMap)> {
-    if let Some(f) = factor(m, term) {
+pub(super) fn extract(m: &mut Module, term: NodeId) -> Option<(Factor, PriorMap)> {
+    if let Some(f) = density(m, term) {
         return Some((f, PriorMap::Direct));
+    }
+    // iid of a normalized truncation retains the guard inside the broadcast.
+    if call(m, term, "sum").is_some() {
+        let row = super::Iid::new(m, term)?;
+        let (mut f, support) = extract(m, row.body)?;
+        if m.node(f.observed) != &Node::Ref(row.observed?) {
+            return None;
+        }
+        for (_, v) in &mut f.parameters {
+            *v = row.parameter(m, *v)?;
+        }
+        f.observed = row.operand?;
+        return Some((f, support));
     }
     let [test, yes, no] = *call(m, term, "ifelse")?.args else {
         return None;
@@ -76,7 +124,7 @@ pub(super) fn extract(m: &Module, term: NodeId) -> Option<(Factor, PriorMap)> {
         return None;
     };
     let support = graph::resolve_ref(m, support).0;
-    let (mut f, guarded, transform) = if let Some(f) = factor(m, yes) {
+    let (mut f, guarded, transform) = if let Some(f) = density(m, yes) {
         let value = f.observed;
         (f, value, PriorMap::Truncated(support))
     } else if matches!(m.node(support), Node::Const(s) if m.resolve(*s) == "posreals") {
@@ -103,9 +151,8 @@ pub(super) fn extract(m: &Module, term: NodeId) -> Option<(Factor, PriorMap)> {
 }
 
 /// Interpolate between the endpoint probabilities of a fixed truncation.
-pub(super) fn truncated(m: &Module, f: &Factor, support: NodeId, inverse: bool) -> Option<Expr> {
-    let law = m.resolve(f.constructor);
-    let (lo, hi) = match m.node(support) {
+fn bounds(m: &Module, support: NodeId) -> Option<(Expr, Expr)> {
+    Some(match m.node(support) {
         Node::Const(k) if matches!(m.resolve(*k), "posreals" | "nonnegreals") => {
             (num(0.), num(f64::INFINITY))
         }
@@ -116,8 +163,127 @@ pub(super) fn truncated(m: &Module, f: &Factor, support: NodeId, inverse: bool) 
             };
             (Expr::Node(lo), Expr::Node(hi))
         }
+    })
+}
+
+pub(super) fn infinite_df(m: &Module, nu: NodeId) -> bool {
+    let v = graph::resolve_ref(m, nu).0;
+    m.const_ref(v) == Some(ConstRef::Builtin(BuiltinId::Inf))
+        || matches!(m.node(v),Node::Lit(Scalar::Real(n)) if *n==f64::INFINITY)
+}
+
+// If B ~ Beta(nu/2,nu/2), (B-1/2) sqrt(nu/(B(1-B))) is standard Student t.
+// Use the smaller tail of the symmetric law before the inverse Beta transform.
+pub(super) fn student(
+    m: &mut Module,
+    f: &Factor,
+    support: Option<NodeId>,
+    x: Expr,
+    inverse: bool,
+) -> Option<Expr> {
+    let mut nu = parameter(m, f, "nu")?;
+    if let Some(v) = call(m, nu, "vector") {
+        let [one] = *v.args else { return None };
+        nu = one;
+    }
+    let loc = parameter(m, f, "location")
+        .map(Expr::Node)
+        .unwrap_or(num(0.));
+    let scale = parameter(m, f, "scale").map(Expr::Node).unwrap_or(num(1.));
+    let standard = |v| op("divide", [op("sub", [v, loc.clone()]), scale.clone()]);
+    if infinite_df(m, nu) {
+        if let Some(s) = support {
+            let mean = materialize(m, loc);
+            let sd = materialize(m, op("abs", [scale]));
+            let normal = Factor {
+                constructor: m.intern("Normal"),
+                parameters: vec![(m.intern("mu"), mean), (m.intern("sigma"), sd)],
+                observed: f.observed,
+            };
+            return truncated(m, &normal, s, x, inverse);
+        }
+        return Some(if inverse {
+            standard(x)
+        } else {
+            op("add", [loc, op("mul", [scale, x])])
+        });
+    }
+    let t = Expr::Node(m.alloc(Node::Const(f.constructor)));
+    let name = m.intern("nu");
+    let params = Expr::Node(graph::build_record(m, &[(name, nu)]));
+    let survival = |v| {
+        op(
+            "builtin_touniform",
+            [t.clone(), params.clone(), op("neg", [standard(v)])],
+        )
     };
-    let x = Expr::Node(f.observed);
+    if inverse && support.is_none() {
+        let z = standard(x);
+        let sign = op(
+            "ifelse",
+            [op("lt", [z.clone(), num(0.)]), num(1.), num(-1.)],
+        );
+        let p = op(
+            "builtin_touniform",
+            [t, params, op("neg", [op("abs", [z])])],
+        );
+        return Some(op("mul", [sign, op("probit", [p])]));
+    }
+    let (end, width) = if let Some(s) = support {
+        let (lo, hi) = bounds(m, s)?;
+        let end = survival(hi);
+        (end.clone(), op("sub", [survival(lo), end]))
+    } else {
+        (num(0.), num(1.))
+    };
+    if inverse {
+        let p = op("divide", [op("sub", [survival(x), end]), width]);
+        return Some(op("neg", [op("probit", [p])]));
+    }
+    let a = materialize(m, op("mul", [num(0.5), Expr::Node(nu)]));
+    let args = [(m.intern("alpha"), a), (m.intern("beta"), a)];
+    let record = Expr::Node(graph::build_record(m, &args));
+    let (high, tail) = if support.is_none() {
+        let left = op("lt", [x.clone(), num(0.)]);
+        let t = op("ifelse", [left.clone(), x.clone(), op("neg", [x])]);
+        (left, op("invprobit", [t]))
+    } else {
+        let p = op(
+            "add",
+            [end, op("mul", [width, op("invprobit", [op("neg", [x])])])],
+        );
+        let high = op("gt", [p.clone(), num(0.5)]);
+        let tail = op("ifelse", [high.clone(), op("sub", [num(1.), p.clone()]), p]);
+        (high, tail)
+    };
+    let b = Expr::Node(materialize(
+        m,
+        op(
+            "builtin_fromuniform",
+            [Expr::Constant("Beta"), record, tail],
+        ),
+    ));
+    let variance = op("mul", [b.clone(), op("sub", [num(1.), b.clone()])]);
+    let z = op(
+        "mul",
+        [
+            op("sub", [num(0.5), b]),
+            op("sqrt", [op("divide", [Expr::Node(nu), variance])]),
+        ],
+    );
+    let z = op("ifelse", [high, op("neg", [z.clone()]), z]);
+    Some(op("add", [loc, op("mul", [scale, z])]))
+}
+
+pub(super) fn truncated(
+    m: &Module,
+    f: &Factor,
+    support: NodeId,
+    x: Expr,
+    inverse: bool,
+) -> Option<Expr> {
+    let law = m.resolve(f.constructor);
+    let (lo, hi) = bounds(m, support)?;
     if law == "Cauchy" {
         // The angle atan2(scale, x - location) is pi times the survival
         // probability. Interpolate the angle to retain the upper tail.

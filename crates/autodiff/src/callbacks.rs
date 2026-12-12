@@ -2240,6 +2240,9 @@ fn pointwise(name: BuiltinId) -> bool {
             | BuiltinId::Isnan
             | BuiltinId::Isinf
             | BuiltinId::Atan
+            | BuiltinId::Atan2
+            | BuiltinId::Invprobit
+            | BuiltinId::Probit
             | BuiltinId::Ceil
             | BuiltinId::Cos
             | BuiltinId::Div

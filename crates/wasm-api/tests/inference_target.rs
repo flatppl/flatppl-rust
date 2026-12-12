@@ -22,6 +22,12 @@ fn assert_true(target: &Value, point: &str, predicate: &str) {
         source.push_str(&format!("f=load_module(\"projection\",q={point})\n"));
     }
     if let Some(metric) = target.get("fisher") {
+        if let Some(coordinates) = metric.get("coordinates") {
+            sources["metric_coordinates"] = coordinates["source"].clone();
+            source.push_str(&format!(
+                "c=load_module(\"metric_coordinates\",q={point})\n"
+            ));
+        }
         for key in ["inverse", "weights", "jvp", "vjp"] {
             sources[format!("metric_{key}")] = metric[key]["source"].clone();
         }
@@ -82,6 +88,19 @@ fn fisher_uses_standard_prior_coordinates_for_both_products() {
 }
 
 #[test]
+fn poisson_geometry_returns_finite_displacements_and_matching_products() {
+    let source = "x~Normal(0.0,1.0)\ny~Poisson(exp(x))\nP=bayesupdate(likelihoodof(kernelof(y,x),1),lawof((x=x)))";
+    let target =
+        prepare_request(json!({"source":source,"target":"P","fisher":true,"geometric":true}));
+    // At x=0, 2 sqrt(exp x) = 2 and its derivative is 1.
+    assert_true(
+        &target,
+        "[0.0]",
+        "sum(abs.([c.outputs[1]-2.0,w.outputs[1]-1.0,jvp_product.outputs[1]-2.0,vjp_product.outputs[1]-3.0]))<1e-10",
+    );
+}
+
+#[test]
 fn fisher_refuses_to_discard_a_conditional_truncation_mass() {
     // When the location is inferred, the missing mass varies with the parent.
     let source = "a=elementof(reals)
@@ -113,6 +132,8 @@ fn fisher_preserves_scalar_coordinates_under_power_and_truncation() {
         "v~InverseGamma(2,1)\nx=sqrt(v)",
         "x~normalize(truncate(Cauchy(0,2),interval(0,inf)))",
         "x~Laplace(0.0,1.0)",
+        "x~locscale(StudentT(inf),2,3)",
+        "x~normalize(truncate(locscale(StudentT(3),0,2),interval(0,inf)))",
     ] {
         let source = format!(
             "{model}\ny~Normal(x,1.0)\nP=bayesupdate(likelihoodof(kernelof(y,x),1.0),lawof((x=x)))"
