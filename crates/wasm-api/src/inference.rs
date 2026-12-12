@@ -120,7 +120,8 @@ struct Companion {
 /// inverse prior map and likelihood metric products. Refuse incomplete maps.
 /// With `fit`, evaluate the original density (`map`) or only the likelihood
 /// (`mle`) without a chart Jacobian. The host enforces rectangular bounds on
-/// the flat model point. Coupled domains return `charted: true` and use the
+/// the flat model point. Zero-sum fields use their first n-1 components.
+/// Nonlinear joint charts return `charted: true` and use the
 /// chart for the search. MLE Fisher products use these same search coordinates.
 pub fn prepare_inference_target_str(input: &str) -> Result<String, String> {
     let request: TargetRequest =
@@ -203,13 +204,18 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     }
     let domain =
         domain.map_err(|message| fail(format!("target `{}`: {message}", request.target)))?;
+    let mut axes = request.fit.map(|_| domain.clone());
+    let mut zero_sum = false;
+    let charted = axes.as_mut().is_some_and(|d| !fit_axes(d, &mut zero_sum));
+    let linear = axes.filter(|_| zero_sum && !charted);
     let raw = if request.fit.is_some() {
-        rectangular(&domain)
+        !charted && linear.is_none()
     } else {
         request.fisher
     };
-    let charted = request.fit.is_some() && !raw;
-    let chart = domain
+    let chart = linear
+        .as_ref()
+        .unwrap_or(&domain)
         .chart("__free")
         .map_err(|message| fail(message.replace("__free", &request.target)))?;
     let mut free = flatppl_syntax::parse(&format!("coordinate = elementof({})", chart.free))
@@ -454,14 +460,16 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     derivatives::register_data(&derived, &query_path, &data_keys, &mut query.resolutions);
 
     let inverse_chart = domain.chart("point").map_err(fail)?;
+    let to_free = if raw {
+        "point".to_owned()
+    } else if let Some(axes) = linear {
+        axes.chart("point").map_err(fail)?.unconstrain
+    } else {
+        inverse_chart.unconstrain
+    };
     let inverse_source = format!(
-        "point=elementof({})\n__free={}\ninputs=point\noutputs={pack}\n",
-        inverse_chart.domain,
-        if raw {
-            "point"
-        } else {
-            &inverse_chart.unconstrain
-        }
+        "point=elementof({})\n__free={to_free}\ninputs=point\noutputs={pack}\n",
+        inverse_chart.domain
     );
     let mut inverse =
         flatppl_syntax::parse(&inverse_source).map_err(|error| fail(error.message))?;
@@ -506,18 +514,26 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     })
 }
 
-fn rectangular(domain: &Domain) -> bool {
+// The host enforces interval bounds directly. Keep only the linear map
+// that restores the last component of each zero-sum field.
+fn fit_axes(domain: &mut Domain, zero_sum: &mut bool) -> bool {
     match domain {
         Domain::Reals
         | Domain::PosReals
         | Domain::NonNegReals
         | Domain::UnitInterval
-        | Domain::Interval { .. } => true,
-        Domain::CartPow { of, .. } => rectangular(of),
-        Domain::CartProd { of } => of.iter().all(rectangular),
-        Domain::Record { fields } => fields.iter().all(|field| rectangular(&field.set)),
-        _ => false,
+        | Domain::Interval { .. } => *domain = Domain::Reals,
+        Domain::ZeroSum { .. } => *zero_sum = true,
+        Domain::CartPow { of, .. } => return fit_axes(of, zero_sum),
+        Domain::CartProd { of } => return of.iter_mut().all(|d| fit_axes(d, zero_sum)),
+        Domain::Record { fields } => {
+            return fields
+                .iter_mut()
+                .all(|field| fit_axes(&mut field.set, zero_sum));
+        }
+        _ => return false,
     }
+    true
 }
 
 fn split_posterior(forward: &Module, output: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
