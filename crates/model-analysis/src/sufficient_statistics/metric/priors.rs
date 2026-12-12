@@ -166,10 +166,67 @@ fn bounds(m: &Module, support: NodeId) -> Option<(Expr, Expr)> {
     })
 }
 
-pub(super) fn infinite_df(m: &Module, nu: NodeId) -> bool {
-    let v = graph::resolve_ref(m, nu).0;
+pub(super) fn positive_infinity(m: &Module, id: NodeId) -> bool {
+    let v = graph::resolve_ref(m, id).0;
     m.const_ref(v) == Some(ConstRef::Builtin(BuiltinId::Inf))
         || matches!(m.node(v),Node::Lit(Scalar::Real(n)) if *n==f64::INFINITY)
+}
+
+// For a positive half t, B = T²/(nu+T²) has law Beta(1/2,nu/2).
+// The symmetric t quantile loses the lower tail when its argument rounds
+// to 1/2. Work with B near zero and 1-B in the upper tail.
+fn half_student(m: &mut Module, nu: NodeId, x: Expr, inverse: bool) -> Expr {
+    let a = materialize(m, num(0.5));
+    let b = materialize(m, op("mul", [num(0.5), Expr::Node(nu)]));
+    let alpha = m.intern("alpha");
+    let beta = m.intern("beta");
+    let lower = Expr::Node(graph::build_record(m, &[(alpha, a), (beta, b)]));
+    let upper = Expr::Node(graph::build_record(m, &[(alpha, b), (beta, a)]));
+    let nu = Expr::Node(nu);
+    let law = Expr::Constant("Beta");
+    if inverse {
+        // Values below the truncation point must not reflect into the support.
+        let t = op("max", [x, num(0.)]);
+        let t2 = op("mul", [t.clone(), t.clone()]);
+        let total = op("add", [t2.clone(), nu.clone()]);
+        let z = |args, v| {
+            op(
+                "probit",
+                [op(
+                    "builtin_touniform",
+                    [law.clone(), args, op("divide", [v, total.clone()])],
+                )],
+            )
+        };
+        return op(
+            "ifelse",
+            [
+                op("lt", [t, num(1.)]),
+                z(lower, t2),
+                op("neg", [z(upper, nu)]),
+            ],
+        );
+    }
+    let left = op("lt", [x.clone(), num(0.)]);
+    let tail = op(
+        "invprobit",
+        [op("ifelse", [left.clone(), x.clone(), op("neg", [x])])],
+    );
+    let quantile = |args| op("builtin_fromuniform", [law.clone(), args, tail.clone()]);
+    let p = Expr::Node(materialize(
+        m,
+        op("ifelse", [left.clone(), quantile(lower), quantile(upper)]),
+    ));
+    let q = op("sub", [num(1.), p.clone()]);
+    let odds = op(
+        "ifelse",
+        [
+            left,
+            op("divide", [p.clone(), q.clone()]),
+            op("divide", [q, p]),
+        ],
+    );
+    op("sqrt", [op("mul", [nu, odds])])
 }
 
 // If B ~ Beta(nu/2,nu/2), (B-1/2) sqrt(nu/(B(1-B))) is standard Student t.
@@ -191,7 +248,7 @@ pub(super) fn student(
         .unwrap_or(num(0.));
     let scale = parameter(m, f, "scale").map(Expr::Node).unwrap_or(num(1.));
     let standard = |v| op("divide", [op("sub", [v, loc.clone()]), scale.clone()]);
-    if infinite_df(m, nu) {
+    if positive_infinity(m, nu) {
         if let Some(s) = support {
             let mean = materialize(m, loc);
             let sd = materialize(m, op("abs", [scale]));
@@ -231,6 +288,25 @@ pub(super) fn student(
     }
     let (end, width) = if let Some(s) = support {
         let (lo, hi) = bounds(m, s)?;
+        let upper = materialize(m, hi.clone());
+        if positive_infinity(m, upper) {
+            let lower = materialize(m, lo.clone());
+            let center = materialize(m, loc.clone());
+            let zero = |id| {
+                matches!(
+                    m.node(graph::resolve_ref(m, id).0),
+                    Node::Lit(Scalar::Int(0) | Scalar::Real(0.))
+                )
+            };
+            if m.structural_eq(lower, center) || (zero(lower) && zero(center)) {
+                let sd = op("abs", [scale]);
+                return Some(if inverse {
+                    half_student(m, nu, op("divide", [op("sub", [x, loc]), sd]), true)
+                } else {
+                    op("add", [loc, op("mul", [sd, half_student(m, nu, x, false)])])
+                });
+            }
+        }
         let end = survival(hi);
         (end.clone(), op("sub", [survival(lo), end]))
     } else {
