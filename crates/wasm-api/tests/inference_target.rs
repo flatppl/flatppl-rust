@@ -82,6 +82,46 @@ fn fisher_uses_standard_prior_coordinates_for_both_products() {
 }
 
 #[test]
+fn fisher_refuses_to_discard_a_conditional_truncation_mass() {
+    // When the location is inferred, the missing mass varies with the parent.
+    let source = "a=elementof(reals)
+b=elementof(reals)
+x=elementof(posreals)
+y~Normal(x+a+b,1.0)
+parents=joint(a=Normal(0.0,1.0),b=Normal(0.0,1.0))
+child=functionof(joint(x=truncate(Normal(a+b,1.0),posreals)),a,b)
+P=bayesupdate(likelihoodof(kernelof(y,a,b,x),1.0),jointchain(parents,child))
+P_domain=cartprod(a=reals,b=reals,x=posreals)";
+    let response: Value = serde_json::from_str(
+        &prepare_inference_target_str(
+            &json!({"source":source,"target":"P","fisher":true}).to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("Cannot separate this prior")),
+        "{response}"
+    );
+}
+
+#[test]
+fn fisher_counts_a_shared_dispersion_once_per_observation() {
+    for (shape, count) in [("x", 3), ("2.0", 0)] {
+        let source = format!(
+            "bounds=interval(0.0,2.0)
+x~normalize(truncate(Exponential(1.0),bounds))
+y~NegativeBinomial2.(x .* [1.0,2.0,3.0],{shape})
+P=bayesupdate(likelihoodof(kernelof(y,x),[0,1,2]),lawof((x=x)))"
+        );
+        let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+        assert_eq!(target["fisher"]["nb2Dispersions"], count);
+    }
+}
+
+#[test]
 fn fisher_refuses_to_drop_a_non_likelihood_weight_or_an_unsupported_observation() {
     for source in [
         "w(x)=logdensityof(Poisson(exp(x)),3)\nP=logweighted(w,Normal(0.0,1.0))",
