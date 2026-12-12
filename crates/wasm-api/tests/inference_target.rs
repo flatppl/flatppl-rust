@@ -108,6 +108,31 @@ P_domain=cartprod(a=reals,b=reals,x=posreals)";
 }
 
 #[test]
+fn fisher_preserves_scalar_coordinates_under_power_and_truncation() {
+    for model in [
+        "v~InverseGamma(2,1)\nx=sqrt(v)",
+        "x~normalize(truncate(Cauchy(0,2),interval(0,inf)))",
+        "x~Laplace(0.0,1.0)",
+    ] {
+        let source = format!(
+            "{model}\ny~Normal(x,1.0)\nP=bayesupdate(likelihoodof(kernelof(y,x),1.0),lawof((x=x)))"
+        );
+        let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+        assert_eq!(target["dimension"], 1);
+    }
+}
+
+#[test]
+fn fisher_accepts_categorical_probabilities_built_inside_a_broadcast() {
+    let source = "x~iid(Beta(2.0,3.0),2)
+class(p)=Categorical([p,1.0-p])
+y~class.(x)
+P=bayesupdate(likelihoodof(kernelof(y,x),[1,2]),lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+    assert_eq!(target["dimension"], 2);
+}
+
+#[test]
 fn fisher_counts_a_shared_dispersion_once_per_observation() {
     for (shape, count) in [("x", 3), ("2.0", 0)] {
         let source = format!(

@@ -2,11 +2,57 @@
 use super::{Expr, Factor, call, factor, map, materialize, num, op, parameter};
 use flatppl_core::{BuiltinId, ConstRef, Module, Node, NodeId, Phase, Scalar, graph};
 
+#[derive(Clone, Copy)]
+pub(super) enum PriorMap {
+    Direct,
+    Truncated(NodeId),
+    Power(f64),
+}
+
+// Recognize §06's positive power bijection, including its log volume.
+// Matching just the preimage would discard other parameter-dependent weights.
+fn power(m: &Module, term: NodeId) -> Option<(Factor, NodeId, PriorMap)> {
+    let [base, volume] = *call(m, term, "sub")?.args else {
+        return None;
+    };
+    let f = factor(m, base)?;
+    if !matches!(
+        m.resolve(f.constructor),
+        "Gamma" | "InverseGamma" | "LogNormal" | "Exponential" | "Beta"
+    ) {
+        return None;
+    }
+    let [x, exponent] = *call(m, f.observed, "pow")?.args else {
+        return None;
+    };
+    let [constant, log_term] = *call(m, volume, "add")?.args else {
+        return None;
+    };
+    let abs = call(m, constant, "log")?.args[0];
+    let k = match m.node(call(m, abs, "abs")?.args[0]) {
+        Node::Lit(Scalar::Real(k)) => *k,
+        Node::Lit(Scalar::Int(k)) => *k as f64,
+        _ => return None,
+    };
+    let [coef, log_x] = *call(m, log_term, "mul")?.args else {
+        return None;
+    };
+    if k == 0.
+        || !k.is_finite()
+        || m.node(exponent) != &Node::Lit(Scalar::Real(1. / k))
+        || m.node(coef) != &Node::Lit(Scalar::Real((k - 1.) / k))
+        || !m.structural_eq(call(m, log_x, "log")?.args[0], x)
+    {
+        return None;
+    }
+    Some((f, x, PriorMap::Power(k)))
+}
+
 /// Recognize the support guard emitted for truncate. A conditional truncation
 /// can have a parameter-dependent mass, which must not disappear from the score.
-pub(super) fn extract(m: &Module, term: NodeId) -> Option<(Factor, Option<NodeId>)> {
+pub(super) fn extract(m: &Module, term: NodeId) -> Option<(Factor, PriorMap)> {
     if let Some(f) = factor(m, term) {
-        return Some((f, None));
+        return Some((f, PriorMap::Direct));
     }
     let [test, yes, no] = *call(m, term, "ifelse")?.args else {
         return None;
@@ -29,22 +75,31 @@ pub(super) fn extract(m: &Module, term: NodeId) -> Option<(Factor, Option<NodeId
     let [point, support] = *call(m, test, "in")?.args else {
         return None;
     };
-    let mut f = factor(m, yes)?;
-    let [guard, value, _] = *call(m, f.observed, "ifelse")?.args else {
+    let support = graph::resolve_ref(m, support).0;
+    let (mut f, guarded, transform) = if let Some(f) = factor(m, yes) {
+        let value = f.observed;
+        (f, value, PriorMap::Truncated(support))
+    } else if matches!(m.node(support), Node::Const(s) if m.resolve(*s) == "posreals") {
+        power(m, yes)?
+    } else {
+        return None;
+    };
+    let [guard, value, _] = *call(m, guarded, "ifelse")?.args else {
         return None;
     };
     if m.const_ref(call(m, no, "neg")?.args[0]) != Some(ConstRef::Builtin(BuiltinId::Inf))
         || !m.structural_eq(test, guard)
         || !m.structural_eq(value, point)
         || m.phase_of(support) != Some(Phase::Fixed)
-        || f.parameters
-            .iter()
-            .any(|&(_, p)| m.phase_of(p) != Some(Phase::Fixed))
+        || matches!(transform, PriorMap::Truncated(_))
+            && f.parameters
+                .iter()
+                .any(|&(_, p)| m.phase_of(p) != Some(Phase::Fixed))
     {
         return None;
     }
     f.observed = point;
-    Some((f, Some(graph::resolve_ref(m, support).0)))
+    Some((f, transform))
 }
 
 /// Interpolate between the endpoint probabilities of a fixed truncation.
@@ -63,6 +118,23 @@ pub(super) fn truncated(m: &Module, f: &Factor, support: NodeId, inverse: bool) 
         }
     };
     let x = Expr::Node(f.observed);
+    if law == "Cauchy" {
+        // The angle atan2(scale, x - location) is pi times the survival
+        // probability. Interpolate the angle to retain the upper tail.
+        let location = Expr::Node(parameter(m, f, "location")?);
+        let scale = Expr::Node(parameter(m, f, "scale")?);
+        let angle = |v| op("atan2", [scale.clone(), op("sub", [v, location.clone()])]);
+        let end = angle(hi);
+        let width = op("sub", [angle(lo), end.clone()]);
+        return Some(if inverse {
+            let tail = op("divide", [op("sub", [angle(x), end]), width]);
+            op("neg", [op("probit", [tail])])
+        } else {
+            let tail = op("invprobit", [op("neg", [x])]);
+            let a = op("add", [end, op("mul", [width, tail])]);
+            op("add", [location, op("divide", [scale, op("tan", [a])])])
+        });
+    }
     if law == "Exponential" {
         let rate = Expr::Node(parameter(m, f, "rate")?);
         let lo = op("max", [lo, num(0.)]);

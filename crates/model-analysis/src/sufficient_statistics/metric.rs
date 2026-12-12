@@ -4,11 +4,13 @@
 
 use super::{Expr, Factor, call, map, materialize, num, op, per_cell, poisson::flatten};
 use flatppl_core::{
-    Binding, Dim, MemberId, Module, Node, NodeId, Phase, Ref, RefNs, Scalar, Symbol, Type, graph,
+    Binding, Dim, Inputs, MemberId, Module, Node, NodeId, Phase, Ref, RefNs, Scalar, Symbol, Type,
+    graph,
 };
 use std::collections::{BTreeMap, HashMap};
 
 mod priors;
+use priors::PriorMap;
 
 pub struct GaussianProjection {
     /// Log likelihood plus the standard normal log density, and the original point.
@@ -158,18 +160,21 @@ fn transport(
     m: &mut Module,
     f: &Factor,
     block: Block,
-    support: Option<NodeId>,
+    transform: PriorMap,
     inverse: bool,
 ) -> Option<Expr> {
     let scalar = block.scalar;
-    if let Some(support) = support {
-        return priors::truncated(m, f, support, inverse);
-    }
+    let x = Expr::Node(f.observed);
+    let x = match transform {
+        PriorMap::Truncated(support) => return priors::truncated(m, f, support, inverse),
+        PriorMap::Power(_) if !scalar => return None,
+        PriorMap::Power(k) if inverse => op("pow", [x, num(1. / k)]),
+        _ => x,
+    };
     if !scalar && m.resolve(f.constructor) == "Dirichlet" {
         return priors::simplex(m, f, block.size, inverse);
     }
     let par = |name| parameter(m, f, name).map(Expr::Node);
-    let x = Expr::Node(f.observed);
     let unary = |name, x| {
         if scalar {
             op(name, [x])
@@ -185,7 +190,7 @@ fn transport(
         }
     };
     let law = m.resolve(f.constructor);
-    Some(match law {
+    let result = match law {
         "Normal" | "LogNormal" => {
             let (mu, sigma) = (par("mu")?, par("sigma")?);
             if inverse {
@@ -258,15 +263,65 @@ fn transport(
                 binary("add", lo, binary("mul", width, unary("invprobit", x)))
             }
         }
-        "Beta" | "Cauchy" | "Logistic" | "Gamma" if scalar => {
+        "Laplace" => {
+            let (loc, scale) = (par("location")?, par("scale")?);
+            let z = if inverse {
+                binary("divide", binary("sub", x, loc), scale)
+            } else {
+                x
+            };
+            // Reflect the upper half to evaluate both tails without 1 - CDF.
+            let args = [binary("lt", z.clone(), num(0.)), num(1.), num(-1.)];
+            let sign = if scalar {
+                op("ifelse", args)
+            } else {
+                map("ifelse", args)
+            };
+            let t = binary("mul", sign.clone(), z);
+            if inverse {
+                let p = binary("mul", num(0.5), unary("exp", t));
+                binary("mul", sign, unary("probit", p))
+            } else {
+                let p = unary("invprobit", t);
+                let q = unary("log", binary("mul", num(2.), p));
+                binary(
+                    "add",
+                    par("location")?,
+                    binary("mul", par("scale")?, binary("mul", sign, q)),
+                )
+            }
+        }
+        "Beta" | "Cauchy" | "Logistic" | "Gamma" => {
             let kernel = m.alloc(Node::Const(f.constructor));
-            let record = graph::build_record(m, &f.parameters);
             let name = if inverse {
                 "builtin_tonormal"
             } else {
                 "builtin_fromnormal"
             };
-            op(name, [Expr::Node(kernel), Expr::Node(record), x])
+            if scalar {
+                let record = graph::build_record(m, &f.parameters);
+                op(name, [Expr::Node(kernel), Expr::Node(record), x])
+            } else {
+                let mut fields = Vec::new();
+                let mut held = Vec::new();
+                for &(key, value) in &f.parameters {
+                    let value = match call(m, graph::resolve_ref(m, value).0, "vector") {
+                        Some(v) => {
+                            let [id] = *v.args else { return None };
+                            id
+                        }
+                        None if inverse && matches!(m.type_of(value), Some(Type::Array { .. })) => {
+                            return None;
+                        }
+                        None => value,
+                    };
+                    fields.push((key, materialize(m, Expr::Held(held.len()))));
+                    held.push(Expr::Node(value));
+                }
+                let record = graph::build_record(m, &fields);
+                let body = op(name, [Expr::Node(kernel), Expr::Node(record), Expr::Local]);
+                super::multivariate::held_cells(body, x, held)
+            }
         }
         "InverseGamma" if scalar => {
             // If X ~ InvGamma(a,b), 1/X ~ Gamma(a,b). Reverse the
@@ -296,7 +351,67 @@ fn transport(
             }
         }
         _ => return None,
+    };
+    Some(match transform {
+        PriorMap::Power(k) if !inverse => op("pow", [result, num(k)]),
+        _ => result,
     })
+}
+
+// For a broadcast Categorical, each row constructs its own probability
+// vector. Reuse that function and its broadcast axes for each component.
+fn category_probabilities(m: &mut Module, term: NodeId) -> Option<Expr> {
+    let [id] = *call(m, term, "sum")?.args else {
+        return None;
+    };
+    let cells = call(m, graph::resolve_ref(m, id).0, "broadcast")?;
+    let (head, operands) = cells.args.split_first()?;
+    let lambda = call(m, graph::resolve_ref(m, *head).0, "functionof")?;
+    let (Some(Inputs::Spec(inputs)), [body]) = (&lambda.inputs, lambda.args.as_ref()) else {
+        return None;
+    };
+    if inputs.len() != operands.len() {
+        return None;
+    }
+    let f = factor(m, *body)?;
+    if !matches!(m.resolve(f.constructor), "Categorical" | "Categorical0") {
+        return None;
+    }
+    let Node::Ref(label) = m.node(f.observed) else {
+        return None;
+    };
+    let i = inputs.iter().position(|(_, input)| input == label)?;
+    let data = operands[i];
+    if m.phase_of(data) != Some(Phase::Fixed) {
+        return None;
+    }
+    let Type::Array { shape, .. } = m.type_of(data)?.clone() else {
+        return None;
+    };
+    let probs = call(m, parameter(m, &f, "p")?, "vector")?.args.clone();
+    let (mut lambda, mut cells) = (lambda.clone(), cells.clone());
+    let mut columns = Vec::new();
+    for &p in probs.iter() {
+        lambda.args = vec![p].into();
+        let mut args = cells.args.to_vec();
+        args[0] = m.alloc(Node::Call(lambda.clone()));
+        cells.args = args.into();
+        let column = m.alloc(Node::Call(cells.clone()));
+        columns.push(flatten(Expr::Node(column), &shape)?);
+    }
+    Some(cat(columns))
+}
+
+// A zero-probability outcome contributes no score along a smooth parameter map.
+fn count_weight(n: Expr, variance: Expr) -> Expr {
+    map(
+        "ifelse",
+        [
+            map("iszero", [variance.clone()]),
+            num(0.0),
+            map("sqrt", [map("divide", [n, variance])]),
+        ],
+    )
 }
 
 // For independent observations F is block diagonal. In Normal (mu,sigma)
@@ -323,18 +438,6 @@ fn information(m: &Module, f: &Factor, dispersion: &mut Dispersion) -> Option<Ve
         return Some(vec![(white, op("ones", [op("sizeof", [observed])]))]);
     }
     let one = |a: Expr| map("divide", [num(1.0), a]);
-    // At a degenerate Bernoulli or zero-rate Poisson the observed score
-    // vanishes almost surely along a differentiable parameter map.
-    let count_weight = |n: Expr, variance: Expr| {
-        map(
-            "ifelse",
-            [
-                map("iszero", [variance.clone()]),
-                num(0.0),
-                map("sqrt", [map("divide", [n, variance])]),
-            ],
-        )
-    };
     let expand = |v: Expr| match m.type_of(f.observed)? {
         Type::Scalar(_) => Some(op("vector", [v])),
         Type::Array { shape, .. } if !shape.contains(&Dim::Dynamic) => {
@@ -443,6 +546,21 @@ fn information(m: &Module, f: &Factor, dispersion: &mut Dispersion) -> Option<Ve
                 },
             )?;
         }
+        // On the probability simplex sum(dp) = 0, so the cross term
+        // vanishes and the information is n * sum(dp[i]^2 / p[i]).
+        "Categorical" | "Categorical0"
+            if matches!(m.type_of(f.observed), Some(Type::Scalar(_))) =>
+        {
+            let p = Expr::Node(par("p")?);
+            terms.push((p.clone(), count_weight(num(1.), p)));
+        }
+        "Multinomial"
+            if fixed(par("n")?)
+                && matches!(m.type_of(f.observed), Some(Type::Array { shape, .. }) if shape.len() == 1) =>
+        {
+            let p = Expr::Node(par("p")?);
+            push(p.clone(), count_weight(Expr::Node(par("n")?), p))?;
+        }
         "Bernoulli" | "Binomial" => {
             let p = par("p")?;
             let trials = if m.resolve(f.constructor) == "Binomial" {
@@ -538,6 +656,11 @@ pub fn gaussian_projection(
     let mut weights = Vec::new();
     let mut dispersion = Dispersion::default();
     for term in terms(&m, likelihood) {
+        if let Some(p) = category_probabilities(&mut m, term) {
+            weights.push(count_weight(num(1.), p.clone()));
+            response.push(p);
+            continue;
+        }
         let f = factor(&m, term)
             .ok_or("Fisher needs independent observed factors. Cannot separate this likelihood.")?;
         let terms = information(&m, &f, &mut dispersion).ok_or_else(|| {
