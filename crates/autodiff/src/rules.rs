@@ -243,9 +243,6 @@ impl Template {
         step: &Step<'_>,
         bar: NodeId,
     ) -> Result<NodeId, Error> {
-        if matches!(self.dag.get(self.root), Term::App(head, _) if head == "GammaShape") {
-            return crate::gamma_shape::contribution(emitter, step, bar);
-        }
         if let Some(guarded) = self.instantiate_in_support(emitter, step, bar)? {
             return Ok(guarded);
         }
@@ -544,6 +541,9 @@ impl Template {
             ("ArrayShapePullback", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 crate::array_transforms::pullback(emitter, values.step, values.bar, slot)?
+            }
+            ("GammaShape", []) => {
+                crate::gamma_shape::contribution(emitter, values.step, values.bar)
             }
             ("BetaShape", [slot]) => crate::beta_shape::contribution(
                 emitter,
