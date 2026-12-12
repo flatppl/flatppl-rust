@@ -57,7 +57,7 @@ pub fn browser_poisson_rates(m: &mut Module, term: NodeId) -> Option<NodeId> {
 }
 
 // Map over rows so the last axis varies fastest without unrolling cells.
-fn flatten(value: Expr, shape: &[Dim]) -> Option<Expr> {
+pub(super) fn flatten(value: Expr, shape: &[Dim]) -> Option<Expr> {
     let [first, rest @ ..] = shape else {
         return None;
     };

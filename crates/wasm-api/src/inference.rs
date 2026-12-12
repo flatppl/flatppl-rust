@@ -22,6 +22,8 @@ struct TargetRequest {
     check_fixed_design: bool,
     #[serde(default, rename = "poissonFisher")]
     poisson_fisher: bool,
+    #[serde(default)]
+    fisher: bool,
     #[serde(default, rename = "fixedCalls")]
     fixed_calls: fixed::Fixed,
 }
@@ -36,6 +38,8 @@ struct Target {
     fixed_design_check: Option<String>,
     #[serde(rename = "poissonFisher", skip_serializing_if = "Option::is_none")]
     poisson_fisher: Option<PoissonFisher>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fisher: Option<Fisher>,
     dimension: u32,
     input: &'static str,
     outputs: Outputs,
@@ -63,6 +67,22 @@ struct PoissonFisher {
     path: String,
 }
 
+#[derive(Serialize)]
+struct Fisher {
+    inverse: Companion,
+    weights: Companion,
+    jvp: Companion,
+    vjp: Companion,
+}
+
+#[derive(Serialize)]
+struct Companion {
+    source: String,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direction: Option<String>,
+}
+
 /// Prepare `target` from a host-resolved source bundle. The returned numeric
 /// query consumes one flat real vector and returns its log density, gradient
 /// and model-coordinate point. The inverse query maps an interior model point
@@ -75,6 +95,8 @@ struct PoissonFisher {
 /// With `poissonFisher`, a recognized Poisson likelihood adds a separate
 /// query on `q` returning the flattened `rates`, the remaining log density
 /// (`residual`, including chart volume), and its `residualGradient`.
+/// With `fisher`, use independent standard normal coordinates and return the
+/// inverse prior map and likelihood metric products. Refuse incomplete maps.
 pub fn prepare_inference_target_str(input: &str) -> Result<String, String> {
     let request: TargetRequest =
         serde_json::from_str(input).map_err(|error| format!("request: {error}"))?;
@@ -182,7 +204,16 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         .insert("__model".into(), path.into());
     query.source = format!(
         "m=load_module(\"__model\")\n__selected=m.{alias}\nq=elementof(cartpow(reals,{dimension}))\n__free={unpack}\npoint={}\ninputs=q\noutputs=logdensityof(__selected,point)+({})\n",
-        chart.constrain, chart.log_det
+        if request.fisher {
+            "__free"
+        } else {
+            &chart.constrain
+        },
+        if request.fisher {
+            "0.0"
+        } else {
+            &chart.log_det
+        }
     );
     let expanded = derivatives::expand(&query, &query_path)?;
     query.source = expanded.source;
@@ -209,6 +240,84 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     ];
     let mut forward = flatppl_determinizer::determinize_before_ad(&forward, &roots)
         .map_err(|error| fail(error.reason))?;
+    let fisher = if request.fisher {
+        let err = || {
+            fail("Fisher requires a Bayesian update with a factored likelihood and continuous priors.".to_string())
+        };
+        let output = forward
+            .binding(forward.binding_by_name(roots[1]).unwrap())
+            .rhs;
+        let (likelihood, prior) = posterior
+            .then(|| split_posterior(&forward, output))
+            .flatten()
+            .map(|(l, p, _)| (l, p))
+            .ok_or_else(err)?;
+        let mut projection =
+            flatppl_determinizer::gaussian_projection(forward, roots, likelihood, prior, dimension)
+                .map_err(fail)?;
+        forward = projection.target;
+        for module in [&mut forward, &mut projection.response] {
+            sort_bindings(module);
+            let _ = flatppl_infer::infer(module);
+        }
+        let mut companion = |mut module: Module,
+                             name: &str,
+                             direction: Option<String>|
+         -> Result<Companion, Failure> {
+            let path = unique_path(&query, name);
+            sort_bindings(&mut module);
+            let _ = flatppl_infer::infer(&mut module);
+            let mut module = flatppl_determinizer::determinize_with_options(
+                &module,
+                &flatppl_infer::ModuleBundle::new(),
+                Some(&roots[..2]),
+                &Default::default(),
+            )
+            .map_err(|e| fail(e.reason))?;
+            flatppl_autodiff::prepare_source(&mut module);
+            sort_bindings(&mut module);
+            derivatives::register_data(&module, &path, &data_keys, &mut query.resolutions);
+            Ok(Companion {
+                source: flatppl_syntax::print(&module),
+                path,
+                direction,
+            })
+        };
+        let mut product = |name: &str,
+                           result: Result<Module, flatppl_autodiff::Error>|
+         -> Result<Companion, Failure> {
+            let mut module = result.map_err(|e| fail(format!("Fisher {name}: {e}")))?;
+            let args = module
+                .binding(module.binding_by_name(roots[0]).unwrap())
+                .rhs;
+            let direction = graph::expect_call(&module, args, BuiltinId::Tuple)
+                .and_then(|c| c.args.get(1))
+                .ok_or_else(err)?;
+            let Node::Ref(r) = module.node(*direction) else {
+                return Err(err());
+            };
+            let direction = module.resolve(r.name).to_string();
+            let id = module.binding_by_name(roots[1]).unwrap();
+            let pair = graph::expect_call(&module, module.binding(id).rhs, BuiltinId::Tuple)
+                .ok_or_else(err)?;
+            module.set_binding_rhs(id, pair.args[1]);
+            companion(module, name, Some(direction))
+        };
+        Some(Fisher {
+            jvp: product(
+                "__fisher_jvp",
+                flatppl_autodiff::jvp(&projection.response, &["q"]),
+            )?,
+            vjp: product(
+                "__fisher_vjp",
+                flatppl_autodiff::vjp(&projection.response, &["q"]),
+            )?,
+            weights: companion(projection.weights, "__fisher_weights", None)?,
+            inverse: companion(projection.inverse, "__fisher_inverse", None)?,
+        })
+    } else {
+        None
+    };
     let fixed_design_check = request
         .check_fixed_design
         .then(|| flatppl_determinizer::browser_gaussian_regression(&mut forward))
@@ -240,7 +349,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
             forward.for_each_child(node, |child| pending.push(child));
         }
     }
-    let poisson_fisher = if request.poisson_fisher && posterior {
+    let poisson_fisher = if request.poisson_fisher && posterior && !request.fisher {
         poisson_projection(&forward, roots, has_sample).map(|projection| {
             let path = unique_path(&query, "__inference_poisson_fisher");
             derivatives::register_data(&projection, &path, &data_keys, &mut query.resolutions);
@@ -259,7 +368,12 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     let inverse_chart = domain.chart("point").map_err(fail)?;
     let inverse_source = format!(
         "point=elementof({})\n__free={}\ninputs=point\noutputs={pack}\n",
-        inverse_chart.domain, inverse_chart.unconstrain
+        inverse_chart.domain,
+        if request.fisher {
+            "point"
+        } else {
+            &inverse_chart.unconstrain
+        }
     );
     let mut inverse =
         flatppl_syntax::parse(&inverse_source).map_err(|error| fail(error.message))?;
@@ -286,6 +400,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         dimension,
         fixed_design_check,
         poisson_fisher,
+        fisher,
         input: "q",
         outputs: Outputs {
             value: "value",
@@ -301,6 +416,16 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     })
 }
 
+fn split_posterior(forward: &Module, output: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
+    let [density, volume] = *graph::expect_call(forward, output, BuiltinId::Add)?.args else {
+        return None;
+    };
+    let [likelihood, prior] = *graph::expect_call(forward, density, BuiltinId::Add)?.args else {
+        return None;
+    };
+    Some((likelihood, prior, volume))
+}
+
 fn poisson_projection(
     forward: &Module,
     mut roots: [Symbol; 3],
@@ -312,14 +437,7 @@ fn poisson_projection(
     // The target appends chart volume to the density. A lowered Bayesian
     // update adds the likelihood to the prior, in that order. Only split
     // additions in the likelihood, never subexpressions of another factor.
-    let [density, volume] =
-        *graph::expect_call(forward, forward.binding(output).rhs, BuiltinId::Add)?.args
-    else {
-        return None;
-    };
-    let [likelihood, prior] = *graph::expect_call(forward, density, BuiltinId::Add)?.args else {
-        return None;
-    };
+    let (likelihood, prior, volume) = split_posterior(forward, forward.binding(output).rhs)?;
     let mut pending = vec![likelihood];
     let mut remaining = Vec::new();
     let mut rates = Vec::new();

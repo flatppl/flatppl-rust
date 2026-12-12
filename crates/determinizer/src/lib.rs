@@ -38,12 +38,12 @@ pub use driver::{
     determinize_with_sampling_report_and_rules, lowered_stage, prepare_graph_requests,
 };
 pub use flatppl_model_analysis::{
-    AnalysisError, ConjugateMatch, ConjugateRowId, CoordinatePrecision, GroupPartition,
-    IncrementalScorePlan, IncrementalTerm, InputArray, InputCell, InputPath, ModelAnalysis,
-    NormalCoordinate, NormalCoordinateQueries, NormalCoordinatesQueries, OutputTerm,
+    AnalysisError, ConjugateMatch, ConjugateRowId, CoordinatePrecision, GaussianProjection,
+    GroupPartition, IncrementalScorePlan, IncrementalTerm, InputArray, InputCell, InputPath,
+    ModelAnalysis, NormalCoordinate, NormalCoordinateQueries, NormalCoordinatesQueries, OutputTerm,
     PreparationOptions, PreparedLikelihood, RealPrecision, ReductionDecision, ReductionOutcome,
-    ReductionReport, browser_gaussian_regression, browser_poisson_rates, prepare_fixed_likelihood,
-    prepare_fixed_likelihood_for_precision, sufficient_statistics,
+    ReductionReport, browser_gaussian_regression, browser_poisson_rates, gaussian_projection,
+    prepare_fixed_likelihood, prepare_fixed_likelihood_for_precision, sufficient_statistics,
     sufficient_statistics_for_target, sufficient_statistics_with_report,
 };
 pub use graph_calls::specialize as specialize_graph_calls;

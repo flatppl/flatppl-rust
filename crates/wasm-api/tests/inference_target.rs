@@ -21,6 +21,20 @@ fn assert_true(target: &Value, point: &str, predicate: &str) {
         sources["projection"] = projection["source"].clone();
         source.push_str(&format!("f=load_module(\"projection\",q={point})\n"));
     }
+    if let Some(metric) = target.get("fisher") {
+        for key in ["inverse", "weights", "jvp", "vjp"] {
+            sources[format!("metric_{key}")] = metric[key]["source"].clone();
+        }
+        source.push_str(&format!(
+            "z=load_module(\"metric_inverse\",q=u.outputs)\nw=load_module(\"metric_weights\",q={point})\n"
+        ));
+        for (key, direction) in [("jvp", 2.0), ("vjp", 3.0)] {
+            let name = metric[key]["direction"].as_str().unwrap();
+            source.push_str(&format!(
+                "{key}_product=load_module(\"metric_{key}\",q={point},{name}=[{direction:.1}])\n"
+            ));
+        }
+    }
     source.push_str(&format!("outputs={predicate}\n"));
     let mut module = flatppl_syntax::parse(&source).unwrap();
     let sources = serde_json::from_value(sources).unwrap();
@@ -53,6 +67,39 @@ fn assert_true(target: &Value, point: &str, predicate: &str) {
         text.contains("stablehlo.constant dense<true>"),
         "{text}\n{target}"
     );
+}
+
+#[test]
+fn fisher_uses_standard_prior_coordinates_for_both_products() {
+    let source = "x~Normal(1.0,2.0)\ny~Normal(x,0.5)\nP=bayesupdate(likelihoodof(kernelof(y,x),1.0),lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+    // At z=1/4, x=1+2z=1.5. The prior gradient is -z, the likelihood adds -4.
+    assert_true(
+        &target,
+        "[0.25]",
+        "sum(abs.([m.outputs.point.x-1.5,z.outputs[1]-0.25,m.outputs.grad[1]+4.25,w.outputs[1]-2.0,jvp_product.outputs[1]-4.0,vjp_product.outputs[1]-6.0]))<1e-10",
+    );
+}
+
+#[test]
+fn fisher_refuses_to_drop_a_non_likelihood_weight_or_an_unsupported_observation() {
+    for source in [
+        "w(x)=logdensityof(Poisson(exp(x)),3)\nP=logweighted(w,Normal(0.0,1.0))",
+        "x~Normal(1.0,2.0)\ny~Cauchy(x,1.0)\nP=bayesupdate(likelihoodof(kernelof(y,x),1.0),lawof((x=x)))",
+        "x~Normal(0.0,1.0)\ny~Normal(x,1.0)\nw(p)=-p.x^2\nP=bayesupdate(likelihoodof(kernelof(y,x),1.0),logweighted(w,lawof((x=x))))",
+    ] {
+        let response = prepare_inference_target_str(
+            &json!({"source":source,"target":"P","fisher":true}).to_string(),
+        )
+        .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("Fisher")),
+            "{response}"
+        );
+    }
 }
 
 #[test]
