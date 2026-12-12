@@ -830,7 +830,7 @@ fn student_information(m: &mut Module, term: NodeId) -> Option<Vec<(Expr, Expr)>
     let nu = rows.parameter(m, parameter(m, &f, "nu")?)?;
     let fixed = |id| m.phase_of(id) == Some(Phase::Fixed);
     let mut result = vec![];
-    if priors::infinite_df(m, nu) {
+    if priors::positive_infinity(m, nu) {
         for (v, info) in [(mu, n), (sigma, 2. * n)] {
             if !fixed(v) {
                 result.push((
