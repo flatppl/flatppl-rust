@@ -353,6 +353,13 @@ fn poisson_projection_keeps_the_chart_volume_and_original_score() {
         "[log(2.0)]",
         "land(abs(f.outputs.rates[1]-2.0)<1e-12,land(abs(f.outputs.residual-log(4.0)+4.0)<1e-12,land(abs(f.outputs.residualGradient[1]+3.0)<1e-12,abs(m.outputs.grad[1]+5.0)<1e-12)))",
     );
+    let map =
+        prepare_request(json!({"source":source,"target":"P","poissonFisher":true,"fit":"map"}));
+    assert_true(
+        &map,
+        "[2.0]",
+        "sum(abs.([f.outputs.rates[1]-2.0,f.outputs.residual-log(2.0)+4.0,f.outputs.residualGradient[1]+2.0,m.outputs.grad[1]+3.0]))<1e-12",
+    );
 }
 
 #[test]

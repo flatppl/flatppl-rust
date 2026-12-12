@@ -114,7 +114,8 @@ struct Companion {
 /// to true with the same fixed data. Otherwise prepare with the flag off.
 /// With `poissonFisher`, a recognized Poisson likelihood adds a separate
 /// query on `q` returning the flattened `rates`, the remaining log density
-/// (`residual`, including chart volume), and its `residualGradient`.
+/// (`residual`), and its `residualGradient`. Sampling includes chart volume.
+/// Rectangular MAP fits use model coordinates without that volume.
 /// With `fisher`, use independent standard normal coordinates and return the
 /// inverse prior map and likelihood metric products. Refuse incomplete maps.
 /// With `fit`, evaluate the original density (`map`) or only the likelihood
@@ -436,7 +437,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         }
     }
     let poisson_fisher =
-        if request.poisson_fisher && posterior && !request.fisher && request.fit.is_none() {
+        if request.poisson_fisher && posterior && !request.fisher && !mle && !charted {
             poisson_projection(&forward, roots, has_sample).map(|projection| {
                 let path = unique_path(&query, "__inference_poisson_fisher");
                 derivatives::register_data(&projection, &path, &data_keys, &mut query.resolutions);
