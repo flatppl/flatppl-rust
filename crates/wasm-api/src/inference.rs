@@ -24,6 +24,8 @@ struct TargetRequest {
     poisson_fisher: bool,
     #[serde(default)]
     fisher: bool,
+    #[serde(default)]
+    geometric: bool,
     #[serde(default, rename = "fixedCalls")]
     fixed_calls: fixed::Fixed,
 }
@@ -69,6 +71,10 @@ struct PoissonFisher {
 
 #[derive(Serialize)]
 struct Fisher {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordinates: Option<Companion>,
+    #[serde(rename = "localGeometry", skip_serializing_if = "std::ops::Not::not")]
+    local_geometry: bool,
     #[serde(rename = "nb2Dispersions")]
     nb2_dispersions: usize,
     inverse: Companion,
@@ -254,9 +260,12 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
             .flatten()
             .map(|(l, p, _)| (l, p))
             .ok_or_else(err)?;
-        let mut projection =
-            flatppl_determinizer::gaussian_projection(forward, roots, likelihood, prior, dimension)
-                .map_err(fail)?;
+        let project = if request.geometric {
+            flatppl_determinizer::geometric_projection
+        } else {
+            flatppl_determinizer::gaussian_projection
+        };
+        let mut projection = project(forward, roots, likelihood, prior, dimension).map_err(fail)?;
         forward = projection.target;
         for module in [&mut forward, &mut projection.response] {
             sort_bindings(module);
@@ -315,6 +324,16 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
                 "__fisher_vjp",
                 flatppl_autodiff::vjp(&projection.response, &["q"]),
             )?,
+            local_geometry: projection.local_geometry,
+            coordinates: if request.geometric {
+                Some(companion(
+                    projection.response,
+                    "__fisher_coordinates",
+                    None,
+                )?)
+            } else {
+                None
+            },
             weights: companion(projection.weights, "__fisher_weights", None)?,
             inverse: companion(projection.inverse, "__fisher_inverse", None)?,
         })

@@ -25,6 +25,8 @@ pub struct GaussianProjection {
     pub weights: Module,
     /// Number of NegativeBinomial2 dispersion coordinates at the end of the response.
     pub nb2_dispersions: usize,
+    /// Some coupled likelihoods only admit local whitening in this representation.
+    pub local_geometry: bool,
 }
 
 fn factor(m: &Module, term: NodeId) -> Option<Factor> {
@@ -525,6 +527,14 @@ fn category_probabilities(m: &mut Module, term: NodeId) -> Option<Expr> {
     Some(cat(columns))
 }
 
+// Zero-probability outcomes have zero score. Keep sqrt and its derivative
+// finite in both arms of the broadcast, including rounded probabilities.
+fn probability_root(p: Expr) -> Expr {
+    let zero = map("iszero", [p.clone()]);
+    let safe = map("ifelse", [zero.clone(), num(1.), p]);
+    map("ifelse", [zero, num(0.), map("sqrt", [safe])])
+}
+
 // A zero-probability outcome contributes no score along a smooth parameter map.
 fn count_weight(n: Expr, variance: Expr) -> Expr {
     map(
@@ -539,7 +549,12 @@ fn count_weight(n: Expr, variance: Expr) -> Expr {
 
 // For independent observations F is block diagonal. In Normal (mu,sigma)
 // coordinates the two scores are orthogonal with information 1/s² and 2/s².
-fn information(m: &Module, f: &Factor, dispersion: &mut Dispersion) -> Option<Vec<(Expr, Expr)>> {
+fn information(
+    m: &Module,
+    f: &Factor,
+    dispersion: &mut Dispersion,
+    geometric: bool,
+) -> Option<Vec<(Expr, Expr)>> {
     if m.phase_of(f.observed) != Some(Phase::Fixed) {
         return None;
     }
@@ -570,13 +585,6 @@ fn information(m: &Module, f: &Factor, dispersion: &mut Dispersion) -> Option<Ve
         _ => None,
     };
     let mut terms = Vec::new();
-    let mut push = |value: Expr, weight: Expr| -> Option<()> {
-        if matches!(&value,Expr::Node(id) if fixed(*id)) {
-            return Some(());
-        }
-        terms.push((expand(value)?, expand(weight)?));
-        Some(())
-    };
     // The determinizer also recognizes matrix predictors in written-out
     // broadcasts. Use the Fisher information in linear predictor coordinates.
     let eta = || {
@@ -589,6 +597,99 @@ fn information(m: &Module, f: &Factor, dispersion: &mut Dispersion) -> Option<Ve
         ))
     };
     let law = m.resolve(f.constructor);
+    // geoVI needs finite displacements in observation space. Use coordinates
+    // whose derivative is the Fisher square root. MGVI only needs the derivative.
+    if geometric {
+        let v = |name| par(name).map(Expr::Node);
+        let twice = |x| map("mul", [num(2.), x]);
+        let root = |x| map("sqrt", [x]);
+        let mut coordinate = |x| {
+            terms.push((expand(x)?, expand(num(1.))?));
+            Some(())
+        };
+        match law {
+            "Normal" | "LogNormal" | "NormalGLM" if !fixed(par("sigma")?) => {
+                let s = v("sigma")?;
+                let log_s = map("log", [s.clone()]);
+                if law != "NormalGLM" && fixed(par("mu")?) {
+                    coordinate(map("mul", [num(std::f64::consts::SQRT_2), log_s]))?;
+                } else {
+                    // Frank et al. (2021), Appendix A, Eq. A5. The pullback
+                    // equals Fisher in expectation over the observation.
+                    let y = if law == "LogNormal" {
+                        map("log", [observed.clone()])
+                    } else {
+                        observed.clone()
+                    };
+                    let mu = if law == "NormalGLM" { eta()? } else { v("mu")? };
+                    coordinate(map("divide", [map("sub", [y, mu]), s]))?;
+                    coordinate(log_s)?;
+                    dispersion.local = true;
+                }
+            }
+            "Poisson" | "ContinuedPoisson" => coordinate(twice(root(v("rate")?)))?,
+            "Exponential" => coordinate(map("log", [v("rate")?]))?,
+            "PoissonLogGLM" => coordinate(twice(map("exp", [map("mul", [num(0.5), eta()?])])))?,
+            "NegativeBinomial2" if fixed(par("psi")?) => {
+                let u = map("divide", [v("mu")?, v("psi")?]);
+                coordinate(twice(map(
+                    "mul",
+                    [root(v("psi")?), map("asinh", [root(u)])],
+                )))?;
+            }
+            "Bernoulli" | "Binomial" | "BernoulliLogitGLM" | "BinomialLogitGLM" => {
+                let trials = match par("n") {
+                    Some(n) if fixed(n) => root(Expr::Node(n)),
+                    Some(_) => return None,
+                    _ => num(1.),
+                };
+                // Center asin(sqrt(p)) at pi/4. The equivalent half-angle
+                // forms avoid differentiating asin at one or exp at a large logit.
+                let angle = if law.ends_with("GLM") {
+                    let quarter = map("mul", [num(0.25), eta()?]);
+                    map("atan", [map("tanh", [quarter])])
+                } else {
+                    let p = v("p")?;
+                    let q = map("sub", [num(1.), p.clone()]);
+                    let difference = map("sub", [probability_root(p), probability_root(q)]);
+                    map(
+                        "asin",
+                        [map(
+                            "mul",
+                            [num(std::f64::consts::FRAC_1_SQRT_2), difference],
+                        )],
+                    )
+                };
+                coordinate(twice(map("mul", [trials, angle])))?;
+            }
+            "Categorical" | "Categorical0"
+                if matches!(m.type_of(f.observed), Some(Type::Scalar(_))) =>
+            {
+                let p = v("p")?;
+                terms.push((
+                    twice(probability_root(p.clone())),
+                    op("ones", [op("sizeof", [p])]),
+                ));
+            }
+            "Multinomial"
+                if fixed(par("n")?)
+                    && matches!(m.type_of(f.observed), Some(Type::Array{shape,..}) if shape.len()==1) =>
+            {
+                coordinate(twice(probability_root(map("mul", [v("n")?, v("p")?]))))?;
+            }
+            _ => {}
+        }
+        if !terms.is_empty() {
+            return Some(terms);
+        }
+    }
+    let mut push = |value: Expr, weight: Expr| -> Option<()> {
+        if matches!(&value,Expr::Node(id) if fixed(*id)) {
+            return Some(());
+        }
+        terms.push((expand(value)?, expand(weight)?));
+        Some(())
+    };
     match law {
         "Normal" | "LogNormal" | "NormalGLM" => {
             let sigma = par("sigma")?;
@@ -780,9 +881,12 @@ fn student_information(m: &mut Module, term: NodeId) -> Option<Vec<(Expr, Expr)>
                 ),
             ],
         );
+        // Use relative changes for positive degrees of freedom. Multiplying
+        // the square root by nu preserves Fisher in the log coordinate.
+        let root = weight(op("sub", [op("mul", [num(0.25), diff]), correction]));
         result.push((
-            Expr::Node(nu),
-            weight(op("sub", [op("mul", [num(0.25), diff]), correction])),
+            op("log", [Expr::Node(nu)]),
+            op("mul", [Expr::Node(nu), root]),
         ));
     }
     Some(result)
@@ -790,6 +894,7 @@ fn student_information(m: &mut Module, term: NodeId) -> Option<Vec<(Expr, Expr)>
 
 #[derive(Default)]
 struct Dispersion {
+    local: bool,
     means: Vec<Expr>,
     shapes: Vec<Expr>,
     count: usize,
@@ -806,11 +911,33 @@ fn project(m: &Module, value: NodeId, roots: &[Symbol]) -> Module {
 /// supplies the likelihood and prior *separately*. Never infer a prior from
 /// the shapes of arbitrary summands in a log density.
 pub fn gaussian_projection(
+    m: Module,
+    roots: [Symbol; 3],
+    likelihood: NodeId,
+    prior: NodeId,
+    dimension: u32,
+) -> Result<GaussianProjection, String> {
+    projection(m, roots, likelihood, prior, dimension, false)
+}
+
+/// Use finite observation coordinates for geometric variational inference.
+pub fn geometric_projection(
+    m: Module,
+    roots: [Symbol; 3],
+    likelihood: NodeId,
+    prior: NodeId,
+    dimension: u32,
+) -> Result<GaussianProjection, String> {
+    projection(m, roots, likelihood, prior, dimension, true)
+}
+
+fn projection(
     mut m: Module,
     roots: [Symbol; 3],
     likelihood: NodeId,
     prior: NodeId,
     dimension: u32,
+    geometric: bool,
 ) -> Result<GaussianProjection, String> {
     let q = m.symbol("q").unwrap();
     let input = m.binding(m.binding_by_name(roots[0]).unwrap()).rhs;
@@ -862,26 +989,30 @@ pub fn gaussian_projection(
     let mut weights = Vec::new();
     let mut dispersion = Dispersion::default();
     for term in terms(&m, likelihood) {
-        if let Some(p) = category_probabilities(&mut m, term) {
-            weights.push(count_weight(num(1.), p.clone()));
-            response.push(p);
+        if let Some((p, n)) = category_probabilities(&mut m, term)
+            .map(|p| (p, 1.))
+            .or_else(|| mixtures::probabilities(&mut m, term))
+        {
+            if geometric {
+                weights.push(op("ones", [op("sizeof", [p.clone()])]));
+                response.push(map("mul", [num(2. * n.sqrt()), probability_root(p)]));
+            } else {
+                weights.push(count_weight(num(n), p.clone()));
+                response.push(p);
+            }
             continue;
         }
         if let Some(parts) = student_information(&mut m, term) {
+            dispersion.local |= geometric;
             for (r, w) in parts {
                 response.push(op("vector", [r]));
                 weights.push(op("vector", [w]));
             }
             continue;
         }
-        if let Some((p, n)) = mixtures::probabilities(&mut m, term) {
-            weights.push(count_weight(num(n), p.clone()));
-            response.push(p);
-            continue;
-        }
         let f = factor(&m, term)
             .ok_or("Fisher needs independent observed factors. Cannot separate this likelihood.")?;
-        let terms = information(&m, &f, &mut dispersion).ok_or_else(|| {
+        let terms = information(&m, &f, &mut dispersion, geometric).ok_or_else(|| {
             format!(
                 "Fisher information is unavailable for this {} likelihood.",
                 m.resolve(f.constructor)
@@ -964,6 +1095,7 @@ pub fn gaussian_projection(
     Ok(GaussianProjection {
         inverse,
         nb2_dispersions: dispersion.count,
+        local_geometry: geometric && (dispersion.local || dispersion.count > 0),
         response: project(&m, response, &roots[..2]),
         weights: project(&m, weights, &roots[..2]),
         target: project(&m, score, &roots),
