@@ -26,6 +26,7 @@ mod pathwise;
 mod probability_scan;
 mod record;
 mod recurrence;
+mod rule_program;
 mod rules;
 mod scan;
 mod source;
@@ -253,17 +254,7 @@ pub enum Mode {
     Jvp,
 }
 
-/// One derivative rule key: the catalog (`Pullback` or `Pushforward`), the
-/// operation, its operand count and the operand slot, counted from 0.
-///
-/// `None` marks a rule variable that matches any value.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct RuleKey {
-    pub catalog: &'static str,
-    pub op: Option<String>,
-    pub arity: Option<usize>,
-    pub slot: Option<usize>,
-}
+pub use rule_program::RuleKey;
 
 /// Tab-separated fields, with `*` for a rule variable.
 impl fmt::Display for RuleKey {
@@ -283,7 +274,7 @@ impl fmt::Display for RuleKey {
 
 /// Every rule key the derivative rule program defines, sorted.
 pub fn rule_catalog() -> Result<Vec<RuleKey>, Error> {
-    rules::catalog()
+    rule_program::catalog().map_err(|e| Error::new(None, e))
 }
 
 /// The rule keys that a derivative of `module` with respect to `wrt` loads, sorted.
