@@ -15,6 +15,7 @@ const PROGRAMS: &[(&str, &str)] = &[
     ),
     ("concat.egg", include_str!("rules/concat.egg")),
     ("conjugacy.egg", include_str!("rules/conjugacy.egg")),
+    ("fixed_counts.egg", include_str!("rules/fixed_counts.egg")),
     ("fixed_poisson.egg", include_str!("rules/fixed_poisson.egg")),
     ("gaussian.egg", include_str!("rules/gaussian.egg")),
     ("glm.egg", include_str!("rules/glm.egg")),
