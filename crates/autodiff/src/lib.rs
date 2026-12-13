@@ -1521,7 +1521,7 @@ impl<'a> Plan<'a> {
             .map(|(key, _, args)| (key, args))
         {
             (head, args.to_vec(), true)
-        } else if op == "solve_triangular" && call.args.len() >= 2 {
+        } else if op == "solve_triangular" && call.args.len() == 4 {
             (op, call.args[..2].to_vec(), false)
         } else if matches!(call.head, CallHead::User(_)) && op != "user call" {
             (op, call.args.to_vec(), false)

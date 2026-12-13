@@ -98,6 +98,12 @@ pub fn call(m: &mut Module, op: BuiltinId, args: &[NodeId]) -> NodeId {
     }))
 }
 
+/// Extract the main diagonal of a matrix.
+pub fn main_diagonal(m: &mut Module, matrix: NodeId) -> NodeId {
+    let zero = m.alloc(Node::Lit(crate::Scalar::Int(0)));
+    call(m, BuiltinId::Diag, &[matrix, zero])
+}
+
 /// If `id` is a builtin call with head named `name`, return its [`Call`].
 pub fn expect_builtin_call<'a>(m: &'a Module, id: NodeId, name: &str) -> Option<&'a Call> {
     let Node::Call(c) = m.node(id) else {

@@ -236,14 +236,7 @@ fn normalize_builtin_call(m: &mut Module, id: NodeId) -> Option<NodeId> {
     }
     let mut call = call.clone();
     let names: Vec<_> = names.iter().map(|name| m.intern(name)).collect();
-    let args = crate::kernel::bind_optional_call_args(
-        m,
-        &names,
-        arity.min,
-        &call.args,
-        &call.named,
-        false,
-    )?;
+    let args = crate::kernel::bind_call_args(m, &names, &call.args, &call.named, false)?;
     if call.named.is_empty() && call.args.as_ref() == args {
         return None;
     }

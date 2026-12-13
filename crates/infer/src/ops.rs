@@ -7987,6 +7987,7 @@ fn broadcast_type(
     // type, a scalar rides along unchanged (every current §09 sig has a fixed
     // cell type, but lowering against the cell args keeps a future
     // `RealOrComplexOfArg` / `DomainMap` row correct).
+    let head_node = resolve_binding_refs(inf, head_node);
     if inf.module_catalogue_ref(head_node).is_some() {
         // A cell is an ordinary call (§04): a table contributes its row record, keyword
         // cells bind by name, and a sole record cell auto-splats.
@@ -7998,6 +7999,9 @@ fn broadcast_type(
             .iter()
             .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
             .collect();
+        if let Some(ty) = user_arity_check(inf, id, head_node, &cell_args, &cell_named) {
+            return Ready(ty);
+        }
         let bound = crate::callable::interface(inf, head_node).and_then(|interface| {
             normalize_arguments(
                 inf.module,
@@ -8173,9 +8177,11 @@ fn broadcast_type(
                 .iter()
                 .map(|(name, node, ty, phase)| (*name, *node, cell_arg(ty), *phase))
                 .collect();
-            let cells = op_id
-                .and_then(|op| normalize_keyword_args(inf.module, op, &cells, &cell_named))
-                .unwrap_or(cells);
+            if let Some(ty) = arity_check(inf, id, op, &cells, &cell_named) {
+                return Ready(ty);
+            }
+            let cells =
+                normalize_keyword_args(inf.module, op, &cells, &cell_named).unwrap_or(cells);
             if let Some(ty) =
                 op_id.and_then(|op| refuse_argument_outside_declared_shape(inf, op, &cells, true))
             {

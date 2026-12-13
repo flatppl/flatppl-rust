@@ -856,7 +856,7 @@ fn runtime_status_keeps_authored_zero_outputs_in_scalar_and_batched_exports()
         (
             "e=standard_module(\"ext-linear-algebra\",\"0.1\")\n\
           z=lengthof(filter(fn(_ > 2),[1]))\nx=external(reals)\n\
-          inputs=x\noutputs=e.rank(fill(x,[z,z]))",
+          inputs=x\noutputs=e.rank(fill(x,[z,z]), -1.0, 0.0)",
             1,
             vec![12],
         ),
