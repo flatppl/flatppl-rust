@@ -2690,6 +2690,64 @@ pub(crate) fn binomial_logit_score(
     e.add(&linear, &common)
 }
 
+/// Guard each unused logarithm before differentiation. For one probability
+/// shared by many cells, guard the two endpoints once and mask the cells
+/// that need the singular term. This keeps both logs scalar.
+pub(crate) fn binomial_probability_score(
+    e: &mut Emitter,
+    p: &Value,
+    successes: &Value,
+    failures: &Value,
+    coefficients: &Value,
+    support: Option<&Value>,
+) -> Value {
+    let shared = failures.ty != MlirTy::Scalar
+        && (p.ty == MlirTy::Scalar
+            || matches!(&p.ty, MlirTy::Ranked(dims) if dims.iter().all(|d| *d == Some(1))));
+    let zero = e.scalar(0.0);
+    let one = e.scalar(1.0);
+    let (p, skip_success, skip_failure) = if shared {
+        (
+            p.clone(),
+            e.compare("EQ", p, &zero),
+            e.compare("EQ", p, &one),
+        )
+    } else {
+        let safe = if let Some(valid) = support {
+            let half = e.scalar(0.5);
+            e.select(valid, p, &half)
+        } else {
+            p.clone()
+        };
+        (
+            safe,
+            e.compare("EQ", successes, &zero),
+            e.compare("EQ", failures, &zero),
+        )
+    };
+    let safe = e.select(&skip_success, &one, &p);
+    let log_p = e.log(&safe);
+    let safe = e.select(&skip_failure, &zero, &p);
+    let neg_p = e.neg(&safe);
+    let log_q = e.log1p(&neg_p);
+    let first = e.mul(successes, &log_p);
+    let second = e.mul(failures, &log_q);
+    let score = e.add(coefficients, &first);
+    let score = e.add(&score, &second);
+    if !shared {
+        return score;
+    }
+
+    let has_success = e.compare("GT", successes, &zero);
+    let has_failure = e.compare("GT", failures, &zero);
+    let impossible_success = e.and(&skip_success, &has_success);
+    let impossible_failure = e.and(&skip_failure, &has_failure);
+    let impossible = e.or(&impossible_success, &impossible_failure);
+    let inf = e.inf_like(&score);
+    let outside = e.neg(&inf);
+    e.select(&impossible, &outside, &score)
+}
+
 /// §08 Binomial: `log f = logC(n, k) + k * log(p) + (n - k) * log(1 - p)`,
 /// with `logC(n, k) = -log1p(n) - log B(k + 1, n - k + 1)`, which equals
 /// `lgamma(n+1) - lgamma(k+1) - lgamma(n-k+1)`. `n - k` is computed once and its
@@ -2725,8 +2783,6 @@ fn binomial_mass(
     let one = e.scalar(1.0);
 
     let n_minus_k = e.sub(&n, &v);
-    let no_successes = e.compare("EQ", &v, &zero);
-    let no_failures = e.compare("EQ", &n_minus_k, &zero);
     // logC(n, k) = -log1p(n) - log B(k + 1, n - k + 1): no large log-gammas cancel.
     let log_choose_nk = fixed_log_choose.unwrap_or_else(|| {
         let k_plus_one = e.add(&v, &one);
@@ -2736,6 +2792,8 @@ fn binomial_mass(
         let neg_log1p_n = e.neg(&log1p_n);
         let coefficient = e.sub(&neg_log1p_n, &log_beta);
         // C(n, 0) and C(n, n) are one. Roundoff here can erase either logit tail.
+        let no_successes = e.compare("EQ", &v, &zero);
+        let no_failures = e.compare("EQ", &n_minus_k, &zero);
         let endpoint = e.or(&no_successes, &no_failures);
         e.select(&endpoint, &zero, &coefficient)
     });
@@ -2756,22 +2814,8 @@ fn binomial_mass(
         }
         Success::Probability(prob) => prob,
     };
-    let half = e.scalar(0.5);
-    let prob = e.select(&supported, &prob, &half);
-    // A zero exponent contributes log(1), even when its probability is zero.
-    // Guard before log so its unused singular derivative cannot poison AD.
-    let safe_prob = e.select(&no_successes, &one, &prob);
-    let log_p = e.log(&safe_prob);
-    let k_log_p = e.mul(&v, &log_p);
-
-    // log1p(-p), not log(1 - p), for the reason in [`beta_logpdf`].
-    let safe_prob_complement = e.select(&no_failures, &zero, &prob);
-    let neg_prob = e.neg(&safe_prob_complement);
-    let log_one_minus_p = e.log1p(&neg_prob);
-    let n_minus_k_log_one_minus_p = e.mul(&n_minus_k, &log_one_minus_p);
-
-    let t2 = e.add(&log_choose_nk, &k_log_p);
-    let score = e.add(&t2, &n_minus_k_log_one_minus_p);
+    let score =
+        binomial_probability_score(e, &prob, &v, &n_minus_k, &log_choose_nk, Some(&supported));
     Ok(outside_count_support(e, &supported, &score))
 }
 

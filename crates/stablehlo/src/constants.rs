@@ -11,6 +11,10 @@ pub(super) type Constant = Arc<[Scalar]>;
 // Bound newly materialized fixed tables and remembered index vectors.
 pub(super) const MAX_FOLDED_ELEMENTS: usize = 4096;
 
+pub(super) fn log_choose(n: i64, k: i64) -> f64 {
+    libm::lgamma(n as f64 + 1.0) - libm::lgamma(k as f64 + 1.0) - libm::lgamma((n - k) as f64 + 1.0)
+}
+
 impl Emitter<'_> {
     /// Read statically valid scalar posterior parameters at reporting precision.
     /// Runtime data and vector parameters keep the symbolic family in the report.
@@ -265,9 +269,7 @@ impl Emitter<'_> {
                 let result = if k < 0 || k > n {
                     0.0
                 } else {
-                    libm::lgamma(n as f64 + 1.0)
-                        - libm::lgamma(k as f64 + 1.0)
-                        - libm::lgamma((n - k) as f64 + 1.0)
+                    log_choose(n, k)
                 };
                 Some(Scalar::Real(result))
             })

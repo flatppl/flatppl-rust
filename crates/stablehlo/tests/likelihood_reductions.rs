@@ -147,7 +147,11 @@ fn returned_constant(ir: &str, dtype: Dtype) -> f64 {
         .lines()
         .find_map(|line| line.trim().strip_prefix("return "))
         .unwrap();
-    let mut name = returned.split_whitespace().next().unwrap();
+    let mut name = returned
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_end_matches(',');
     let reduction_prefix = format!("{name} = stablehlo.reduce(");
     if let Some(input) = ir
         .lines()
@@ -206,6 +210,57 @@ fn assert_fixed(distribution: &str, data: &str, count: usize, expected: f64) {
             (actual - expected).abs() <= tolerance * expected.abs().max(1.0),
             "{distribution}: {actual} != {expected}\n{ir}"
         );
+    }
+}
+
+#[test]
+fn binomial_reduction_keeps_each_batch_trial_count() {
+    let source = "score(n,p) = logdensityof(iid(Binomial(n,p),3),[2,3,1])\n\
+                  outputs=sum(score.([3,5,7],0.5))";
+    // At p = 1/2, each group has 2^(3n) equiprobable outcomes.
+    let expected = (9.0_f64 * 500.0 * 5145.0).ln() - 45.0 * std::f64::consts::LN_2;
+    for (dtype, eps) in [
+        (Dtype::F32, f32::EPSILON as f64),
+        (Dtype::F64, f64::EPSILON),
+    ] {
+        let ir = emit(source, dtype);
+        assert!(
+            (returned_constant(&ir, dtype) - expected).abs() <= 8.0 * eps * expected.abs(),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn binomial_reduction_preserves_live_inputs_and_impossible_groups() {
+    let source = "p=elementof(unitinterval)\nn=[2,3,5]\nk=[3,3,3]\n\
+                  score(n,p)=logdensityof(iid(Binomial(n,p),3),k)\n\
+                  inputs=p\noutputs=score.(n,p)";
+    // The first group is impossible, but the other two still admit a summary.
+    let ir = emit(source, Dtype::F64);
+    assert!(!ir.contains("tensor<3x3xf64>"), "{ir}");
+    for pair in ["(n,p)", "(k,p)"] {
+        let ir = emit(
+            &source.replace("inputs=p", &format!("inputs={pair}")),
+            Dtype::F64,
+        );
+        assert!(
+            ir.contains("applies stablehlo.add across dimensions = [1]"),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn binomial_cells_share_singleton_probability_logs() {
+    let ir = emit(
+        "p=elementof(unitinterval)\nn=[2,4,5]\ninputs=p\n\
+         outputs=builtin_logdensityof.(Binomial,broadcast(record,n=n,p=[p]),1)",
+        Dtype::F64,
+    );
+    for op in ["stablehlo.log ", "stablehlo.log_plus_one "] {
+        let line = ir.lines().find(|line| line.contains(op)).unwrap();
+        assert!(!line.contains("3xf64"), "{line}");
     }
 }
 
