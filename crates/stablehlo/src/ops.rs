@@ -901,7 +901,6 @@ fn lower_cross(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Em
 /// Extract a fixed offset diagonal from the trailing matrix axes.
 fn lower_diag(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     let (a, k) = match args {
-        [a] => (*a, 0),
         [a, k] => {
             let offset = match e.node(*k) {
                 Node::Lit(Scalar::Int(k)) => *k,
@@ -921,10 +920,7 @@ fn lower_diag(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Emi
             (*a, offset)
         }
         _ => {
-            return Err(EmitError::at(
-                id,
-                "`diag` expects a matrix and an optional offset",
-            ));
+            return Err(EmitError::at(id, "`diag` expects a matrix and an offset"));
         }
     };
     let a = e.lower_node(a)?;

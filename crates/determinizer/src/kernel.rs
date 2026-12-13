@@ -10,9 +10,7 @@ use flatppl_core::BuiltinId;
 use std::collections::HashMap;
 
 use crate::density::{draw_argument, resolve_ref, resolve_ref_chain};
-pub(crate) use flatppl_core::calling::{
-    bind_call_args, bind_optional_call_args, is_splattable, record_field, splat_fields,
-};
+pub(crate) use flatppl_core::calling::{bind_call_args, is_splattable, record_field, splat_fields};
 pub(crate) use flatppl_core::graph::declared_binding;
 use flatppl_core::{Binding, CallHead, Inputs, Module, Node, NodeId, Ref, RefNs, Symbol};
 pub(crate) use flatppl_infer::annotate_rebuilt;

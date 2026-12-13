@@ -722,13 +722,13 @@
   (Unary "neg" (Unary "sum" (MapBinary "mul" (Bar) (MvNormalSolve)))) :ruleset pullbacks)
 
 (constructor WishartDimension () Expr :unextractable)
-(rewrite (WishartDimension) (Unary "lengthof" (Unary "diag" (Arg 1))) :ruleset pullbacks)
+(rewrite (WishartDimension) (Unary "lengthof" (Binary "diag" (Arg 1) (Int 0))) :ruleset pullbacks)
 (constructor WishartNormalSlope () Expr :unextractable)
 (rewrite (WishartNormalSlope)
   (Binary "add" (Binary "mul" (WishartDimension) (Real 0.6931471805599453))
     (Unary "sum" (MapSpecialUnary "digamma"
       (MapBinary "mul" (Real 0.5)
-        (MapBinary "sub" (Arg 0) (Unary "indicesof0" (Unary "diag" (Arg 1))))))))
+        (MapBinary "sub" (Arg 0) (Unary "indicesof0" (Binary "diag" (Arg 1) (Int 0))))))))
   :ruleset pullbacks)
 (constructor WishartDfDerivative (Expr Expr) Expr :unextractable)
 (rewrite (WishartDfDerivative a b)
@@ -788,7 +788,7 @@
   :ruleset pullbacks)
 
 (constructor LkjDiag () Expr :unextractable)
-(rewrite (LkjDiag) (Unary "diag" (Arg 2)) :ruleset pullbacks)
+(rewrite (LkjDiag) (Binary "diag" (Arg 2) (Int 0)) :ruleset pullbacks)
 (constructor LkjIndex () Expr :unextractable)
 (rewrite (LkjIndex) (Unary "indicesof0" (LkjDiag)) :ruleset pullbacks)
 

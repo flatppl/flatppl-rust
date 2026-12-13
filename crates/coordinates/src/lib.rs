@@ -203,7 +203,7 @@ fn correlation_chart(domain: &Domain, point: &str) -> Result<Chart, String> {
             inverse.join(", ")
         ),
         log_det: sum(determinants.into_iter()),
-        valid_image: format!("lall(isfinite.({point})) && lall(diag({point}) .> 0.0)"),
+        valid_image: format!("lall(isfinite.({point})) && lall(diag({point}, 0) .> 0.0)"),
         size,
         free_size,
         scalar: false,
