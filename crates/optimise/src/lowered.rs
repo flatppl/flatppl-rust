@@ -395,23 +395,42 @@ fn link_family(family: &str) -> bool {
         .any(|(_, families)| families.contains(&family))
 }
 
-/// Whether a loaded lowered ruleset can match a density in the module: a law
-/// of one of its families with a link parameter.
-pub(super) fn trigger(m: &Module, rules: &RulePolicy) -> bool {
+fn count_sum(m: &Module, call: &Call) -> bool {
+    let [cells] = *call.args else {
+        return false;
+    };
+    matches!(m.node(cells), Node::Call(call)
+        if builtin(m, call) == Some("broadcast")
+        && matches!(call.args.as_ref(), [op, law, _, _]
+            if constant(m, *op) == Some("builtin_logdensityof")
+            && matches!(constant(m, *law), Some("Binomial" | "Bernoulli" | "Geometric"))))
+}
+
+pub(super) fn has_counts(m: &Module) -> bool {
+    (0..m.node_count()).any(|i| {
+        matches!(m.node(NodeId::from_usize(i)), Node::Call(c)
+        if builtin(m, c) == Some("sum") && count_sum(m, c))
+    })
+}
+
+/// Whether a loaded lowered ruleset can match a density in the module.
+pub(super) fn trigger(m: &Module, rules: &RulePolicy, sufficient_statistics: bool) -> bool {
+    let counts = sufficient_statistics && rules.enables_ruleset("fixed-counts");
     let families: Vec<&str> = RULESETS
         .iter()
         .filter(|(ruleset, _)| rules.enables_ruleset(ruleset))
         .flat_map(|(_, families)| families.iter().copied())
         .collect();
-    !families.is_empty()
+    (counts || !families.is_empty())
         && (0..m.node_count()).any(|i| {
-            if reduced_log_rate(m, NodeId::from_usize(i)) {
+            if !families.is_empty() && reduced_log_rate(m, NodeId::from_usize(i)) {
                 return true;
             }
             let Node::Call(c) = m.node(NodeId::from_usize(i)) else {
                 return false;
             };
             match (builtin(m, c), c.args.as_ref()) {
+                (Some("sum"), _) if counts => count_sum(m, c),
                 (Some("builtin_logdensityof"), [family, params, _]) => {
                     constant(m, *family).is_some_and(|f| families.contains(&f))
                         && has_link_field(m, *params)

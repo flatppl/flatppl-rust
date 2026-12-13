@@ -41,8 +41,9 @@ pub(super) struct Extraction {
 }
 
 const CONSTRUCTORS: [&str; 8] = ["Leaf", "Boolean", "Integer", "Real", "U", "B", "T", "Q"];
-/// The relations of `schema.egg`, the only facts the lowered catalogue declares.
-const SCHEMA_FACTS: [&str; 8] = [
+/// Facts declared by the portable lowered catalogue.
+const LOWERED_FACTS: [&str; 9] = [
+    "fixed-trials",
     "type-id",
     "bool-value",
     "int-value",
@@ -168,9 +169,10 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
         // The lowered stage reads lowered heads only. Source-stage rules
         // would match them too, so they stay out of its catalogue.
         load("links", include_str!("rules/links.egg"));
+        load("fixed_counts", include_str!("rules/fixed_counts.egg"));
         load(
             "lowered-schedule",
-            "(unstable-combined-ruleset query-portable-lowered analysis links)",
+            "(unstable-combined-ruleset query-portable-lowered analysis links fixed-counts)",
         );
         return graph;
     }
@@ -328,7 +330,7 @@ fn optimise_query(
             values.push(state.add(name, RawValues(args))?);
         }
         for fact in facts {
-            if config.lowered && !SCHEMA_FACTS.contains(&fact.name) {
+            if config.lowered && !LOWERED_FACTS.contains(&fact.name) {
                 continue;
             }
             let args = encode_args(&mut state, &fact.args, &values)?;

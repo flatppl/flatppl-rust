@@ -526,6 +526,46 @@ fn an_improper_prior_can_supply_a_proper_posterior_target() {
 }
 
 #[test]
+fn fixed_trial_counts_reduce_before_the_score_and_pullback() {
+    let source = "p ~ Uniform(unitinterval)
+y ~ iid(Binomial(100,p),3)
+P = bayesupdate(likelihoodof(kernelof(y,p),[1,2,3]), lawof((p=p)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    let score = target["source"].as_str().unwrap();
+    assert!(!score.contains("Binomial"), "{score}");
+    // At p=1/2 the combinatorial factor is C(100,1) C(100,2) C(100,3).
+    assert_true(
+        &target,
+        "[0.5]",
+        "abs(m.outputs.value-log(100.0*4950.0*161700.0)+300.0*log(2.0)) + abs(m.outputs.grad[1]-(6.0-294.0)/0.5)<1e-10",
+    );
+}
+
+#[test]
+fn fixed_bernoulli_trials_and_geometric_waits_keep_their_scores() {
+    // Both data sets give three successes. The waiting times count failures.
+    for (law, data, failures) in [
+        ("Bernoulli", "[true,true,true]", 0),
+        ("Geometric", "[0,2,3]", 5),
+    ] {
+        let source = format!(
+            "p ~ Uniform(unitinterval)
+y ~ iid({law}(p),3)
+P = bayesupdate(likelihoodof(kernelof(y,p),{data}), lawof((p=p)))"
+        );
+        let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+        assert_true(
+            &target,
+            "[0.25]",
+            &format!(
+                "abs(m.outputs.value-3*log(0.25)-{failures}*log(0.75)) \
+                 + abs(m.outputs.grad[1]-(3/0.25-{failures}/0.75))<1e-10"
+            ),
+        );
+    }
+}
+
+#[test]
 fn score_and_gradient_share_the_mixture_component_densities() {
     let target = prepare(
         "p ~ Uniform(unitinterval)

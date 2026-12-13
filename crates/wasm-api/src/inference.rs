@@ -605,6 +605,9 @@ fn gradient_query(
     roots: [Symbol; 3],
     names: [&str; 3],
 ) -> Result<Module, String> {
+    // Fisher projections read the original likelihood above. Reduce only
+    // the score, before the VJP builds a pullback per observation.
+    let forward = flatppl_optimise::optimise_fixed_counts(&forward).unwrap_or(forward);
     let mut derived = if has_sample {
         // The graph VJP transports an explicit sample through its original RNG state.
         pathwise_gradient(forward)

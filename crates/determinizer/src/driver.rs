@@ -116,7 +116,12 @@ pub fn lowered_stage(
     if options.disable_optimizations || options.disable_lowered_stage {
         return None;
     }
-    let mut lowered = flatppl_optimise::optimise_lowered(module, None, rules)?;
+    let mut lowered = flatppl_optimise::optimise_lowered_with_statistics(
+        module,
+        None,
+        rules,
+        !options.disable_sufficient_statistics,
+    )?;
     let _ = flatppl_infer::infer(&mut lowered);
     Some(lowered)
 }
