@@ -181,6 +181,29 @@ pub(super) fn linked_law(terms: &[crate::engine::Term], term: &crate::engine::Te
                 && fields.iter().any(|&field| link_term(terms, field).is_some()))
 }
 
+/// The module trigger sees dead nodes and can follow references across a
+/// projection boundary. Check the surviving terms before loading the rules.
+pub(super) fn link_candidate(terms: &[crate::engine::Term], term: &crate::engine::Term) -> bool {
+    use crate::engine::Term;
+    if linked_law(terms, term) || reduced_log_rate_term(terms, term) {
+        return true;
+    }
+    let Term::Call(head, children) = term else {
+        return false;
+    };
+    // The guard and gather rules can also fire outside a density.
+    match (
+        head.strip_prefix("broadcast.").unwrap_or(head),
+        children.as_slice(),
+    ) {
+        ("ifelse", &[_, _, x]) | ("get" | "get0", &[x, _]) => link_term(terms, x).is_some(),
+        ("log", &[x]) => {
+            matches!(&terms[x], Term::Call(op, _) if op == "ifelse" || op == "broadcast.ifelse")
+        }
+        _ => false,
+    }
+}
+
 /// The link of a projected term, through a reducer's guard with a literal.
 fn link_term(terms: &[crate::engine::Term], mut id: usize) -> Option<&'static str> {
     use crate::engine::Term;
