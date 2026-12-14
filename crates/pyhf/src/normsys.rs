@@ -181,18 +181,18 @@ impl Factors {
         let runs: BTreeSet<Vec<NodeId>> = runs.into_iter().collect();
         runs.into_iter()
             .map(|run| {
-                let row: Vec<_> = run
-                    .iter()
-                    .filter_map(|f| self.batched.get(f).copied())
-                    .collect();
+                let mut rows = BTreeMap::<_, Vec<_>>::new();
+                for factor in run.iter().filter_map(|f| self.batched.get(f)) {
+                    rows.entry(factor.function).or_default().push(*factor);
+                }
                 let mut reduced = Vec::new();
-                let mut placed = false;
                 for &factor in &run {
-                    if !self.batched.contains_key(&factor) {
+                    if let Some(interp) = self.batched.get(&factor) {
+                        if let Some(row) = rows.remove(interp.function) {
+                            reduced.push(self.row(b, row));
+                        }
+                    } else {
                         reduced.push(factor);
-                    } else if !placed {
-                        placed = true;
-                        reduced.push(self.row(b, row.clone()));
                     }
                 }
                 (run, reduced)

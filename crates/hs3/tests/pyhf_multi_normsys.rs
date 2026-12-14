@@ -118,6 +118,35 @@ fn normsys_interpolation_reuses_factors_across_samples_and_channels() {
 }
 
 #[test]
+fn a_product_can_mix_linear_and_exponential_interpolation() {
+    let modifiers: Vec<_> = ["lin", "lin", "log", "log"]
+        .iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            serde_json::json!({"parameter":format!("p{i}"),"type":"normsys",
+            "interpolation":kind,"data":{"lo":0.5,"hi":4}})
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "metadata":{"hs3_version":"0.2"},
+        "distributions":[{"name":"ch","type":"histfactory_dist",
+            "samples":[{"name":"s","data":{"contents":[10]},"modifiers":modifiers}]}],
+        "data":[{"name":"obs","type":"binned","contents":[20]}],
+        "likelihoods":[{"name":"main","distributions":["ch"],"data":["obs"]}]
+    });
+    let module = flatppl_hs3::read_hs3(&doc.to_string()).unwrap();
+    let text = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
+    for (kind, params) in [("pwlin", "p0, p1"), ("pwexp", "p2, p3")] {
+        assert!(
+            text.contains(&format!(
+                "broadcast(hepphys.interp_{kind}, [0.5, 0.5], 1.0, [4.0, 4.0], [{params}])"
+            )),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn singleton_factors_keep_native_interpolation_kinds() {
     let channel = |name, interpolation| {
         serde_json::json!({

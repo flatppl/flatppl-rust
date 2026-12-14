@@ -19,6 +19,8 @@ pub(super) struct Context {
 }
 
 pub(super) struct Workspace {
+    pub(super) root: bool,
+    pub(super) clip_shapes: bool,
     leaves_cache: RefCell<BTreeMap<String, BTreeSet<String>>>,
     pub(super) distributions: Objects,
     pub(super) functions: Objects,
@@ -55,9 +57,14 @@ fn optional_names(v: &Value, key: &str) -> Result<Vec<String>> {
 }
 
 impl Workspace {
-    pub(super) fn parse(doc: &Value) -> Result<Self> {
+    pub(super) fn parse(doc: &Value, mode: crate::Hs3Mode) -> Result<Self> {
         let objects = |k| collect(doc, k, |v| Ok(v.clone()));
+        let root = doc["metadata"]["packages"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|v| v["name"] == "ROOT"));
         Ok(Self {
+            root,
+            clip_shapes: root && mode == crate::Hs3Mode::RootCompatible,
             leaves_cache: RefCell::default(),
             distributions: objects("distributions")?,
             functions: objects("functions")?,
@@ -199,7 +206,15 @@ impl Workspace {
             self.pair_parameters(d, datum, 0, &mut result)?;
         }
         for d in optional_names(l, "aux_distributions")? {
-            result.extend(self.variables_of(&d)?);
+            // ROOT can evaluate a constraint at a derived quantity. Its
+            // dependencies are inputs. Paired variates remain data labels.
+            for v in self.variables_of(&d)? {
+                if self.root && self.functions.contains_key(&v) {
+                    result.extend(self.variables_of(&v)?);
+                } else {
+                    result.insert(v);
+                }
+            }
         }
         Ok(result)
     }
@@ -240,6 +255,22 @@ impl Workspace {
             );
         }
         Ok(())
+    }
+
+    pub(super) fn root_event_axes(&self) -> Option<&Axes> {
+        let Dataset::Events { axes, .. } = self.datasets.values().next()? else {
+            return None;
+        };
+        let matches = |other: &Axes| {
+            axes.iter()
+                .all(|(name, axis)| other.iter().any(|(n, a)| n == name && a.same_range(axis)))
+        };
+        if !matches(self.domains.get("default_domain")?) {
+            return None;
+        }
+        self.datasets.values().all(|data| matches!(data,
+            Dataset::Events { axes: other, .. } if other.len() == axes.len() && matches(other)
+        )).then_some(axes)
     }
 
     /// Evaluate only the fixed values in ROOT's unselected default objects. No free
@@ -339,6 +370,17 @@ impl Workspace {
             if let Some((value, source)) = self.root_fixed(p)? {
                 ctx.fixed.insert(p.clone(), value);
                 diagnostics.push(Diagnostic::fallback(path,format!("analysis `{}` omits parameter `{p}`. ROOT compatibility uses its fixed value from `{source}`",name(a)?)));
+            } else if self.root
+                && let Some((value, false)) =
+                    self.points.get("default_values").and_then(|v| v.get(p))
+                && let Some((_, axis @ Axis::Continuous { .. })) = self
+                    .domains
+                    .get("default_domain")
+                    .and_then(|axes| axes.iter().find(|(key, _)| key == p))
+                && axis.accepts(value)
+            {
+                ctx.axes.insert(p.clone(), axis.clone());
+                diagnostics.push(Diagnostic::fallback(path,format!("analysis `{}` omits parameter `{p}`. ROOT compatibility keeps it free over its range in `default_domain`",name(a)?)));
             } else {
                 diagnostics.push(Diagnostic::error(path,format!("analysis `{}` must select a domain or a constant parameter point for `{p}`",name(a)?)));
             }

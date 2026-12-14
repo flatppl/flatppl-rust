@@ -125,13 +125,14 @@ enum Command {
         /// path — a model with remote `load_module` deps must be pre-fetched
         /// with `flatppl prepare`.
         input: PathBuf,
-        /// Output file (`.flatppl`, `.flatpir`, `.flatpir.json`, `.html`, `.md`, `.markdown`, `.tex`, `.typ`)
+        /// Output file (`.flatppl`, `.flatpir`, `.flatpir.json`, `.html`, `.md`, `.markdown`, `.tex`, `.typ`).
+        /// For HS3 0.3, use `.zip` to bundle the model and its separate data files.
         #[arg(required_unless_present = "check")]
         output: Option<PathBuf>,
         /// HS3 input only. Report HS3 specification violations and exit without writing output.
         #[arg(long)]
         check: bool,
-        /// HS3 input only. Require explicit selection of domains and constant parameter points.
+        /// HS3 input only. Reject ROOT compatibility exceptions.
         #[arg(long)]
         hs3_strict: bool,
         /// FlatPPL output syntax level (ignored for FlatPIR output):
@@ -864,7 +865,17 @@ fn convert(
     }
     let output =
         output.ok_or_else(|| Failure::Plain("conversion requires an output path".into()))?;
-    let to = Format::from_path(output)?;
+    let workspace = from_format == FromFormat::Hs3
+        && output
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+    let to = if workspace {
+        Format::FlatPpl
+    } else {
+        Format::from_path(output)?
+    };
+    #[cfg(feature = "hs3")]
+    let mut workspace_files = None;
 
     #[cfg(feature = "formula")]
     let mut formula_sidecars = None;
@@ -926,10 +937,30 @@ fn convert(
             } else {
                 flatppl_hs3::Hs3Mode::RootCompatible
             };
-            let converted = flatppl_hs3::read_hs3_with(&source, mode)
-                .map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
-            for warning in converted.warnings {
-                eprintln!("flatppl: warning: {warning}");
+            let converted = if workspace {
+                let (converted, files) = flatppl_hs3::read_hs3_workspace(&source, mode)
+                    .map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
+                workspace_files = Some(files);
+                converted
+            } else {
+                flatppl_hs3::read_hs3_with(&source, mode)
+                    .map_err(|e| Failure::Plain(format!("hs3: {e}")))?
+            };
+            // Report one example per section for large workspaces. The checker
+            // lists every affected JSON pointer, including repeated omissions.
+            let mut sections = std::collections::BTreeMap::new();
+            for warning in &converted.warnings {
+                let section = warning.path.split('/').nth(1).unwrap_or_default();
+                let (_, count) = sections.entry(section).or_insert((warning, 0));
+                *count += 1;
+            }
+            for (section, (example, count)) in sections {
+                eprintln!("flatppl: warning: {example}");
+                if count > 1 {
+                    eprintln!(
+                        "flatppl: {count} ROOT compatibility warnings under /{section}. Use --check for the full list."
+                    );
+                }
             }
             if converted.legacy_analyses {
                 note_dropped_analyses();
@@ -1036,6 +1067,18 @@ fn convert(
         FromFormat::Hs3 | FromFormat::Pyhf | FromFormat::Formula
     );
     check_generated(&text, to, input, output, imported)?;
+    #[cfg(feature = "hs3")]
+    if let Some(mut files) = workspace_files {
+        files.insert("main.flatppl".into(), text.into_bytes());
+        let archive = flatppl_bundle::pack(files, flatppl_bundle::Compression::Deflated)
+            .map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
+        return fs::write(output, archive).map_err(|e| {
+            Failure::Plain(format!(
+                "writing `{}`: {e}",
+                flatppl_cli::terminal_path(output)
+            ))
+        });
+    }
     #[cfg(feature = "formula")]
     if let Some((data, recipe, info)) = formula_sidecars {
         for (extension, value) in [

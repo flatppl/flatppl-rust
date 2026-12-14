@@ -617,11 +617,8 @@ impl Interpolation {
 
     pub fn apply(&self, b: &mut Builder, nominal: NodeId) -> NodeId {
         let alpha = self.alpha(b);
-        b.module_user_call(
-            "hepphys",
-            self.function,
-            &[self.lo, nominal, self.hi, alpha],
-        )
+        let head = b.module_call("hepphys", self.function);
+        b.call("broadcast", &[head, self.lo, nominal, self.hi, alpha])
     }
 }
 

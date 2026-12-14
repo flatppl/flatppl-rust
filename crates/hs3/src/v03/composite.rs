@@ -111,7 +111,7 @@ impl Lower<'_, '_> {
             "histfactory_dist" => {
                 let bins = axes::axes(obj, Usage::Bins)?;
                 match_bins(&bins, observed)?;
-                let rates = self.histfactory(obj)?;
+                let rates = self.channel_rates(obj)?;
                 Ok(Law::count_law(&mut self.b, Vec::new(), rates))
             }
             "product_dist" | "array_dist" => {
@@ -479,7 +479,7 @@ impl Lower<'_, '_> {
         for var in vars {
             context.fixed.remove(var);
         }
-        let mut local = Lower::new(self.doc, &context, self.b.m);
+        let mut local = Lower::new(self.doc, &context, self.b.m, self.rate_inputs);
         let point = if ty == "multivariate_normal_dist" {
             let slots = array(obj, "x")?
                 .iter()
@@ -554,7 +554,7 @@ impl Lower<'_, '_> {
             for var in &vars {
                 context.fixed.remove(var);
             }
-            let mut local = Lower::new(self.doc, &context, self.b.m);
+            let mut local = Lower::new(self.doc, &context, self.b.m, self.rate_inputs);
             let body = parse_v03(&mut local.b, string(obj, "expression")?)?;
             local.expand(body, &primitives::references(obj)?)?
         } else {
