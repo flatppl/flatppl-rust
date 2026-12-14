@@ -234,7 +234,7 @@ pub(crate) fn lower_scatter(
         plain(e, id, *values_id, head)?;
     }
     let values = e.lower_node(*values_id)?;
-    let value_dims = dims(e, id, &values, head)?;
+    let value_dims = static_dims(id, e.cell_ty(&values), head)?;
     if !matches!(values.elem, ElemKind::Real | ElemKind::Int) {
         return Err(EmitError::at(
             id,
@@ -265,10 +265,10 @@ pub(crate) fn lower_scatter(
             continue;
         }
         let index = crate::ops::lower_selector(e, selector)?;
-        unbatched(e, id, &index, head)?;
         // The fixed indices of the whole axis, in order, select it as `all` does.
-        if e.constant_integer_vector(&index)
-            .is_some_and(|v| v.iter().copied().eq(base..base + n as i64))
+        if e.batch_rank(&index) == 0
+            && e.constant_integer_vector(&index)
+                .is_some_and(|v| v.iter().copied().eq(base..base + n as i64))
         {
             window.push(expected.len());
             expected.push(n);
@@ -334,6 +334,43 @@ pub(crate) fn lower_scatter(
         .into_iter()
         .map(|(index, along)| (index, along.map(|a| a - position(a))))
         .collect();
+    // Each mapped invocation scatters into its own cell. Broadcast captured
+    // values and indices to their common frame before expanding point axes.
+    if e.batch_rank(&values) > 0 || coordinates.iter().any(|(i, _)| e.batch_rank(i) > 0) {
+        let mut updates = values;
+        for (index, _) in &coordinates {
+            updates = e.broadcast_batches(&updates, index).0;
+        }
+        let batch = e.batch_rank(&updates);
+        let frame = &static_dims(id, updates.ty.clone(), head)?[..batch];
+        let shape = tensor(&[frame, &point].concat());
+        let columns = coordinates
+            .into_iter()
+            .map(|(index, along)| {
+                let (index, _) = e.broadcast_batches(&index, &updates);
+                let map: Vec<_> = (0..batch as u64)
+                    .chain(along.map(|a| (batch + a) as u64))
+                    .collect();
+                e.broadcast_in_dim(&index, &map, shape.clone())
+            })
+            .collect::<Vec<_>>();
+        let window: Vec<_> = window.iter().map(|a| a + batch).collect();
+        let selected: Vec<_> = selected.iter().map(|a| a + batch).collect();
+        let out = e.scatter_add_selected(
+            &[frame, &size].concat(),
+            &selected,
+            &columns,
+            &window,
+            &updates,
+        );
+        return Ok(e.axes_view(
+            &out,
+            Axes {
+                batch,
+                layers: vec![size.len()],
+            },
+        ));
+    }
     if let Some(folded) = e.fold_scatter(&size, &selected, &coordinates, &window, &values) {
         return Ok(folded);
     }
@@ -384,7 +421,7 @@ pub(crate) fn lower_reverse(
 pub(crate) fn lower_tile(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     let [a, size] = args_exact(id, args)?;
     let v = e.lower_node(a)?;
-    let d = dims(e, id, &v, "tile")?;
+    let d = static_dims(id, e.cell_ty(&v), "tile")?;
     let n = fixed_sizes(e, size, "tile")?;
     plain(e, id, a, "tile")?;
     if d.is_empty() || n.len() != d.len() {
@@ -393,11 +430,28 @@ pub(crate) fn lower_tile(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result
             "`tile` needs one tile count per axis of an array (spec §07)",
         ));
     }
-    let wide: Vec<u64> = n.iter().zip(&d).flat_map(|(&k, &m)| [k, m]).collect();
-    let map: Vec<u64> = (0..d.len() as u64).map(|k| 2 * k + 1).collect();
-    let b = e.broadcast_in_dim(&v, &map, tensor(&wide));
+    // Tile each cell independently. Mapped axes precede its tile counts.
+    let batch = e.batch_rank(&v);
+    let MlirTy::Ranked(operand) = &v.ty else {
+        unreachable!("tile requires at least one cell axis")
+    };
+    let mut wide = operand[..batch].to_vec();
+    wide.extend(n.iter().zip(&d).flat_map(|(&k, &m)| [Some(k), Some(m)]));
+    let map: Vec<u64> = (0..batch)
+        .chain((0..d.len()).map(|k| batch + 2 * k + 1))
+        .map(|k| k as u64)
+        .collect();
+    let b = e.expand_axes(
+        &v,
+        &map,
+        MlirTy::Ranked(wide),
+        Axes {
+            batch,
+            layers: vec![2 * d.len()],
+        },
+    );
     let out: Vec<u64> = n.iter().zip(&d).map(|(k, m)| k * m).collect();
-    Ok(e.reshape(&b, tensor(&out)))
+    Ok(e.reshape_cell(&b, tensor(&out)))
 }
 
 /// `splitblocks(A, b)`: reshape to `[q₀, b₀, q₁, b₁, …]` and move the block axes

@@ -794,3 +794,25 @@ fn scaled_half_student_prior_retains_its_bound() {
         assert_true(&target, "[4.0]", check);
     }
 }
+
+#[test]
+fn inspection_preserves_correlated_observations_as_one_term() {
+    let source = r#"theta ~ Normal(0.0, 2.0)
+twice = 2.0 * theta
+y ~ MvNormal(mu = [theta, theta], cov = rowstack([[1.0, 0.3], [0.3, 1.0]]))
+K = kernelof(y, theta)
+obs = [1.0, 3.0]
+L = likelihoodof(K, obs)
+P = lawof(record(theta = theta))
+post = bayesupdate(L, P)"#;
+    let prepared = prepare_request(json!({"source":source,"target":"post","inspect":true}));
+    assert_eq!(
+        prepared["terms"],
+        json!([["prior", "theta"], ["likelihood", "obs"]])
+    );
+    let query = prepared["source"].as_str().unwrap();
+    assert!(
+        query.contains("MvNormal") && !query.contains("term2"),
+        "{query}"
+    );
+}

@@ -25,6 +25,8 @@ struct TargetRequest {
     #[serde(flatten)]
     model: Request,
     target: String,
+    #[serde(default)]
+    inspect: bool,
     fit: Option<Fit>,
     #[serde(default, rename = "checkFixedDesign")]
     check_fixed_design: bool,
@@ -133,7 +135,14 @@ pub fn prepare_inference_target_str(input: &str) -> Result<String, String> {
     }
 }
 
-fn prepare(request: TargetRequest) -> Result<Target, Failure> {
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Prepared {
+    Target(Box<Target>),
+    Inspection(serde_json::Value),
+}
+
+fn prepare(request: TargetRequest) -> Result<Prepared, Failure> {
     let path = request.model.path.as_deref().unwrap_or("model.flatppl");
     let derivatives::Resolved {
         module: mut model,
@@ -204,36 +213,6 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     }
     let domain =
         domain.map_err(|message| fail(format!("target `{}`: {message}", request.target)))?;
-    let mut axes = request.fit.map(|_| domain.clone());
-    let mut zero_sum = false;
-    let charted = axes.as_mut().is_some_and(|d| !fit_axes(d, &mut zero_sum));
-    let linear = axes.filter(|_| zero_sum && !charted);
-    let raw = if request.fit.is_some() {
-        !charted && linear.is_none()
-    } else {
-        request.fisher
-    };
-    let chart = linear
-        .as_ref()
-        .unwrap_or(&domain)
-        .chart("__free")
-        .map_err(|message| fail(message.replace("__free", &request.target)))?;
-    let mut free = flatppl_syntax::parse(&format!("coordinate = elementof({})", chart.free))
-        .map_err(|error| fail(error.message))?;
-    let _ = flatppl_infer::infer(&mut free);
-    let free_ty = free
-        .type_of(
-            free.binding(
-                free.binding_by_name(free.symbol("coordinate").unwrap())
-                    .unwrap(),
-            )
-            .rhs,
-        )
-        .ok_or_else(|| fail("the free coordinate layout is unresolved".into()))?;
-    let mut dimension = 0;
-    let unpack = unpack(&free, free_ty, "q", &mut dimension).map_err(fail)?;
-    let pack = pack(&free, free_ty, "__free", raw.then_some(&domain)).map_err(fail)?;
-
     let alias = fresh(&mut model, "flatpplInferenceTarget");
     let target_ref = model.alloc(Node::Ref(Ref {
         ns: RefNs::SelfMod,
@@ -265,6 +244,73 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
         .or_default()
         .modules
         .insert("__model".into(), path.into());
+    if request.inspect {
+        let set = domain
+            .chart("point")
+            .map(|chart| chart.domain)
+            .or_else(|e| {
+                model
+                    .valueset_of(model.binding(target).rhs)
+                    .map(|s| model.display_valueset(s))
+                    .ok_or(e)
+            })
+            .map_err(fail)?;
+        query.source = format!(
+            "m=load_module(\"__model\")\npoint=elementof({set})\ninputs=point\noutputs=logdensityof(m.{alias},point)\n"
+        );
+        let expanded = derivatives::expand(&query, &query_path)?;
+        query.source = expanded.source;
+        query.sources.extend(expanded.sources);
+        if let Some(resolutions) = expanded.resolutions {
+            query.resolutions = resolutions;
+        }
+        let derivatives::Resolved {
+            mut module,
+            bundle,
+            data_keys,
+        } = derivatives::resolve(&query, &query_path)?;
+        let _ = flatppl_infer::infer_module(&mut module, &bundle, flatppl_infer::Level::Shape);
+        let (mut score, terms) =
+            flatppl_determinizer::inspection_query(&module, &bundle).map_err(fail)?;
+        flatppl_determinizer::prepare_serialization(&mut score, None);
+        sort_bindings(&mut score);
+        derivatives::register_data(&score, &query_path, &data_keys, &mut query.resolutions);
+        return Ok(Prepared::Inspection(serde_json::json!({
+            "domain": domain, "path": query_path, "resolutions": query.resolutions,
+            "source": flatppl_syntax::print(&score),
+            "terms": terms.into_iter().map(|t| (t.part,t.binding)).collect::<Vec<_>>(),
+        })));
+    }
+    let mut axes = request.fit.map(|_| domain.clone());
+    let mut zero_sum = false;
+    let charted = axes.as_mut().is_some_and(|d| !fit_axes(d, &mut zero_sum));
+    let linear = axes.filter(|_| zero_sum && !charted);
+    let raw = if request.fit.is_some() {
+        !charted && linear.is_none()
+    } else {
+        request.fisher
+    };
+    let chart = linear
+        .as_ref()
+        .unwrap_or(&domain)
+        .chart("__free")
+        .map_err(|message| fail(message.replace("__free", &request.target)))?;
+    let mut free = flatppl_syntax::parse(&format!("coordinate = elementof({})", chart.free))
+        .map_err(|error| fail(error.message))?;
+    let _ = flatppl_infer::infer(&mut free);
+    let free_ty = free
+        .type_of(
+            free.binding(
+                free.binding_by_name(free.symbol("coordinate").unwrap())
+                    .unwrap(),
+            )
+            .rhs,
+        )
+        .ok_or_else(|| fail("the free coordinate layout is unresolved".into()))?;
+    let mut dimension = 0;
+    let unpack = unpack(&free, free_ty, "q", &mut dimension).map_err(fail)?;
+    let pack = pack(&free, free_ty, "__free", raw.then_some(&domain)).map_err(fail)?;
+
     let volume = if mle {
         String::new()
     } else if request.fisher || request.fit.is_some() {
@@ -488,7 +534,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
     flatppl_autodiff::prepare_source(&mut inverse);
     sort_bindings(&mut inverse);
     let inverse_path = unique_path(&query, "__inference_inverse");
-    Ok(Target {
+    Ok(Prepared::Target(Box::new(Target {
         source: flatppl_syntax::print(&derived),
         path: query_path,
         sources: BTreeMap::new(),
@@ -511,7 +557,7 @@ fn prepare(request: TargetRequest) -> Result<Target, Failure> {
             input: "point",
         },
         domain,
-    })
+    })))
 }
 
 // The host enforces interval bounds directly. Keep only the linear map

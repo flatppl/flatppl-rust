@@ -2824,6 +2824,15 @@ impl<'m> Emitter<'m> {
         } else {
             format!("update_window_dims = [{}], ", list(window))
         };
+        let batching = match self.batch_rank(updates) {
+            0 => String::new(),
+            n => {
+                let axes = list(&(0..n).collect::<Vec<_>>());
+                format!(
+                    "input_batching_dims = [{axes}], scatter_indices_batching_dims = [{axes}], "
+                )
+            }
+        };
         let selected = list(selected);
         let scalar_ty = MlirTy::Scalar.render(self.dtype, updates.elem);
         let result_ty = ty.render(self.dtype, updates.elem);
@@ -2831,7 +2840,7 @@ impl<'m> Emitter<'m> {
         let right = self.fresh();
         let sum = self.fresh();
         let ssa = self.pure(format!(
-            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{selected}], scatter_dims_to_operand_dims = [{selected}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
+            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{selected}], {batching}scatter_dims_to_operand_dims = [{selected}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
             initial.ssa,
             indices.ssa,
             updates.ssa,
