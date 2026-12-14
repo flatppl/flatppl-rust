@@ -11645,6 +11645,28 @@ pub(crate) fn call_valueset(
             },
             _ => ValueSet::Unknown,
         },
+        // A fixed scalar affine map preserves interval bounds, including the
+        // half-line of a scaled, truncated prior. Reflections swap the ends.
+        BuiltinId::Locscale => {
+            let [(base, _, _), (shift, _, _), (scale, _, _)] = args else {
+                return Ready(ValueSet::Unknown);
+            };
+            let (Some((lo, hi)), Some(a), Some(b)) = (
+                interval_limits(&inf.lookup_valueset(*base)),
+                written_scalar(inf, *shift),
+                written_scalar(inf, *scale),
+            ) else {
+                return Ready(ValueSet::Unknown);
+            };
+            if !a.is_finite() || !b.is_finite() || b == 0.0 {
+                ValueSet::Unknown
+            } else if lo == f64::NEG_INFINITY && hi == f64::INFINITY {
+                ValueSet::Reals
+            } else {
+                let (l, h) = if b > 0.0 { (lo, hi) } else { (hi, lo) };
+                ValueSet::Interval(a + b * l, a + b * h)
+            }
+        }
         // The image of a general function is not known statically.
         BuiltinId::Pushfwd => ValueSet::Unknown,
         // A sum of measures is supported on the union of their supports.
@@ -11874,20 +11896,22 @@ fn kernel_support(inf: &mut Inferencer<'_, '_>, node: NodeId) -> ValueSet {
     }
 }
 
+fn interval_limits(set: &ValueSet) -> Option<(f64, f64)> {
+    use ValueSet::*;
+    match set {
+        Reals => Some((f64::NEG_INFINITY, f64::INFINITY)),
+        PosReals | NonNegReals => Some((0.0, f64::INFINITY)),
+        UnitInterval => Some((0.0, 1.0)),
+        Interval(lo, hi) => Some((*lo, *hi)),
+        _ => None,
+    }
+}
+
 /// `a ∩ b` when both are intervals or named real sets, elementwise through
 /// matching `cartpow`, `cartprod` and records. `None` where the §03 vocabulary
 /// has no form for the intersection; the caller then keeps the truncation set.
 fn intersect_intervals(a: &ValueSet, b: &ValueSet) -> Option<ValueSet> {
     use ValueSet::*;
-    fn limits(set: &ValueSet) -> Option<(f64, f64)> {
-        match set {
-            Reals => Some((f64::NEG_INFINITY, f64::INFINITY)),
-            PosReals | NonNegReals => Some((0.0, f64::INFINITY)),
-            UnitInterval => Some((0.0, 1.0)),
-            Interval(lo, hi) => Some((*lo, *hi)),
-            _ => None,
-        }
-    }
     if a.subset_of(b) {
         return Some(a.clone());
     }
@@ -11914,7 +11938,7 @@ fn intersect_intervals(a: &ValueSet, b: &ValueSet) -> Option<ValueSet> {
                 .map(|fields| RecordSet(fields.into()))
         }
         _ => {
-            let ((a_lo, a_hi), (b_lo, b_hi)) = (limits(a)?, limits(b)?);
+            let ((a_lo, a_hi), (b_lo, b_hi)) = (interval_limits(a)?, interval_limits(b)?);
             let (lo, hi) = (a_lo.max(b_lo), a_hi.min(b_hi));
             (lo <= hi).then_some(Interval(lo, hi))
         }

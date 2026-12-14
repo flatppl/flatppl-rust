@@ -779,3 +779,18 @@ P=bayesupdate(likelihoodof(K,record(y=d.y)),lawof(record(a=a,b=b)))"#;
         assert!(!original["source"].as_str().unwrap().contains("qr("));
     }
 }
+
+#[test]
+fn scaled_half_student_prior_retains_its_bound() {
+    for (location, scale, check) in [
+        ("0.0", "2.5", "m.outputs.point.sigma>0.0"),
+        ("3.0", "-2.5", "m.outputs.point.sigma<3.0"),
+    ] {
+        let source = format!(
+            "sigma~locscale(normalize(truncate(StudentT(3),interval(0.0,inf))),{location},{scale})\ny~Normal(sigma,1.0)\nP=bayesupdate(likelihoodof(kernelof(y,sigma),1.0),lawof((sigma=sigma)))"
+        );
+        let target = prepare(&source, "P");
+        assert_true(&target, "[-2.0]", check);
+        assert_true(&target, "[4.0]", check);
+    }
+}
