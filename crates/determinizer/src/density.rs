@@ -2970,10 +2970,9 @@ fn lower_value_law(
 /// succeeds, and this function is never entered — which silently emitted the
 /// conditional for `lawof(Normal(mu = a, …))` at a later-pinned latent `a`.
 ///
-/// Only the `lawof` argument is skipped. Everything else is walked, including a
-/// combinator's non-measure operands (`w` in `weighted(w, lawof(z))`) and a
-/// pushforward's forward map (`pushfwd(functionof(u -> u + z), M)`), where a
-/// reachable draw genuinely does randomize the resulting law.
+/// Reified callables are fixed (§04). A nested likelihood's kernel binds its
+/// own inputs and observations. Walk the supplied point and the application
+/// arguments, since either can still contain a free draw.
 fn measure_reaches_draw(m: &Module, node: NodeId, exempt: &[NodeId]) -> bool {
     // Reachability depends only on the node while the query boundary is fixed.
     // The ancestor list used by marginalization also counts repeated occurrences.
@@ -2999,7 +2998,15 @@ fn measure_reaches_draw(m: &Module, node: NodeId, exempt: &[NodeId]) -> bool {
                     if !exempt.contains(&id) {
                         return true;
                     }
-                } else if !matches!(call.head, CallHead::Builtin(BuiltinId::Lawof)) {
+                } else if !matches!(
+                    call.head.builtin(),
+                    Some(
+                        BuiltinId::Lawof
+                            | BuiltinId::Kernelof
+                            | BuiltinId::Functionof
+                            | BuiltinId::Fn
+                    )
+                ) {
                     pending.extend(
                         call.args
                             .iter()
@@ -9412,6 +9419,21 @@ mod tests {
         }
         let bound: Vec<_> = locals.iter().map(|r| (*r, value)).collect();
         assert_eq!(unread_boundary_refs(&m, &bound), locals);
+    }
+
+    #[test]
+    fn a_reified_kernel_closes_its_draws_but_its_argument_can_still_be_random() {
+        let mut m = flatppl_syntax::parse(
+            "mu ~ Normal(0, 1)\ny ~ Normal(mu, 1)\nK = kernelof(y, mu)\n\
+             x ~ Normal(0, 1)\nfixed = K(mu = 1.0)\nrandom = K(mu = x)",
+        )
+        .unwrap();
+        let [fixed, random] = ["fixed", "random"].map(|name| {
+            let symbol = m.intern(name);
+            m.binding(m.binding_by_name(symbol).unwrap()).rhs
+        });
+        assert!(!measure_reaches_draw(&m, fixed, &[]));
+        assert!(measure_reaches_draw(&m, random, &[]));
     }
 
     #[test]
