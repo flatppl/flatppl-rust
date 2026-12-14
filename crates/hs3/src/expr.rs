@@ -460,6 +460,11 @@ fn tokenize(src: &str, v03: bool) -> Result<Vec<Tok>> {
                 toks.push(Tok::Minus);
                 i += 1;
             }
+            // Report the non-standard ROOT spelling in the 0.3 document checker.
+            '*' if v03 && chars.get(i + 1) == Some(&'*') => {
+                toks.push(Tok::Caret);
+                i += 2;
+            }
             '*' => {
                 toks.push(Tok::Star);
                 i += 1;

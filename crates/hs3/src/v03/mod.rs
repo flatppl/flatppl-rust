@@ -6,6 +6,7 @@ mod data;
 mod document;
 mod emit;
 mod factors;
+mod files;
 mod histfactory;
 mod primitives;
 pub(crate) use primitives::{derivative, integral};
@@ -24,8 +25,8 @@ struct Checked {
 
 fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked> {
     let mut diagnostics = check::validate(value);
-    let structural_errors = !diagnostics.is_empty();
-    let workspace = match Workspace::parse(value) {
+    let structural_errors = diagnostics.iter().any(|d| !d.root_compatible);
+    let workspace = match Workspace::parse(value, mode) {
         Ok(w) => w,
         Err(_) if structural_errors => return Err(Error::Validation(diagnostics)),
         Err(e) => return Err(e),
@@ -43,7 +44,7 @@ fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked> {
     }
     if diagnostics
         .iter()
-        .any(|d| mode == Hs3Mode::Strict || !d.root_default)
+        .any(|d| mode == Hs3Mode::Strict || !d.root_compatible)
     {
         return Err(Error::Validation(diagnostics));
     }
@@ -57,7 +58,11 @@ fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked> {
 pub(crate) fn check_document(value: &Value) -> Result<()> {
     prepare(value, Hs3Mode::Strict).map(|_| ())
 }
-pub(crate) fn convert(value: &Value, mode: Hs3Mode) -> Result<crate::Hs3Conversion> {
+pub(crate) fn convert(
+    value: &Value,
+    mode: Hs3Mode,
+    files: Option<&mut files::Files>,
+) -> Result<crate::Hs3Conversion> {
     let checked = prepare(value, mode)?;
     if let Some(data) = value["data"].as_array() {
         for observation in data {
@@ -66,7 +71,7 @@ pub(crate) fn convert(value: &Value, mode: Hs3Mode) -> Result<crate::Hs3Conversi
             }
         }
     }
-    let module = emit::module(&checked.workspace, &checked.contexts)?;
+    let module = emit::module(&checked.workspace, &checked.contexts, files)?;
     Ok(crate::Hs3Conversion {
         module,
         warnings: checked.warnings,

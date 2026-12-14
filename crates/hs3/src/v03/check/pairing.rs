@@ -42,6 +42,18 @@ pub(in crate::v03) fn factor_semantics(
                     None
                 };
                 let result = check_term(doc, dist, datum, audit.as_mut());
+                if group == "aux_distributions"
+                    && doc.root
+                    && let Some(name) = dist.as_str()
+                    && let Ok(vars) = doc.variables_of(name)
+                {
+                    for v in vars.iter().filter(|v| doc.functions.contains_key(*v)) {
+                        diagnostics.push(Diagnostic::fallback(
+                            format!("/likelihoods/{i}/{group}/{j}"),
+                            format!("auxiliary variate `{v}` names a function. ROOT compatibility evaluates the function at its inputs"),
+                        ));
+                    }
+                }
                 if let Err(e) = result {
                     let field = if datum.is_some() { "data" } else { group };
                     diagnostics.push(Diagnostic::error(
@@ -51,7 +63,7 @@ pub(in crate::v03) fn factor_semantics(
                 }
             }
         }
-        if diagnostics.len() == before
+        if diagnostics[before..].iter().all(|d| d.root_compatible)
             && let Some(audit) = audit
             && let Err(e) = audit.verify(doc)
         {
