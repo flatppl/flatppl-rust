@@ -408,7 +408,7 @@ impl Emitter<'_> {
     }
 
     /// Align only batch prefixes; matrix operands may have different cell shapes.
-    pub(super) fn broadcast_batches(&mut self, a: &Value, b: &Value) -> (Value, Value) {
+    pub(crate) fn broadcast_batches(&mut self, a: &Value, b: &Value) -> (Value, Value) {
         let rank = self.batch_rank(a).max(self.batch_rank(b));
         let mut frame = vec![Some(1); rank];
         for v in [a, b] {
