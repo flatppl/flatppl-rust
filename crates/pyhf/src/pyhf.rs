@@ -65,12 +65,7 @@ pub fn pyhf_to_module_with(mut doc: PyhfDocument, options: &PyhfOptions) -> Resu
         doc.select_measurement(name).map_err(Error::Unsupported)?;
     }
     resolve_sample_modifiers(&mut doc)?;
-    let order = crate::pyhf_measurement::registration_order(&doc);
     let names = crate::pyhf_names::rename_parameters(&mut doc);
-    let order: Vec<String> = order
-        .into_iter()
-        .map(|name| names.get(&name).cloned().unwrap_or(name))
-        .collect();
     let original: HashMap<String, String> = names
         .iter()
         .map(|(source, target)| (target.clone(), source.clone()))
@@ -85,10 +80,13 @@ pub fn pyhf_to_module_with(mut doc: PyhfDocument, options: &PyhfOptions) -> Resu
             channels: &terms.channels,
             staterror: &terms.staterror_acc,
         };
-        if let Some(name) = &terms.auxdata {
-            crate::pyhf_measurement::emit_auxdata(&mut b, &doc, &emitted, &order, name)?;
-        }
-        crate::pyhf_measurement::emit_records(&mut b, &doc, &emitted, &order, &original)?;
+        crate::pyhf_measurement::emit_records(
+            &mut b,
+            &doc,
+            &emitted,
+            terms.auxdata.as_deref(),
+            &original,
+        )?;
         crate::pyhf_names::emit_metadata(&mut b, &names);
     }
     Ok(m)
@@ -470,8 +468,10 @@ fn emit_pyhf(b: &mut Builder, doc: &PyhfDocument, options: &PyhfOptions) -> Resu
     // Every channel's staterror layout first: a shared name's component count
     // is the total over the channels that carry it, and the parameter is
     // declared while the first of them is assembled.
+    let mut bins = BTreeMap::new();
     for channel in doc.channels() {
         let n_bins = channel.samples.first().map_or(0, |s| s.data.len());
+        bins.insert(&channel.name, n_bins);
         let params: Vec<String> = channel
             .samples
             .iter()
@@ -480,6 +480,15 @@ fn emit_pyhf(b: &mut Builder, doc: &PyhfDocument, options: &PyhfOptions) -> Resu
             .filter_map(|m| m.effective_param())
             .collect();
         register_staterror_layout(&mut terms, &channel.name, n_bins, &params);
+    }
+    // pyhf indexes a shared staterror parameter in lexicographic channel
+    // order. Keep the document order for emission and constraint collection.
+    for layout in terms.staterror_layout.values_mut() {
+        let mut start = 0;
+        for (channel, offset) in &mut layout.offsets {
+            *offset = start;
+            start += bins[channel];
+        }
     }
     for channel in doc.channels() {
         emit_channel(b, doc, channel, options.observations, &mut terms)?;
