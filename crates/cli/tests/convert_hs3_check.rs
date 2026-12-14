@@ -195,5 +195,30 @@ fn zip_shares_predictions_but_keeps_observations_and_analysis_constants_separate
         assert!(model.contains(fragment), "{fragment}: {model}");
     }
     assert!(member("templates/hs3_templates_0.json").contains("\"nominal\":[1.0,2.0,4.0,3.0]"));
+    #[cfg(feature = "stablehlo")]
+    {
+        fs::write(
+            dir.join("query.flatppl"),
+            r#"flatppl_compat = "0.1"
+model = load_module("model.zip")
+mu = elementof(reals)
+point = (mu = mu)
+inputs = mu
+outputs = (full = logdensityof(model.full_fit, point),
+           part = logdensityof(model.part_fit, point))
+"#,
+        )
+        .unwrap();
+        let query = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+            .args(["stablehlo", "query.flatppl", "-o", "query.mlir"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            query.status.success(),
+            "{}",
+            String::from_utf8_lossy(&query.stderr)
+        );
+    }
     fs::remove_dir_all(dir).unwrap();
 }

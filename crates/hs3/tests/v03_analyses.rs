@@ -20,7 +20,7 @@ fn conditional_events_share_one_kernel_with_aligned_data_columns() {
     );
     assert_eq!(text.matches("likelihoodof(").count(), 1, "{text}");
     assert!(
-        text.contains("broadcast(") && text.contains("y = y"),
+        text.contains("broadcast(") && text.contains("get(events, \"y\")"),
         "{text}"
     );
 }

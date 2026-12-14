@@ -324,8 +324,16 @@ impl Lower<'_, '_> {
                     .as_ref()
                     .filter(|w| !w.is_empty())
                     .map(|_| self.column(table, &super::files::weight_name(axes)));
-                if let Some(w) = weight_column {
-                    terms.push(self.weighted_events(&law, axes, table, w)?);
+                let bounded = if let [v] = law.variates.as_slice()
+                    && !entries.is_empty()
+                {
+                    let x = self.b.self_ref(&self.field(v));
+                    self.bounded_normal_observation(obj, axes, x)?
+                } else {
+                    None
+                };
+                if weight_column.is_some() || bounded.is_some() {
+                    terms.push(self.event_scores(&law, axes, table, weight_column, bounded)?);
                 } else if entries.len() > 1
                     && (law.record || law.variates.len() == 1)
                     && law.coordinates.is_none()
@@ -373,36 +381,52 @@ impl Lower<'_, '_> {
 
     // The weights in the data file control both the event exponents and the
     // total count. A zero-weight event contributes zero even outside support.
-    fn weighted_events(
+    fn event_scores(
         &mut self,
         law: &Law,
         axes: &super::axes::Axes,
         table: NodeId,
-        weights: NodeId,
+        weights: Option<NodeId>,
+        bounded: Option<Observation>,
     ) -> Result<Observation> {
         let mut row = BTreeMap::new();
-        let mut columns = vec![weights];
-        let mut names = vec!["hs3_weight".to_owned()];
+        let mut columns = Vec::new();
+        let mut names = Vec::new();
         for (i, (name, _)) in axes.iter().enumerate() {
             let input = format!("hs3_event_{i}");
             row.insert(name.clone(), self.b.self_ref(&input));
             names.push(input);
             columns.push(self.column(table, &self.field(name)));
         }
-        let term = self.event(law, &row)?;
-        let score = self.log_value(term);
-        let w = self.b.self_ref(&names[0]);
-        let zero = self.b.lit_real(0.0);
-        let abs = self.b.call("abs", &[w]);
-        let nonzero = self.b.call("gt", &[abs, zero]);
-        let scaled = self.b.call("mul", &[w, score]);
-        let body = self.b.call("ifelse", &[nonzero, scaled, zero]);
-        let args: Vec<_> = names.iter().map(String::as_str).collect();
-        let f = crate::expr::wrap_callback(&mut self.b, body, &args, false);
-        let mut inputs = vec![f.function];
-        inputs.extend(columns);
-        inputs.extend(f.parameters);
-        let values = self.b.call("broadcast", &inputs);
+        let mut body = if let Some(term) = bounded {
+            let score = self.log_value(term);
+            self.replace(score, &row)
+        } else {
+            let term = self.event(law, &row)?;
+            self.log_value(term)
+        };
+        if let Some(weights) = weights {
+            names.push("hs3_weight".into());
+            columns.push(weights);
+            let w = self.b.self_ref("hs3_weight");
+            let zero = self.b.lit_real(0.0);
+            let abs = self.b.call("abs", &[w]);
+            let nonzero = self.b.call("gt", &[abs, zero]);
+            let scaled = self.b.call("mul", &[w, body]);
+            body = self.b.call("ifelse", &[nonzero, scaled, zero]);
+        }
+        // Broadcast takes one scalar operand per parameter. A tuple of
+        // parameters is valid for weighted, but cannot be broadcast.
+        for symbol in crate::expr::value_references(&self.b, body) {
+            let name = self.b.m.resolve(symbol).to_owned();
+            if !names.contains(&name) {
+                columns.push(self.b.self_ref(&name));
+                names.push(name);
+            }
+        }
+        let f = self.local_function(body, &names);
+        columns.insert(0, f);
+        let values = self.b.call("broadcast", &columns);
         Ok(Observation::LogPotential(self.b.call("sum", &[values])))
     }
 
@@ -452,7 +476,7 @@ impl Lower<'_, '_> {
         };
         let measure = if dependencies.iter().any(|n| columns.contains_key(n)) {
             let params: Vec<_> = dependencies.into_iter().collect();
-            let kernel = self.parameter_function(law.shape, &params);
+            let kernel = self.local_function(law.shape, &params);
             let mut args = Vec::with_capacity(params.len());
             for n in &params {
                 let field = self.field(n);

@@ -185,6 +185,7 @@ pub(in crate::v03) fn bind_rates(
     channel: &Channel,
     id: usize,
     cols: &mut Columns,
+    local: bool,
 ) -> Result<Option<NodeId>> {
     if channel.samples.len() < 2 {
         return Ok(None);
@@ -273,17 +274,21 @@ pub(in crate::v03) fn bind_rates(
     let one = lower.b.lit_real(1.0);
     let mut params = vec![one; index.len() + 1];
     for (&name, &slot) in &index {
-        params[slot - 1] = if channel.references.custom_functions.contains(name) {
+        params[slot - 1] = if !local && channel.references.custom_functions.contains(name) {
             lower.b.self_ref(&flat_name(name))
         } else {
             lower.scalar(&Value::from(name))?
         };
     }
     let b = &mut lower.b;
-    let param_name = format!("hs3_parameters_{id}");
     let array = b.array(&params);
-    b.bind(&param_name, array);
-    let params = b.self_ref(&param_name);
+    let params = if local {
+        array
+    } else {
+        let param_name = format!("hs3_parameters_{id}");
+        b.bind(&param_name, array);
+        b.self_ref(&param_name)
+    };
     let mut yield_bins = cols.reals(b, "nominal", &nominal);
     if let Some(member) = shape_op {
         let shifts = response(b, cols, "shape", member, 0.0, params, &shape);

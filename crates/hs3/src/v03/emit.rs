@@ -330,6 +330,29 @@ impl<'a, 'm> Lower<'a, 'm> {
         }))
     }
 
+    // Inside a likelihood, a helper's arguments must be local. Reifying the
+    // same input twice would make substitution across the boundaries ambiguous.
+    pub(super) fn local_function(&mut self, body: NodeId, params: &[String]) -> NodeId {
+        let mut values = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for param in params {
+            let name = flat_name(param);
+            let local = Ref {
+                ns: RefNs::Local,
+                name: self.b.sym(&format!("_{name}_")),
+            };
+            values.insert(param.clone(), self.b.m.alloc(Node::Ref(local)));
+            inputs.push((self.b.sym(&name), local));
+        }
+        let body = self.replace(body, &values);
+        self.b.m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(BuiltinId::Functionof),
+            args: Box::new([body]),
+            named: Box::default(),
+            inputs: Some(Inputs::Spec(inputs.into())),
+        }))
+    }
+
     pub(super) fn public_law(&mut self, obj: &Value, axes: &Axes) -> Result<NodeId> {
         let law = self.law(obj, axes)?;
         if law.counts {
@@ -647,13 +670,15 @@ pub(super) fn module(
         let obj = doc.dist(n)?;
         let channel = histfactory::Channel::parse(obj)?;
         let mut cols = histfactory::Columns::new(id, files.is_some());
-        let mut rates = match histfactory::bind_rates(&mut lower, obj, &channel, id, &mut cols)? {
-            Some(rates) => rates,
-            None => lower.template_yields(obj, channel, &mut cols)?,
-        };
+        let local = !inputs.is_empty();
+        let mut rates =
+            match histfactory::bind_rates(&mut lower, obj, &channel, id, &mut cols, local)? {
+                Some(rates) => rates,
+                None => lower.template_yields(obj, channel, &mut cols)?,
+            };
         cols.bind(&mut lower.b, files.as_deref_mut())?;
-        if !inputs.is_empty() {
-            rates = lower.parameter_function(rates, inputs);
+        if local {
+            rates = lower.local_function(rates, inputs);
         }
         lower.b.bind(&format!("hs3_rates_{}", flat_name(n)), rates);
     }
