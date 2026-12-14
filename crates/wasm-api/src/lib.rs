@@ -90,6 +90,43 @@ pub fn prepare_formula_str(recipe: &str, data_ipc: &[u8], mode: &str) -> Result<
     serde_json::to_string(&data).map_err(|error| error.to_string())
 }
 
+/// Read a local table for preview and column overrides before formula import.
+pub fn formula_table_str(format: &str, bytes: &[u8]) -> Result<String, String> {
+    let table = match format {
+        "arrow" => {
+            flatppl_formula::Table::from_arrow_ipc(bytes).map_err(|error| error.to_string())?
+        }
+        "json" => flatppl_formula::read_json_table(
+            std::str::from_utf8(bytes).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        _ => return Err(format!("unknown table format '{format}'")),
+    };
+    serde_json::to_string(&table).map_err(|error| error.to_string())
+}
+
+/// Produce an editable, file-backed module using the same binding as the CLI.
+pub fn formula_files_str(input: &str, source: &str) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct Files {
+        source: String,
+        data: serde_json::Value,
+        recipe: flatppl_formula::Recipe,
+        info: flatppl_formula::ModelInfo,
+    }
+    let converted = convert_formula(input, None)?;
+    let (module, data) = converted
+        .with_data_source(source)
+        .map_err(|error| error.to_string())?;
+    serde_json::to_string(&Files {
+        source: flatppl_syntax::print(&module),
+        data,
+        recipe: converted.recipe,
+        info: converted.info,
+    })
+    .map_err(|error| error.to_string())
+}
+
 fn convert_formula(
     input: &str,
     data_ipc: Option<&[u8]>,
@@ -160,6 +197,16 @@ mod wasm {
     #[wasm_bindgen]
     pub fn import_formula(input: &str, data_ipc: Option<Vec<u8>>) -> Result<String, JsError> {
         super::import_formula_str(input, data_ipc.as_deref()).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
+    pub fn formula_table(format: &str, bytes: &[u8]) -> Result<String, JsError> {
+        super::formula_table_str(format, bytes).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
+    pub fn formula_files(input: &str, source: &str) -> Result<String, JsError> {
+        super::formula_files_str(input, source).map_err(|error| JsError::new(&error))
     }
 
     #[wasm_bindgen]
