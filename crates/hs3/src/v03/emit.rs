@@ -510,6 +510,7 @@ fn uses(
 pub(super) fn module(
     doc: &Workspace,
     contexts: &[Context],
+    mut observed: BTreeMap<String, Axes>,
     mut files: Option<&mut files::Files>,
 ) -> Result<Module> {
     let mut m = Module::new();
@@ -580,7 +581,6 @@ pub(super) fn module(
         };
         lower.b.bind(&flat_name(&n), val);
     }
-    let mut observed = BTreeMap::new();
     let mut owners = BTreeMap::new();
     for (n, l) in &doc.likelihoods {
         let context = doc

@@ -257,6 +257,22 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) fn root_event_axes(&self) -> Option<&Axes> {
+        let Dataset::Events { axes, .. } = self.datasets.values().next()? else {
+            return None;
+        };
+        let matches = |other: &Axes| {
+            axes.iter()
+                .all(|(name, axis)| other.iter().any(|(n, a)| n == name && a.same_range(axis)))
+        };
+        if !matches(self.domains.get("default_domain")?) {
+            return None;
+        }
+        self.datasets.values().all(|data| matches!(data,
+            Dataset::Events { axes: other, .. } if other.len() == axes.len() && matches(other)
+        )).then_some(axes)
+    }
+
     /// Evaluate only the fixed values in ROOT's unselected default objects. No free
     /// range or start value supplies a missing parameter.
     fn root_fixed(&self, n: &str) -> Result<Option<(Value, &'static str)>> {

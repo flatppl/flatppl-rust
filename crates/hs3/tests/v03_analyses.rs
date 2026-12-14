@@ -207,3 +207,37 @@ fn root_can_label_both_parts_of_one_correlated_systematic() {
         .pop();
     assert!(read_hs3_with(&doc.to_string(), Hs3Mode::RootCompatible).is_err());
 }
+
+#[test]
+fn standalone_root_models_use_only_unambiguous_event_axes() {
+    let mut doc = json!({
+        "metadata":{"hs3_version":"0.3","packages":[{"name":"ROOT","version":"6.42.00"}]},
+        "distributions":[
+            {"name":"polyshape","type":"polynomial_dist","coefficients":[1],"x":"x"},
+            {"name":"shape","type":"generic_dist","expression":"1+abs(x*alpha)"}
+        ],
+        "domains":[{"name":"default_domain","type":"product_domain","axes":[
+            {"name":"x","min":-2,"max":2,"nbins":100},{"name":"alpha","min":0,"max":10}]}],
+        "data":[
+            {"name":"one","type":"unbinned","axes":[{"name":"x","min":-2,"max":2}],"entries":[[1]]},
+            {"name":"two","type":"unbinned","axes":[{"name":"x","min":-2,"max":2}],"entries":[[0]]}
+        ]
+    });
+    let convert = |d: &Value| read_hs3_with(&d.to_string(), Hs3Mode::RootCompatible);
+    assert!(read_hs3_with(&doc.to_string(), Hs3Mode::Strict).is_err());
+    let result = convert(&doc).unwrap();
+    assert_eq!(result.warnings.len(), 1);
+    let text = print_with(&result.module, Syntax::Minimal);
+    assert!(text.contains("alpha = elementof(reals)"), "{text}");
+    assert!(text.contains("shape = joint(x = normalize("), "{text}");
+    assert!(text.contains("Lebesgue(interval(-2.0, 2.0))"), "{text}");
+    assert!(!text.contains("likelihoodof("));
+    doc["data"][1]["axes"][0]["max"] = json!(3);
+    assert!(convert(&doc).is_err());
+    doc["data"].as_array_mut().unwrap().pop();
+    doc["domains"][0]["axes"][0]["min"] = json!(-3);
+    assert!(convert(&doc).is_err());
+    doc["domains"][0]["axes"][0]["min"] = json!(-2);
+    doc["metadata"]["packages"] = json!([]);
+    assert!(convert(&doc).is_err());
+}

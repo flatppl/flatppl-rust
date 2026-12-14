@@ -12,6 +12,8 @@ flatppl convert --from hs3 --hs3-strict model.json model.flatppl
 
 Some ROOT exports omit fixed parameters from the domains and parameter point selected by an analysis. By default, the converter recovers a missing constant from a fixed axis in `default_domain` or a constant entry in `default_values`. The CLI warns for each recovered value. `--check` and `--hs3-strict` report these omissions as errors.
 
+When a document lists ROOT in `metadata.packages` and has no likelihoods, the converter can infer standalone distribution ranges from unbinned data. All datasets must agree on axis names and ranges, and each axis must match `default_domain`. The CLI warns which axes it used. This creates no likelihood and leaves free parameters visible. Strict mode disables this inference.
+
 ## Likelihoods
 
 The likelihood retains its HS3 name. Evaluate it at a record of free parameters, for example `logdensityof(L, record(mu = 1.0))`. The converter binds fixed parameters to their selected values. It normalizes each distribution on its paired data range or selected domain and retains data-only terms in the log likelihood.
