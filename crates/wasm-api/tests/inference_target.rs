@@ -612,6 +612,49 @@ fn ordinary_regression_and_eight_schools_use_the_selected_posterior() {
 }
 
 #[test]
+fn imported_kernel_keeps_its_observation_draw_inside_the_law() {
+    let target = prepare_request(json!({
+        "sources": {"sensor": "mu~Normal(0,1)\ny~Normal(mu,1)\nK=kernelof(record(y=y),mu)"},
+        "source": "sensor=load_module(\"sensor\")
+x~Normal(0,1)
+model=sensor.K(mu=2*x)
+L=likelihoodof(functionof(model,x),record(y=3.0))
+P=bayesupdate(L,lawof(record(x=x)))",
+        "target": "P"
+    }));
+    // At x=1 both standardised residuals are one. The score derivative is 2 - 1.
+    assert_true(
+        &target,
+        "[1.0]",
+        "abs(m.outputs.value+log(2*pi)+1.0)+abs(m.outputs.grad[1]-1.0)<1e-12",
+    );
+}
+
+#[test]
+fn nested_likelihoods_use_the_supplied_point_instead_of_the_inner_draw() {
+    for sensor in [
+        "mu~Normal(0,1)\ny~Normal(mu,1)\nK=kernelof(y,mu)\nL=likelihoodof(K,3.0)",
+        "mu~Normal(0,1)\nK=functionof(Normal(mu,1),mu)\nL=likelihoodof(K,3.0)",
+    ] {
+        let target = prepare_request(json!({
+            "sources":{"sensor":sensor},
+            "source":"sensor=load_module(\"sensor\")
+x~Normal(0,1)
+s=logdensityof(sensor.L,record(mu=2*x))
+term=logweighted(s,Dirac(0))
+L=likelihoodof(functionof(term,x),0)
+P=bayesupdate(L,lawof(record(x=x)))",
+            "target":"P"
+        }));
+        assert_true(
+            &target,
+            "[1.0]",
+            "abs(m.outputs.value+log(2*pi)+1.0)+abs(m.outputs.grad[1]-1.0)<1e-12",
+        );
+    }
+}
+
+#[test]
 fn an_outer_posterior_normalization_omits_only_constant_evidence() {
     let target = prepare_request(json!({
         "source":"m=load_module(\"model\")\nalias=m.posterior\nwrapped=normalize(alias)",

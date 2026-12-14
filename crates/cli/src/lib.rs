@@ -57,7 +57,7 @@ pub use provenance::banner;
 
 /// Source resolution (local paths + `http`/`https` URLs) through the
 /// `flatppl-fileaccess` layer, and `load_module` dependency-graph assembly.
-#[cfg(any(feature = "infer", feature = "prepare"))]
+#[cfg(any(feature = "infer", feature = "prepare", feature = "fmtlint"))]
 pub mod resolve;
 
 #[cfg(any(feature = "infer", feature = "prepare"))]
@@ -168,7 +168,7 @@ impl Format {
     /// Infer the format of a resolved dependency [`Location`] from its final
     /// filename — so a URL dep (`https://…/helper.flatppl`) detects the same way
     /// as a local one.
-    #[cfg(any(feature = "infer", feature = "prepare"))]
+    #[cfg(any(feature = "infer", feature = "prepare", feature = "fmtlint"))]
     pub fn from_location(loc: &flatppl_fileaccess::Location) -> Result<Format, String> {
         Format::from_path(Path::new(&loc.name()))
     }
@@ -665,10 +665,14 @@ pub fn run_lint(
 
     let mut any_deny = false;
     for file in files {
-        let input = read_source_input(file)?;
-        let file = &input.path;
-        let from = input.format;
-        let source = input.source;
+        let resolver = resolve::CliResolver::cache_only();
+        let loc = resolver.model_location(&flatppl_fileaccess::Location::Local(file.clone()))?;
+        let from = resolver.model_format(&loc)?;
+        let source = match &loc {
+            flatppl_fileaccess::Location::Local(path) => read_regular_utf8(path)
+                .map_err(|e| format!("reading `{}`: {e}", terminal_path(path)))?,
+            _ => resolver.read_string(&loc)?,
+        };
 
         let mut cfg = base.clone();
         match inline_allows(&source) {
@@ -708,7 +712,29 @@ pub fn run_lint(
             }
         };
 
-        let mut diags = flatppl_lint::lint(&mut module, &cfg);
+        let mut diags = if cfg.needs_inference() {
+            match resolve::build_bundle(&module, &loc, &resolver) {
+                Ok((bundle, _)) => flatppl_lint::lint_with_bundle(&mut module, &cfg, &bundle),
+                Err(Failure::Plain(message)) => {
+                    // Report the failed import once. Inferring against an empty
+                    // bundle would also blame every successfully resolved import.
+                    let rule = RuleId::UnresolvedName;
+                    let severity = cfg.level(rule);
+                    cfg.set(rule, Severity::Allow);
+                    let mut findings = flatppl_lint::lint(&mut module, &cfg);
+                    findings.push(flatppl_lint::Diagnostic {
+                        rule,
+                        severity,
+                        message,
+                        span: None,
+                    });
+                    findings
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            flatppl_lint::lint(&mut module, &cfg)
+        };
 
         // `not-canonical` only applies to FlatPPL, and re-printing the whole
         // module is not free — skip it when the rule is silenced.
