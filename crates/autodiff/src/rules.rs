@@ -320,7 +320,10 @@ impl Template {
                     node
                 }
             }
-            ("SpecialUnary" | "SpecialBinary" | "MapSpecialUnary", [member, operands @ ..]) => {
+            (
+                "SpecialUnary" | "SpecialBinary" | "SpecialTernary" | "MapSpecialUnary",
+                [member, operands @ ..],
+            ) => {
                 let Term::Lit(Literal::String(member)) = self.dag.get(*member) else {
                     return None;
                 };
@@ -438,45 +441,6 @@ impl Template {
                 values.bar,
                 self.int(*slot)? == 1,
             )?,
-            ("AirySlope", [argument]) => {
-                let argument = self.emit(*argument, emitter, values)?;
-                let module = &mut emitter.module;
-                if values.pointwise {
-                    let mut entries = Vec::new();
-                    let x = crate::callbacks::callback_input(module, "airy_argument", &mut entries);
-                    let body = crate::special::airy_slope(module, x);
-                    let function = crate::callbacks::reify(module, body, entries);
-                    graph::call(module, BuiltinId::Broadcast, &[function, argument])
-                } else {
-                    crate::special::airy_slope(module, argument)
-                }
-            }
-            ("BesselOrder", [member, order, argument]) => {
-                let Term::Lit(Literal::String(member)) = self.dag.get(*member) else {
-                    return None;
-                };
-                let order = self.emit(*order, emitter, values)?;
-                let argument = self.emit(*argument, emitter, values)?;
-                crate::special::bessel_order(&mut emitter.module, order, argument, member)
-            }
-            ("BesselRealOrder", [member, order, argument]) => {
-                let Term::Lit(Literal::String(member)) = self.dag.get(*member) else {
-                    return None;
-                };
-                let order = self.emit(*order, emitter, values)?;
-                let argument = self.emit(*argument, emitter, values)?;
-                if values.pointwise {
-                    return None;
-                }
-                let module = &mut emitter.module;
-                if crate::bessel_range(module, values.step.args[1], 20.0, 64.0) {
-                    crate::special::bessel_asymptotic_order(module, order, argument, member)
-                } else if member == "bessel_y" {
-                    crate::special::bessel_y_order(module, order, argument)
-                } else {
-                    crate::special::bessel_k_order(module, order, argument, member)
-                }
-            }
             ("CumulativeProduct", [forward]) => {
                 let [input] = *values.step.args.as_slice() else {
                     return None;
