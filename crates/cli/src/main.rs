@@ -330,6 +330,9 @@ enum Command {
         /// Floating-point precision for emitted tensors.
         #[arg(long, default_value = "f32", value_parser = ["f32", "f64"])]
         dtype: String,
+        /// Write the logdensity tensor signature and runtime checks as JSON.
+        #[arg(long, value_name = "FILE")]
+        metadata: Option<PathBuf>,
         /// Differentiate this input before emitting StableHLO (repeatable).
         #[cfg(feature = "autodiff")]
         #[arg(long, conflicts_with = "prepare_data")]
@@ -729,6 +732,7 @@ fn main() -> ExitCode {
             #[cfg(feature = "autodiff")]
             ad_mode,
             output,
+            metadata,
             egglog,
         } => stablehlo_cmd(
             &input,
@@ -757,7 +761,7 @@ fn main() -> ExitCode {
                     flatppl_stablehlo::Target::Cpu
                 },
             },
-            output.as_deref(),
+            (output.as_deref(), metadata.as_deref()),
             LikelihoodOutput {
                 preparation: prepare_data
                     .as_deref()
@@ -1850,7 +1854,7 @@ fn stablehlo_cmd(
     input: &Path,
     mode: &str,
     opts: &flatppl_stablehlo::EmitOptions,
-    output: Option<&Path>,
+    (output, metadata): (Option<&Path>, Option<&Path>),
     likelihood: LikelihoodOutput<'_>,
     #[cfg(feature = "autodiff")] ad: (&[String], AdMode),
     rules: &RulePolicy,
@@ -1984,8 +1988,35 @@ fn stablehlo_cmd(
             flatppl_determinizer::sufficient_statistics(&mut lowered);
         }
     }
-    let rendered = flatppl_stablehlo::emit_with_rules(&lowered, mode, opts, rules)
-        .map_err(|e| Failure::Refuse(e.to_string()))?;
+    let rendered = if let Some(path) = metadata {
+        if !matches!(mode, flatppl_stablehlo::Mode::LogDensity) || Some(path) == output {
+            return Err(Failure::Usage(
+                "--metadata needs a separate file and logdensity mode".into(),
+            ));
+        }
+        let (text, signature) = flatppl_stablehlo::emit_with_signature(&lowered, opts, rules)
+            .map_err(|e| Failure::Refuse(e.to_string()))?;
+        let field = |f: &flatppl_stablehlo::TensorField| {
+            serde_json::json!({
+                "name": f.name, "dtype": f.dtype, "shape": f.shape,
+                "extent_inputs": f.extent_inputs, "parameter": f.parameter,
+            })
+        };
+        let metadata = serde_json::json!({
+            "entry": signature.entry,
+            "inputs": signature.inputs.iter().map(field).collect::<Vec<_>>(),
+            "outputs": signature.outputs.iter().map(field).collect::<Vec<_>>(),
+            "runtime_status": signature.runtime_status.map(|dtype| serde_json::json!({
+                "index": signature.outputs.len(), "dtype": dtype, "shape": [], "codes": signature.runtime_codes,
+            })),
+        });
+        fs::write(path, metadata.to_string())
+            .map_err(|e| Failure::Plain(format!("writing metadata: {e}")))?;
+        text
+    } else {
+        flatppl_stablehlo::emit_with_rules(&lowered, mode, opts, rules)
+            .map_err(|e| Failure::Refuse(e.to_string()))?
+    };
     match output {
         Some(path) => fs::write(path, rendered).map_err(|e| {
             Failure::Plain(format!(

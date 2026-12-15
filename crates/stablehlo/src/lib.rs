@@ -237,6 +237,7 @@ pub use emitter::Emitter;
 pub use flatppl_optimise::{RulePolicy, RuleSelector};
 pub use mlir::{ElemKind, Lowered, MlirTy, Value};
 pub use modes::check_query_inputs;
+pub use modes::signature::{QuerySignature, TensorField};
 pub use refuse::EmitError;
 pub use types::mlir_type_of;
 
@@ -479,8 +480,31 @@ pub fn emit_with_rules(
     opts: &EmitOptions,
     rules: &RulePolicy,
 ) -> Result<String, EmitError> {
+    emit_inner(m, mode, opts, rules, None)
+}
+
+/// Emit a logdensity query and its ordered tensor ABI in the same pass.
+pub fn emit_with_signature(
+    m: &Module,
+    opts: &EmitOptions,
+    rules: &RulePolicy,
+) -> Result<(String, QuerySignature), EmitError> {
+    let mut signature = QuerySignature::default();
+    let text = emit_inner(m, Mode::LogDensity, opts, rules, Some(&mut signature))?;
+    Ok((text, signature))
+}
+
+fn emit_inner(
+    m: &Module,
+    mode: Mode,
+    opts: &EmitOptions,
+    rules: &RulePolicy,
+    signature: Option<&mut QuerySignature>,
+) -> Result<String, EmitError> {
     flatppl_determinizer::is_flatpdl_with_options(m, &opts.lowering_options())
         .map_err(|_| EmitError::whole("input is not FlatPDL (determinize first)"))?;
+    // Retain declared result names even when a derivative aliases an input.
+    let signature = signature.map(|s| (s, m));
     // The emitter reads fixed operands through one ref hop (`Emitter::resolve_ref_one`).
     let resolved;
     let m = if flatppl_determinizer::has_alias_chains(m) {
@@ -495,7 +519,7 @@ pub fn emit_with_rules(
     let m = specialized.as_ref().unwrap_or(m);
     match modes::read_abi(m)? {
         Some(abi) => match mode {
-            Mode::LogDensity => modes::emit_logdensity_abi(m, &abi, opts, rules),
+            Mode::LogDensity => modes::emit_logdensity_abi(m, &abi, opts, rules, signature),
             Mode::Sample => modes::emit_sample_abi(m, &abi, opts, rules),
         },
         None => Err(EmitError::whole(

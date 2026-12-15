@@ -360,3 +360,97 @@ fn stablehlo_source_derivatives_expand_pyhf_helpers() {
         );
     }
 }
+
+#[cfg(feature = "stablehlo")]
+#[test]
+fn dynamic_observation_gradients_keep_their_tensor_signature() {
+    let dir = common::Scratch::new("dynamic-observations");
+    let model = dir.path("model.flatppl");
+    let metadata = dir.path("signature.json");
+    for (param, source, shape) in [
+        (
+            "mu",
+            r#"data = external(cartpow(cartprod(y = reals), n))
+mu = elementof(reals)
+score(y, m) = logdensityof(Normal(m, 1.0), y)
+total = sum(broadcast(score, data.y, mu))
+inputs = (n, data, mu)"#,
+            serde_json::json!([]),
+        ),
+        (
+            "beta",
+            r#"x = external(cartpow(reals, [n, 2]))
+counts = external(cartpow(nonnegintegers, n))
+beta = elementof(cartpow(reals, 2))
+score(rate, y) = logdensityof(Poisson(rate), y)
+total = sum(broadcast(score, exp.(x * beta), counts))
+inputs = (n, x, beta, counts)"#,
+            serde_json::json!([2]),
+        ),
+    ] {
+        std::fs::write(
+            &model,
+            format!("n = external(posintegers)\n{source}\noutputs = total\n"),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+            .arg("stablehlo")
+            .arg(&model)
+            .args([
+                "--dtype",
+                "f64",
+                "--ad-wrt",
+                param,
+                "--restrict-enzyme-compatible=false",
+                "--metadata",
+            ])
+            .arg(&metadata)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let abi: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+        assert_eq!(abi["inputs"][1]["extent_inputs"][0], "n");
+        assert_eq!(abi["inputs"][1]["shape"][0], serde_json::Value::Null);
+        assert_eq!(abi["inputs"][2]["parameter"], true);
+        assert_eq!(abi["outputs"][0]["name"], "total");
+        assert_eq!(abi["outputs"][1]["name"], format!("d_{param}"));
+        assert_eq!(abi["outputs"][1]["shape"], shape);
+        assert_eq!(abi["outputs"][1]["dtype"], "f64");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("stablehlo.dynamic_broadcast_in_dim")
+        );
+    }
+}
+
+#[cfg(feature = "stablehlo")]
+#[test]
+fn metadata_keeps_derivative_names_when_results_alias_inputs() {
+    let dir = common::Scratch::new("aliased-gradients");
+    let model = dir.path("product.flatppl");
+    std::fs::write(
+        &model,
+        "a = elementof(reals)\nb = elementof(reals)\nq = a * b\ninputs = (a, b)\noutputs = q\n",
+    )
+    .unwrap();
+    let path = dir.path("signature.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+        .arg("stablehlo")
+        .arg(&model)
+        .args(["--ad-wrt", "a", "--ad-wrt", "b", "--metadata"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let abi: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(abi["outputs"][1]["name"], "d_a");
+    assert_eq!(abi["outputs"][2]["name"], "d_b");
+}

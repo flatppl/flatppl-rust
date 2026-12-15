@@ -652,3 +652,43 @@ fn a_scan_checks_unreturned_fields_on_every_step() {
     let body = ir.split_once("} do {").expect("scan body").1;
     assert!(body.contains("dense<9>"), "{body}");
 }
+
+#[test]
+fn metadata_reports_declared_axes_and_trailing_runtime_status() {
+    let input = write_model(
+        "metadata",
+        r#"n = external(posintegers)
+p = external(posintegers)
+x = external(cartpow(reals, [n, p]))
+v = external(cartpow(reals, 3))
+i = external(integers)
+inputs = (p, x, n, v, i)
+outputs = (x, v[i])
+"#,
+    );
+    let path = input.with_extension("json");
+    let out = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+        .arg("stablehlo")
+        .arg(&input)
+        .args(["--restrict-enzyme-compatible=false", "--metadata"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let abi: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(abi["entry"], "logdensity");
+    assert_eq!(
+        abi["inputs"][1]["extent_inputs"],
+        serde_json::json!(["n", "p"])
+    );
+    assert_eq!(abi["inputs"][1]["shape"], serde_json::json!([null, null]));
+    assert_eq!(abi["outputs"][0]["name"], "x");
+    assert_eq!(
+        abi["runtime_status"],
+        serde_json::json!({"index":2, "codes":[1], "shape":[], "dtype":"i32"})
+    );
+}

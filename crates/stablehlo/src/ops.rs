@@ -2590,11 +2590,9 @@ fn lower_binary_extremum(
 /// `x`", one `stablehlo.broadcast_in_dim` of `x`. An array `x` gives an array of
 /// arrays.
 ///
-/// The result shape is read off `id`'s OWN inferred type, not by lowering
-/// `size`: inference has already resolved the result shape, including sizes
-/// spelled as `lengthof(v)` by the determiniser. An
-/// unknown extent can also be recovered from a folded scalar or vector size.
-/// Runtime extents refuse — `broadcast_in_dim` needs a static result shape.
+/// The inferred result type or a folded size supplies the static shape.
+/// For `fill(scalar, sizeof(array))` the array itself supplies any runtime
+/// extents to `dynamic_broadcast_in_dim`.
 ///
 /// A fill value whose kind OUTRANKS the array's element kind is refused too:
 /// [`Emitter::convert`] is exact only going UP §03's `booleans ⊂ integers ⊂ reals`
@@ -2606,6 +2604,21 @@ fn lower_fill(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Emi
     if let MlirTy::Ranked(dims) = &ty
         && dims.iter().any(Option::is_none)
     {
+        // A reduction pullback fills the primal's shape. Use that value
+        // directly as the source for dynamic extents, including empty axes.
+        if let Some(Node::Call(call)) = e.unbound_node(size)
+            && matches!(call.head, CallHead::Builtin(sym) if e.resolve(sym) == "sizeof")
+            && let [source] = *call.args
+            && matches!(e.type_of(source), Some(Type::Array { elem, .. }) if matches!(**elem, Type::Scalar(_)))
+            && matches!(e.type_of(x_id), Some(Type::Scalar(_)))
+        {
+            let target = e.lower_node(source)?;
+            let x = e.lower_node(x_id)?;
+            if elem_rank(x.elem) <= elem_rank(kind) && e.cell_ty(&x) == MlirTy::Scalar {
+                let x = e.convert(&x, kind);
+                return Ok(e.broadcast_in_dim_like(&x, &[], &target));
+            }
+        }
         let value = e.lower_node(size)?;
         if let Some(sizes) = e.constant_integer_vector(&value)
             && sizes.len() <= dims.len()

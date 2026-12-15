@@ -12,9 +12,18 @@ pub(super) fn real_shape(module: &Module, node: NodeId) -> Option<&[Dim]> {
 }
 
 pub(super) fn real_shape_of(ty: &Type) -> Option<&[Dim]> {
+    real_axes_of(ty).filter(|shape| fixed(shape))
+}
+
+// Rules that only need the rank can use axes from runtime data.
+pub(super) fn real_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
+    real_axes_of(module.type_of(node)?)
+}
+
+pub(super) fn real_axes_of(ty: &Type) -> Option<&[Dim]> {
     match ty {
         Type::Scalar(ScalarType::Real) => Some(&[]),
-        Type::Array { shape, elem } if **elem == REAL && fixed(shape) => Some(shape),
+        Type::Array { shape, elem } if **elem == REAL => Some(shape),
         _ => None,
     }
 }
@@ -220,19 +229,23 @@ fn component_arithmetic(
 }
 
 pub(super) fn numeric_shape(module: &Module, node: NodeId) -> Option<&[Dim]> {
+    numeric_axes(module, node).filter(|shape| fixed(shape))
+}
+
+pub(super) fn numeric_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
     const INTEGER: Type = Type::Scalar(ScalarType::Integer);
     match module.type_of(node)? {
         Type::Scalar(ScalarType::Integer) => Some(&[]),
-        Type::Array { shape, elem } if **elem == INTEGER && fixed(shape) => Some(shape),
-        _ => real_shape(module, node),
+        Type::Array { shape, elem } if **elem == INTEGER => Some(shape),
+        _ => real_axes(module, node),
     }
 }
 
 pub(super) fn matmul(module: &Module, args: &[NodeId]) -> bool {
     matches!(
         args,
-        [a, b] if matches!(numeric_shape(module, *a), Some([_, _]))
-            && matches!(numeric_shape(module, *b), Some([_] | [_, _]))
+        [a, b] if matches!(numeric_axes(module, *a), Some([_, _]))
+            && matches!(numeric_axes(module, *b), Some([_] | [_, _]))
     )
 }
 
@@ -418,7 +431,7 @@ pub(super) fn fill_typed(
             &[value, size],
         ));
     }
-    let shape = real_shape_of(ty)?;
+    let shape = real_axes_of(ty)?;
     if shape.is_empty() {
         return Some(value);
     }
@@ -645,15 +658,11 @@ fn first_cell(module: &mut Module, value: NodeId, rank: usize) -> NodeId {
 }
 
 fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<NodeId> {
-    let sizes = shape
+    if shape
         .iter()
-        .map(|dim| match dim {
-            Dim::Static(n) => Some(*n),
-            Dim::Dynamic => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if sizes.contains(&0) {
-        // A runtime-derived size may contain zero.
+        .any(|dim| matches!(dim, Dim::Dynamic | Dim::Static(0)))
+    {
+        // Derive the exact size from the primal, including empty axes.
         let primal = emitter.primal(primal);
         return Some(graph::call(
             &mut emitter.module,
@@ -661,9 +670,12 @@ fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<Nod
             &[primal],
         ));
     }
-    let sizes: Vec<_> = sizes
-        .into_iter()
-        .map(|n| int(&mut emitter.module, i64::from(n)))
+    let sizes: Vec<_> = shape
+        .iter()
+        .map(|&dim| {
+            let Dim::Static(n) = dim else { unreachable!() };
+            int(&mut emitter.module, i64::from(n))
+        })
         .collect();
     if let [n] = sizes.as_slice() {
         Some(*n)
@@ -692,8 +704,8 @@ pub(super) fn sum_to_shape(
     input: NodeId,
 ) -> Result<NodeId, Error> {
     let fail = || Error::new(Some(output), "pullback cannot reduce to the input shape");
-    let full = real_shape(&emitter.module, output).ok_or_else(fail)?;
-    let shape = real_shape(&emitter.module, input).ok_or_else(fail)?;
+    let full = real_axes(&emitter.module, output).ok_or_else(fail)?;
+    let shape = real_axes(&emitter.module, input).ok_or_else(fail)?;
     if full == shape {
         return Ok(bar);
     }
