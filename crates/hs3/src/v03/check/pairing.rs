@@ -3,6 +3,7 @@ use crate::Result;
 use crate::v03::{Diagnostic, axes::Usage, data::Dataset, document::Workspace, factors};
 use crate::v03::{axes, invalid, kind, primitives, strings};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Check union identities and the terms required by each listed prediction.
@@ -142,7 +143,7 @@ fn model_constraints(
 #[derive(Default)]
 struct ConstraintCounts {
     required: BTreeSet<String>,
-    counted: HashMap<Value, u8>,
+    counted: HashMap<factors::Identity, u8>,
     visited: BTreeSet<String>,
 }
 impl ConstraintCounts {
@@ -175,7 +176,7 @@ impl ConstraintCounts {
     fn verify(self, doc: &Workspace) -> Result<()> {
         for n in self.required {
             for f in selected_leaves(doc, doc.dist(&n)?, None, 0)? {
-                if self.counted.get(&factors::identity(&f)?) != Some(&1) {
+                if self.counted.get(&doc.identity(&f)?) != Some(&1) {
                     return Err(invalid(format!(
                         "required constraint `{n}` must contribute exactly once"
                     )));
@@ -222,13 +223,13 @@ fn check_term(
 fn count_factor(
     doc: &Workspace,
     obj: &Value,
-    counts: &mut std::collections::HashMap<Value, u8>,
+    counts: &mut std::collections::HashMap<factors::Identity, u8>,
     depth: usize,
 ) -> Result<()> {
     if depth >= flatppl_core::DEFAULT_MAX_DEPTH {
         return Err(invalid("excessively deep product"));
     }
-    let entry = counts.entry(factors::identity(obj)?).or_default();
+    let entry = counts.entry(doc.identity(obj)?).or_default();
     if *entry >= 2 {
         return Ok(());
     }
@@ -245,12 +246,12 @@ fn count_factor(
     Ok(())
 }
 
-fn selected_leaves(
-    doc: &Workspace,
-    obj: &Value,
+fn selected_leaves<'a>(
+    doc: &Workspace<'a>,
+    obj: &'a Value,
     data: Option<&Dataset>,
     depth: usize,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<Cow<'a, Value>>> {
     if depth >= flatppl_core::DEFAULT_MAX_DEPTH {
         return Err(invalid("excessively deep union"));
     }
@@ -258,21 +259,22 @@ fn selected_leaves(
         && !matches!(data, Some(Dataset::Combined { .. }))
     {
         validate_pair(doc, obj, data)?;
-        return Ok(vec![obj.clone()]);
+        return Ok(vec![Cow::Borrowed(obj)]);
     }
     let mut out = Vec::new();
     let mut shared = factors::FactorSet::default();
-    fn visit(
-        doc: &Workspace,
-        obj: &Value,
+    fn visit<'a>(
+        doc: &Workspace<'a>,
+        leaf: Cow<'a, Value>,
         data: Option<&Dataset>,
         depth: usize,
         shared: &mut factors::FactorSet,
-        out: &mut Vec<Value>,
+        out: &mut Vec<Cow<'a, Value>>,
     ) -> Result<()> {
         if depth >= flatppl_core::DEFAULT_MAX_DEPTH {
             return Err(invalid("excessively deep union"));
         }
+        let obj = &*leaf;
         match (kind(obj)?, data) {
             (
                 "combined_dist",
@@ -295,12 +297,26 @@ fn selected_leaves(
                         .datasets
                         .get(data)
                         .ok_or_else(|| crate::Error::UnresolvedRef(data.clone()))?;
-                    visit(doc, doc.dist(n)?, Some(d), depth + 1, shared, out)?;
+                    visit(
+                        doc,
+                        Cow::Borrowed(doc.dist(n)?),
+                        Some(d),
+                        depth + 1,
+                        shared,
+                        out,
+                    )?;
                 }
             }
             ("combined_dist", None) => {
                 for n in factors::components(obj)?.into_values() {
-                    visit(doc, doc.dist(&n)?, None, depth + 1, shared, out)?;
+                    visit(
+                        doc,
+                        Cow::Borrowed(doc.dist(&n)?),
+                        None,
+                        depth + 1,
+                        shared,
+                        out,
+                    )?;
                 }
             }
             ("combined_dist", _) | (_, Some(Dataset::Combined { .. })) => {
@@ -319,7 +335,7 @@ fn selected_leaves(
                     }
                 }
                 for c in parts {
-                    visit(doc, &c, data, depth + 1, shared, out)?;
+                    visit(doc, Cow::Owned(c), data, depth + 1, shared, out)?;
                 }
             }
 
@@ -331,23 +347,17 @@ fn selected_leaves(
                     .map(|(n, _)| n.clone())
                     .collect();
                 let vars = doc.variates(obj, &axes)?;
-                let key = if let Some(d) = data {
-                    let mut used: BTreeSet<_> = vars.iter().cloned().collect();
-                    for n in doc.references(obj)? {
-                        used.extend(doc.variables_of(&n)?);
-                    }
-                    Some(d.observation_key(&vars, &used))
-                } else {
-                    None
-                };
-                if shared.insert(obj, &vars, key)? {
-                    out.push(obj.clone());
+                let key = data
+                    .map(|d| doc.observation_key(obj, &vars, d))
+                    .transpose()?;
+                if shared.insert(doc.identity(obj)?, &vars, key)? {
+                    out.push(leaf);
                 }
             }
         }
         Ok(())
     }
-    visit(doc, obj, data, depth, &mut shared, &mut out)?;
+    visit(doc, Cow::Borrowed(obj), data, depth, &mut shared, &mut out)?;
     Ok(out)
 }
 

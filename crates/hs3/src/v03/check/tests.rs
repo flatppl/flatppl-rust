@@ -127,6 +127,33 @@ fn combined_union_checks_components_without_observed_data() {
 }
 
 #[test]
+fn combined_templates_compare_both_axes_and_sample_contents() {
+    let mut doc = json!({
+        "metadata":{"hs3_version":"0.3"},
+        "domains":[{"name":"domain","type":"product_domain","axes":[{"name":"region","categories":["a","b"]}]}],
+        "distributions":[
+            {"type":"histfactory_dist","name":"p","axes":[{"name":"x","edges":[0,1]}],"samples":[{"data":{"contents":[1]},"modifiers":[]}]},
+            {"type":"histfactory_dist","name":"q","axes":[{"name":"x","edges":[0,1]}],"samples":[{"data":{"contents":[2]},"modifiers":[]}]},
+            {"type":"combined_dist","name":"both","columns":["region"],"components":[{"key":["a"],"dist":"p"},{"key":["b"],"dist":"q"}]}],
+        "data":[
+            {"type":"binned","name":"one","axes":[{"name":"x","edges":[0,1]}],"contents":[1]},
+            {"type":"binned","name":"two","axes":[{"name":"x","edges":[0,1]}],"contents":[2]},
+            {"type":"combined","name":"bins","columns":["region"],"components":[{"key":["a"],"dataset":"one"},{"key":["b"],"dataset":"two"}]}],
+        "likelihoods":[{"name":"fit","distributions":["both"],"data":["bins"]}]
+    });
+    crate::check_hs3(&doc.to_string()).unwrap();
+    doc["distributions"][1]["samples"][0]["data"]["contents"][0] = json!(1.0);
+    let error = crate::check_hs3(&doc.to_string()).unwrap_err();
+    assert!(
+        error.to_string().contains("different observations"),
+        "{error}"
+    );
+    doc["distributions"][1]["axes"][0]["name"] = json!("y");
+    doc["data"][1]["axes"][0]["name"] = json!("y");
+    crate::check_hs3(&doc.to_string()).unwrap();
+}
+
+#[test]
 fn rejects_cycles_through_generic_expressions() {
     let v = json!({"metadata":{"hs3_version":"0.3"},
             "functions":[{"name":"p","type":"generic","expression":"q+1"},{"name":"q","type":"sum","summands":["p",2]}]});

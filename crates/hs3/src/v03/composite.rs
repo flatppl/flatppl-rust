@@ -344,7 +344,10 @@ impl Lower<'_, '_> {
             }
             _ => {
                 let law = self.law(obj, axes)?;
-                if !combined.seen.insert(obj, &law.variates, None)? {
+                if !combined
+                    .seen
+                    .insert(self.doc.identity(obj)?, &law.variates, None)?
+                {
                     return Ok(());
                 }
                 combined.dependencies.push((

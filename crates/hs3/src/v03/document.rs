@@ -20,6 +20,7 @@ pub(super) struct Context {
 
 pub(super) struct Workspace<'a> {
     channels: histfactory::Channels<'a>,
+    binned_ids: BTreeMap<&'a str, usize>,
     pub(super) root: bool,
     pub(super) clip_shapes: bool,
     leaves_cache: RefCell<BTreeMap<String, BTreeSet<String>>>,
@@ -70,6 +71,7 @@ impl<'a> Workspace<'a> {
         Ok(Self {
             root,
             channels,
+            binned_ids: factors::binned_ids(entries(doc, "distributions")?)?,
             clip_shapes: root && mode == crate::Hs3Mode::RootCompatible,
             leaves_cache: RefCell::default(),
             distributions: objects("distributions")?,
@@ -90,6 +92,32 @@ impl<'a> Workspace<'a> {
                     .collect()
             })?,
         })
+    }
+
+    pub(super) fn identity(&self, obj: &Value) -> Result<factors::Identity> {
+        if let Some(n) = obj["name"].as_str()
+            && let Some(&id) = self.binned_ids.get(n)
+        {
+            return Ok(factors::Identity::Binned(id));
+        }
+        factors::identity(obj)
+    }
+
+    pub(super) fn observation_key(
+        &self,
+        obj: &Value,
+        variates: &[String],
+        data: &Dataset,
+    ) -> Result<Value> {
+        let mut used = BTreeSet::new();
+        // Only event data need a projection onto the columns used by this factor.
+        if matches!(data, Dataset::Events { .. }) {
+            used.extend(variates.iter().cloned());
+            for n in self.references(obj)? {
+                used.extend(self.variables_of(&n)?);
+            }
+        }
+        Ok(data.observation_key(variates, &used))
     }
 
     pub(super) fn channel(&self, obj: &Value) -> Result<&histfactory::Channel<'a>> {
