@@ -84,6 +84,9 @@ pub struct Module {
     /// Optimizer-generated likelihood choices whose compact arms rely on
     /// their runtime predicates. Kept out of serialized IR.
     guarded_likelihoods: HashSet<NodeId>,
+    /// Continuous changes of variables. The right operand of each marked
+    /// subtraction is a forward log-volume. Never serialized.
+    volume_subtractions: HashSet<NodeId>,
     /// Optional analysis provenance from a lowered sampling expression to its source measure.
     /// Kept out of serialized IR and ordinary compilation.
     sample_origins: Option<Box<SampleOrigins>>,
@@ -272,6 +275,18 @@ impl Module {
     /// Whether a generated likelihood branch requires lazy evaluation.
     pub fn is_guarded_likelihood(&self, id: NodeId) -> bool {
         self.guarded_likelihoods.contains(&id)
+    }
+
+    pub fn mark_volume_subtraction(&mut self, id: NodeId) {
+        self.volume_subtractions.insert(id);
+    }
+
+    pub fn is_volume_subtraction(&self, id: NodeId) -> bool {
+        self.volume_subtractions.contains(&id)
+    }
+
+    pub fn has_volume_subtractions(&self) -> bool {
+        !self.volume_subtractions.is_empty()
     }
 
     /// Seed source identities so a rewritten copy of a measure retains its origin.

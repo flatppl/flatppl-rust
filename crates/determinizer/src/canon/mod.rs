@@ -10,7 +10,7 @@ use flatppl_core::{Module, Symbol};
 
 pub(crate) use flatppl_core::graph::retain_reachable;
 mod flatten;
-pub(crate) use flatten::{project, project_tuple};
+pub(crate) use flatten::{authored_container, project, project_tuple};
 mod fold;
 mod inline;
 pub(crate) use inline::{

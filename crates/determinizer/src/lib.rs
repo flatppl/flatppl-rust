@@ -26,6 +26,7 @@ mod refuse;
 mod sample;
 mod stdfn;
 mod surface_integrals;
+mod volume;
 pub use canon::{
     has_alias_chains, prepare_serialization, resolve_alias_chains, resolve_fixed_values,
 };

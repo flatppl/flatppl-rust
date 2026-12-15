@@ -220,7 +220,11 @@ pub(crate) fn project_tuple(m: &Module, id: NodeId, promoted: &HashSet<Symbol>) 
 
 /// Follow a bare-name alias chain to the authored container. A declared input
 /// overrides its authored constructor at runtime, so the chain stops there.
-fn authored_container(m: &Module, mut container: NodeId, promoted: &HashSet<Symbol>) -> NodeId {
+pub(crate) fn authored_container(
+    m: &Module,
+    mut container: NodeId,
+    promoted: &HashSet<Symbol>,
+) -> NodeId {
     for _ in 0..m.binding_count() {
         let Node::Ref(Ref {
             ns: RefNs::SelfMod,

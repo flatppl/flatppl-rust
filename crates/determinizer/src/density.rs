@@ -5394,10 +5394,7 @@ fn lower_pushfwd(
             } else {
                 apply_change_of_variables(m, bij_resolved, logvol_node, at, &parameter, "logvol")?
             };
-            (
-                graph::call(m, BuiltinId::Sub, &[inner_density, logvol_val]),
-                None,
-            )
+            (crate::volume::subtract(m, inner_density, logvol_val), None)
         }
     };
     // The image gate. §06 `(f_*M)(Y) = M(f⁻¹(Y))`: outside the image the preimage is
@@ -5835,7 +5832,7 @@ fn lower_locscale(
             // variate either way — `log|scale|` / `logabsdet(L)` ignore the argument —
             // so the emission is unchanged by which point it reads.
             let logvol_val = apply_change_of_variables(m, node, bij.logvol, v, &[], "logvol")?;
-            Ok(graph::call(m, BuiltinId::Sub, &[inner_density, logvol_val]))
+            Ok(crate::volume::subtract(m, inner_density, logvol_val))
         }
     }
 }
