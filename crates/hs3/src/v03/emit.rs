@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) struct Lower<'a, 'm> {
-    pub(super) doc: &'a Workspace,
+    pub(super) doc: &'a Workspace<'a>,
     pub(super) ctx: &'a Context,
     pub(super) b: Builder<'m>,
     functions: BTreeMap<String, NodeId>,
@@ -63,7 +63,7 @@ fn domain_set(b: &mut Builder, axis: Option<&Axis>) -> NodeId {
 
 impl<'a, 'm> Lower<'a, 'm> {
     pub(super) fn new(
-        doc: &'a Workspace,
+        doc: &'a Workspace<'a>,
         ctx: &'a Context,
         m: &'m mut Module,
         rate_inputs: &'a BTreeMap<String, Vec<String>>,
@@ -194,11 +194,12 @@ impl<'a, 'm> Lower<'a, 'm> {
             .doc
             .functions
             .get(n)
+            .copied()
             .ok_or_else(|| Error::UnresolvedRef(n.to_owned()))?;
         let node = match kind(obj)? {
             "histfactory" => self.template_yields(
                 obj,
-                histfactory::Channel::parse(obj)?,
+                self.doc.channel(obj)?,
                 &mut histfactory::Columns::new(0, false),
             )?,
             "derivative" | "integral" => {
@@ -268,16 +269,17 @@ impl<'a, 'm> Lower<'a, 'm> {
     fn template_yields(
         &mut self,
         obj: &Value,
-        channel: histfactory::Channel<'_>,
+        channel: &histfactory::Channel<'_>,
         cols: &mut histfactory::Columns,
     ) -> Result<NodeId> {
-        let (node, refs) = histfactory::yields(&mut self.b, channel, cols, self.doc.clip_shapes)?;
-        let node = self.expand(node, &refs.parameters.into_keys().collect::<Vec<_>>())?;
+        let refs = &channel.references;
+        let node = histfactory::yields(&mut self.b, channel, cols, self.doc.clip_shapes)?;
+        let node = self.expand(node, &refs.parameters.keys().cloned().collect::<Vec<_>>())?;
         let axes = axes::axes(obj, Usage::Bins)?;
         let mut custom = BTreeMap::new();
-        for n in refs.custom_functions {
-            let scalar = self.function(&n)?;
-            let deps = self.doc.variables_of(&n)?;
+        for n in &refs.custom_functions {
+            let scalar = self.function(n)?;
+            let deps = self.doc.variables_of(n)?;
             let depends = axes.iter().any(|(axis, _)| deps.contains(axis));
             let value = if depends {
                 let bins = axes::count(&axes)?;
@@ -302,7 +304,7 @@ impl<'a, 'm> Lower<'a, 'm> {
             } else {
                 scalar
             };
-            custom.insert(n, value);
+            custom.insert(n.clone(), value);
         }
         Ok(self.replace(node, &custom))
     }
@@ -521,7 +523,7 @@ fn uses(
             uses(doc, doc.dist(&d)?, data, out, context, owners, depth + 1)?;
         }
     } else {
-        for d in super::document::references(obj)? {
+        for d in doc.references(obj)? {
             if let Some(sub) = doc.distributions.get(&d) {
                 uses(doc, sub, observed, out, context, owners, depth + 1)?;
             }
@@ -668,11 +670,11 @@ pub(super) fn module(
     // One prediction serves the public distribution and every observation.
     for (id, (n, inputs)) in rate_inputs.iter().enumerate() {
         let obj = doc.dist(n)?;
-        let channel = histfactory::Channel::parse(obj)?;
+        let channel = doc.channel(obj)?;
         let mut cols = histfactory::Columns::new(id, files.is_some());
         let local = !inputs.is_empty();
         let mut rates =
-            match histfactory::bind_rates(&mut lower, obj, &channel, id, &mut cols, local)? {
+            match histfactory::bind_rates(&mut lower, obj, channel, id, &mut cols, local)? {
                 Some(rates) => rates,
                 None => lower.template_yields(obj, channel, &mut cols)?,
             };

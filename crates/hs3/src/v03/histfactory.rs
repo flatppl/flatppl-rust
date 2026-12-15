@@ -16,9 +16,7 @@ pub(super) struct References {
     pub(super) custom_functions: BTreeSet<String>,
 }
 
-pub(super) fn references(object: &Value) -> Result<References> {
-    Ok(Channel::parse(object)?.references)
-}
+pub(super) type Channels<'a> = BTreeMap<&'a str, Channel<'a>>;
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -152,7 +150,7 @@ struct Sample<'a> {
 pub(super) struct Channel<'a> {
     bins: usize,
     samples: Vec<Sample<'a>>,
-    references: References,
+    pub(super) references: References,
 }
 
 impl<'a> Channel<'a> {
@@ -310,16 +308,16 @@ fn nonnegative_shape(b: &mut Builder, value: NodeId) -> NodeId {
 
 pub(super) fn yields(
     b: &mut Builder<'_>,
-    channel: Channel<'_>,
+    channel: &Channel<'_>,
     cols: &mut Columns,
     clip_shapes: bool,
-) -> Result<(NodeId, References)> {
+) -> Result<NodeId> {
     let mut total = None;
-    for (i, sample) in channel.samples.into_iter().enumerate() {
+    for (i, sample) in channel.samples.iter().enumerate() {
         let mut value = cols.reals(b, &format!("nominal_{i}"), &sample.nominal);
         let mut shifted = false;
         let mut factors = Vec::new();
-        for (j, modifier) in sample.modifiers.into_iter().enumerate() {
+        for (j, modifier) in sample.modifiers.iter().enumerate() {
             let factor = match modifier {
                 Modifier::Factor(name) => b.self_ref(name),
                 Modifier::BinFactors(names) => {
@@ -328,7 +326,7 @@ pub(super) fn yields(
                 }
                 Modifier::NormSystematic(name, interp, anchors) => {
                     let alpha = b.self_ref(name);
-                    let response = interp.scalar(b, alpha, anchors);
+                    let response = interp.scalar(b, alpha, *anchors);
                     if interp.combination == Combination::Add {
                         let one = b.lit_real(1.0);
                         b.call("add", &[one, response])
@@ -338,7 +336,7 @@ pub(super) fn yields(
                 }
                 Modifier::ShapeSystematic(name, interp, anchors) => {
                     let alpha = b.self_ref(name);
-                    let response = interp.bins(b, alpha, &anchors, cols, &format!("shape_{i}_{j}"));
+                    let response = interp.bins(b, alpha, anchors, cols, &format!("shape_{i}_{j}"));
                     if interp.combination == Combination::Add {
                         value = broadcast(b, "add", value, response);
                         shifted = true;
@@ -361,13 +359,13 @@ pub(super) fn yields(
         });
     }
     if let Some(total) = total {
-        Ok((total, channel.references))
+        Ok(total)
     } else {
         let zero = b.lit_real(0.0);
         let bins =
             i64::try_from(channel.bins).map_err(|_| invalid("bin count exceeds FlatPPL Int"))?;
         let count = b.lit_int(bins);
-        Ok((b.call("fill", &[zero, count]), channel.references))
+        Ok(b.call("fill", &[zero, count]))
     }
 }
 
@@ -553,7 +551,7 @@ mod tests {
                 {"data":{"contents":[3,4]},"modifiers":[
                 {"type":"staterror","parameters":["g1","g2"],"constraints":["constraint",null]},
                 {"type":"custom","name":"correction"}]}]});
-        let refs = references(&channel).unwrap();
+        let refs = Channel::parse(&channel).unwrap().references;
         assert_eq!(
             refs.parameters,
             BTreeMap::from([
@@ -564,7 +562,7 @@ mod tests {
         assert_eq!(refs.custom_functions, BTreeSet::from(["correction".into()]));
         channel["samples"][1]["modifiers"][0]["constraints"][1] = json!("unshared");
         assert!(matches!(
-            references(&channel),
+            Channel::parse(&channel),
             Err(Error::IncompatibleConstraint { .. })
         ));
     }
@@ -575,9 +573,9 @@ mod tests {
         "samples":[{"data":{"contents":[5]}, "modifiers":[
             {"type":"histosys", "parameters":["a"], "data":{"lo":{"contents":[3]},"hi":{"contents":[8]}}}
         ]}]});
-        assert!(references(&channel).is_err());
+        assert!(Channel::parse(&channel).is_err());
         channel["default_interpolation"] = json!({"type":"add","in":"poly6","out":"poly1"});
-        assert!(references(&channel).is_ok());
+        assert!(Channel::parse(&channel).is_ok());
         for interpolation in [
             json!({"type":"add","in":"exp","out":null}),
             json!({"type":"mult","in":"poly6","out":null}),
@@ -585,7 +583,7 @@ mod tests {
             json!({"type":"mult","in":"poly1","out":"poly6"}),
         ] {
             channel["samples"][0]["modifiers"][0]["interpolation"] = interpolation;
-            assert!(references(&channel).is_err());
+            assert!(Channel::parse(&channel).is_err());
         }
     }
 }

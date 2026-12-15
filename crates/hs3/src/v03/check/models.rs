@@ -360,7 +360,11 @@ impl<'a> Check<'a> {
     }
 
     fn histfactory(&mut self, p: &str, v: &'a Value) {
-        self.result(p, histfactory::references(v));
+        if let Some(channel) = self.result(p, histfactory::Channel::parse(v))
+            && let Some(name) = v["name"].as_str()
+        {
+            self.channels.insert(name, channel);
+        }
         self.keys(
             &format!("{p}/default_interpolation"),
             &v["default_interpolation"],

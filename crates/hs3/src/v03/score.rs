@@ -2,7 +2,6 @@
 mod constraints;
 use super::composite::Law;
 use super::data::Dataset;
-use super::document;
 use super::emit::Lower;
 use super::factors::{self, FactorSet};
 use super::{array, invalid, kind, strings};
@@ -259,7 +258,7 @@ impl Lower<'_, '_> {
             }
             _ => {
                 let variates = self.doc.variates(obj, &[])?;
-                shared.insert(obj, &variates, None)?;
+                shared.insert(self.doc.identity(obj)?, &variates, None)?;
             }
         }
         Ok(())
@@ -276,8 +275,8 @@ impl Lower<'_, '_> {
         let axes = dataset.axes().to_vec();
         let law = self.law(obj, &axes)?;
         if let Some(shared) = shared {
-            let observation = self.observation_key(obj, &law, dataset)?;
-            if !shared.insert(obj, &law.variates, Some(observation))? {
+            let observation = self.doc.observation_key(obj, &law.variates, dataset)?;
+            if !shared.insert(self.doc.identity(obj)?, &law.variates, Some(observation))? {
                 return Ok(());
             }
         }
@@ -441,7 +440,7 @@ impl Lower<'_, '_> {
         len: usize,
     ) -> Result<Observation> {
         let mut dependencies = BTreeSet::new();
-        for reference in document::references(obj)? {
+        for reference in self.doc.references(obj)? {
             dependencies.extend(self.doc.variables_of(&reference)?);
         }
         let mut referenced = std::collections::HashSet::new();
@@ -664,7 +663,7 @@ impl Lower<'_, '_> {
             ));
         }
         if let Some(shared) = shared
-            && !shared.insert(obj, &law.variates, None)?
+            && !shared.insert(self.doc.identity(obj)?, &law.variates, None)?
         {
             return Ok(());
         }
@@ -695,16 +694,6 @@ impl Lower<'_, '_> {
             terms.push(Observation::LogPotential(score));
         }
         Ok(())
-    }
-
-    fn observation_key(&self, obj: &Value, law: &Law, dataset: &Dataset) -> Result<Value> {
-        let mut used: BTreeSet<_> = law.variates.iter().cloned().collect();
-        if matches!(dataset, Dataset::Events { .. }) {
-            for reference in document::references(obj)? {
-                used.extend(self.doc.variables_of(&reference)?);
-            }
-        }
-        Ok(dataset.observation_key(&law.variates, &used))
     }
 
     fn model_group(&mut self, terms: &[NodeId]) -> NodeId {
