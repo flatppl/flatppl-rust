@@ -13,7 +13,9 @@ flatppl convert --from hs3 --hs3-strict model.json model.flatppl
 
 ## Workspaces
 
-For HS3 0.3, a `.zip` output keeps the analyses together in `main.flatppl`. The module reads observations from `data/` and HistFactory template columns from `templates/`. Combined datasets refer to their components. Empty event lists and categorical event data stay in the module. A `.flatppl` output embeds the data.
+For HS3 0.3, a `.zip` output keeps the analyses together in `main.flatppl`. The module reads observations from JSON files in `data/`. Combined datasets refer to their components. Empty event lists and categorical event data stay in the module. A `.flatppl` output embeds the data.
+
+HistFactory templates live in `templates/`. The converter uses Safetensors when it takes less space than JSON before ZIP compression. It stores coefficients as 64-bit floats and indices as 64-bit integers.
 
 Select an analysis by name. For example, if `observed` and `expected` each take a single parameter `mu`, one query can compare both at the same point.
 

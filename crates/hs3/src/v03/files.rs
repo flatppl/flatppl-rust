@@ -14,12 +14,12 @@ pub(super) fn load(
     b: &mut Builder,
     files: &mut Files,
     path: String,
-    data: Value,
+    data: Vec<u8>,
     domain: NodeId,
-) -> Result<NodeId> {
+) -> NodeId {
     let source = b.str_lit(&path);
-    files.insert(path, serde_json::to_vec(&data)?);
-    Ok(b.call("load_data", &[source, domain]))
+    files.insert(path, data);
+    b.call("load_data", &[source, domain])
 }
 
 pub(super) fn vector_set(b: &mut Builder, kind: &str, len: usize) -> NodeId {
@@ -91,14 +91,13 @@ pub(super) fn dataset(
             (Value::Object(columns), b.call("cartpow", &[row, len]))
         }
     };
-    load(
+    Ok(Some(load(
         b,
         files,
         format!("data/{}.json", flat_name(name)),
-        data,
+        serde_json::to_vec(&data)?,
         domain,
-    )
-    .map(Some)
+    )))
 }
 
 pub(super) fn integer_counts(contents: &[f64]) -> bool {
