@@ -65,9 +65,7 @@ impl<'a> Workspace<'a> {
         channels: histfactory::Channels<'a>,
     ) -> Result<Self> {
         let objects = |k| collect(doc, k, Ok);
-        let root = doc["metadata"]["packages"]
-            .as_array()
-            .is_some_and(|p| p.iter().any(|v| v["name"] == "ROOT"));
+        let root = crate::reader::is_root(doc);
         Ok(Self {
             root,
             channels,
@@ -233,6 +231,38 @@ impl<'a> Workspace<'a> {
         Ok(vars)
     }
 
+    /// RooGaussian may observe its location instead of x. The Gaussian kernel
+    /// is symmetric in these two arguments. Its normalization range belongs
+    /// to the paired data, so never change the shared distribution.
+    pub(super) fn reversed_gaussian(
+        &self,
+        obj: &Value,
+        data: Option<&Dataset>,
+    ) -> Result<Option<Value>> {
+        let Some(data) = data else { return Ok(None) };
+        if !self.root
+            || !crate::reader::observes_mean(obj, |v| data.axes().iter().any(|(n, _)| n == v))
+        {
+            return Ok(None);
+        }
+
+        let mean = string(obj, "mean")?;
+        if self.functions.contains_key(mean) || self.functions.contains_key(string(obj, "x")?) {
+            return Err(invalid(
+                "exchanging Gaussian x and mean requires two direct variables",
+            ));
+        }
+        if let Some(sigma) = obj["sigma"].as_str()
+            && self.variables_of(sigma)?.iter().any(|v| v == mean)
+        {
+            return Err(invalid("the Gaussian width depends on the observed mean"));
+        }
+        let mut reversed = obj.clone();
+        reversed["x"] = obj["mean"].clone();
+        reversed["mean"] = obj["x"].clone();
+        Ok(Some(reversed))
+    }
+
     pub(super) fn parameters(&self, l: &Value) -> Result<BTreeSet<String>> {
         let mut result = BTreeSet::new();
         let data = l["data"].as_array();
@@ -289,7 +319,8 @@ impl<'a> Workspace<'a> {
                 .flat_map(Dataset::axes)
                 .map(|(n, _)| n.clone())
                 .collect();
-            let vars = self.variates(obj, &observed)?;
+            let reversed = self.reversed_gaussian(obj, datum)?;
+            let vars = self.variates(reversed.as_ref().unwrap_or(obj), &observed)?;
             out.extend(
                 self.variables_of(n)?
                     .into_iter()

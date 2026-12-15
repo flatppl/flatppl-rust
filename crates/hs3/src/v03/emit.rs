@@ -504,6 +504,10 @@ fn uses(
     if depth >= flatppl_core::DEFAULT_MAX_DEPTH {
         return Err(invalid("cyclic distribution dependency"));
     }
+    // The public Gaussian retains its declared x, even if a reverse pairing sorts first.
+    if doc.reversed_gaussian(obj, observed)?.is_some() {
+        return Ok(());
+    }
     let axes = observed.map(Dataset::axes).unwrap_or_default();
     let n = name(obj)?;
     if let Some(i) = context {

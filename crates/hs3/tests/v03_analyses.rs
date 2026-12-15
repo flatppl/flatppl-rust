@@ -26,6 +26,68 @@ fn conditional_events_share_one_kernel_with_aligned_data_columns() {
 }
 
 #[test]
+fn root_gaussian_roles_belong_to_the_paired_observation() {
+    let mut doc = json!({
+        "metadata":{"hs3_version":"0.3","packages":[{"name":"ROOT","version":"6.42.00"}]},
+        "distributions":[{"name":"g","type":"normal_dist","x":"reading","mean":"signal","sigma":1}],
+        "data":[{"name":"known","type":"point","axes":[{"name":"signal","min":-2,"max":2}],"value":1},
+                {"name":"observed","type":"point","axes":[{"name":"reading","min":0,"max":5}],"value":2}],
+        "likelihoods":[{"name":"A","distributions":["g"],"data":["known"]},
+                       {"name":"B","distributions":["g"],"data":["observed"]}],
+        "domains":[{"name":"free","type":"product_domain","axes":[{"name":"reading"}]}],
+        "analyses":[{"name":"fit","likelihood":"A","domains":["free"],"parameters_of_interest":["reading"]}]
+    });
+    let text = doc.to_string();
+    assert!(check_hs3(&text).is_err());
+    let converted = read_hs3_with(&text, Hs3Mode::RootCompatible).unwrap();
+    assert_eq!(converted.warnings.len(), 1);
+    assert_eq!(converted.warnings[0].path, "/likelihoods/0/data/0");
+    let source = print_with(&converted.module, Syntax::Minimal);
+    assert!(
+        source.contains(
+            "reading = normalize(truncate(Normal(mu = signal, sigma = 1.0), interval(0.0, 5.0)))"
+        ),
+        "{source}"
+    );
+    assert!(
+        source.contains("record(mu = reading, sigma = 1.0), known"),
+        "{source}"
+    );
+    assert!(
+        source.contains("record(mu = signal, sigma = 1.0), observed"),
+        "{source}"
+    );
+
+    doc["metadata"]["packages"] = json!([]);
+    assert!(read_hs3_with(&doc.to_string(), Hs3Mode::RootCompatible).is_err());
+}
+
+#[test]
+fn root_legacy_response_uses_the_same_pairing_rules() {
+    let mut doc = json!({
+        "metadata":{"hs3_version":"0.2","packages":[{"name":"ROOT","version":"6.41.01"}]},
+        "distributions":[{"name":"g","type":"gaussian_dist","x":"a","mean":"b","sigma":1}],
+        "parameter_points":[{"name":"default_values","parameters":[{"name":"a","value":2,"min":0,"max":3}]}],
+        "data":[{"name":"events","type":"unbinned","axes":[{"name":"b","value":1,"min":0,"max":3}],"entries":[[1],[2]]}],
+        "likelihoods":[{"name":"L","distributions":["g"],"data":["events"]}]
+    });
+    let converted = read_hs3_with(&doc.to_string(), Hs3Mode::RootCompatible).unwrap();
+    let source = print_with(&converted.module, Syntax::Minimal);
+    assert!(source.contains("a = a)"), "{source}");
+    assert!(source.contains("get(events, \"b\")"), "{source}");
+
+    doc["distributions"][0]["sigma"] = json!("b");
+    let error = read_hs3_with(&doc.to_string(), Hs3Mode::RootCompatible)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("width depends on the observed mean")
+    );
+}
+
+#[test]
 fn empty_selections_do_not_create_empty_flatppl_constructors() {
     let doc = json!({
         "metadata":{"hs3_version":"0.3"},
