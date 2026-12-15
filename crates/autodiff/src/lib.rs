@@ -742,8 +742,8 @@ fn forward_values(
                 let term = template.instantiate(emitter, step, tangent)?;
                 // A term of the output's shape already spans every output cell.
                 if step.pointwise(plan.module)
-                    && tensor::real_shape(plan.module, step.args[slot])
-                        != tensor::real_shape(plan.module, step.node)
+                    && tensor::real_axes(plan.module, step.args[slot])
+                        != tensor::real_axes(plan.module, step.node)
                     && !spans_output(emitter, term, plan.module, step.node)
                 {
                     tensor::expand_like(emitter, term, step.node)
@@ -762,8 +762,8 @@ fn spans_output(emitter: &mut Emitter, term: NodeId, module: &Module, output: No
     let (types, _) = flatppl_infer::infer_expression(&mut emitter.module, term, &[]);
     types
         .get(&term)
-        .and_then(tensor::real_shape_of)
-        .is_some_and(|shape| Some(shape) == tensor::real_shape(module, output))
+        .and_then(tensor::real_axes_of)
+        .is_some_and(|shape| Some(shape) == tensor::real_axes(module, output))
 }
 
 fn check_flatpdl(module: &Module, options: &LoweringOptions<'_>) -> Result<(), Error> {
@@ -2232,7 +2232,7 @@ impl<'a> Step<'a> {
 
     fn pointwise(&self, module: &Module) -> bool {
         !structural(self.op)
-            && tensor::real_shape(module, self.node).is_some_and(|shape| !shape.is_empty())
+            && tensor::real_axes(module, self.node).is_some_and(|shape| !shape.is_empty())
     }
 
     fn record_access(&self, module: &Module) -> Option<Vec<Symbol>> {
@@ -2349,7 +2349,20 @@ impl<'a> Step<'a> {
                 "complex pullbacks currently require scalar intermediates",
             ));
         }
-        let have_shapes = (tensor::real_shape(module, self.node).is_some()
+        // These rules preserve the primal axes or contract them at runtime.
+        // Keep the fixed-shape gate for rules that build static selectors.
+        let runtime_axes = self.pointwise(module) || matches!(self.op, "sum" | "matrix product");
+        let output_shape = if runtime_axes {
+            tensor::real_axes
+        } else {
+            tensor::real_shape
+        };
+        let input_shape = if runtime_axes {
+            tensor::numeric_axes
+        } else {
+            tensor::numeric_shape
+        };
+        let have_shapes = (output_shape(module, self.node).is_some()
             || matches!(
                 self.op,
                 "vector" | "cat" | "get" | "get0" | "pack vector cells" | "pack matrix rows"
@@ -2374,7 +2387,7 @@ impl<'a> Step<'a> {
                         axes.is_some()
                     }
                 } else {
-                    tensor::numeric_shape(module, arg).is_some()
+                    input_shape(module, arg).is_some()
                         || matches!(
                             self.op,
                             "rowstack"

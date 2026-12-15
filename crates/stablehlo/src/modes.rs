@@ -69,6 +69,8 @@
 //! Enzyme-JAX before any gradient runs, while a multi-result `func.func`
 //! imports, executes and differentiates.
 
+pub(crate) mod signature;
+
 use std::collections::HashSet;
 
 use flatppl_core::{
@@ -278,6 +280,7 @@ pub(crate) fn emit_logdensity_abi(
     abi: &Abi,
     opts: &EmitOptions,
     rules: &RulePolicy,
+    signature: Option<(&mut signature::QuerySignature, &Module)>,
 ) -> Result<String, EmitError> {
     check_query_inputs(m, &abi.outputs, &abi.inputs.iter().copied().collect(), &[])?;
 
@@ -319,7 +322,17 @@ pub(crate) fn emit_logdensity_abi(
         }
     }
     let rets: Vec<&Value> = rets_vals.iter().collect();
-    Ok(e.finish("logdensity", &args, &rets))
+    let entry = "logdensity";
+    if let Some((signature, declared)) = signature {
+        let source = read_abi(declared)?.expect("declared query ABI");
+        signature.entry = entry;
+        signature.describe(declared, &source, opts.dtype, &args, &rets_vals)?;
+        signature.runtime_status = e
+            .runtime_status()
+            .map(|status| status.ty.element_type(opts.dtype, status.elem));
+        signature.runtime_codes = e.runtime_codes();
+    }
+    Ok(e.finish(entry, &args, &rets))
 }
 
 /// The arity-integrity gate: the emitted argument list must account for every

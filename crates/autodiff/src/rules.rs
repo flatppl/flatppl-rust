@@ -154,14 +154,14 @@ impl Template {
         let Some(&variate) = step.args.last() else {
             return Ok(None);
         };
-        let same_shape = tensor::real_shape(&emitter.module, variate)
-            .zip(tensor::real_shape(&emitter.module, step.node))
+        let same_shape = tensor::real_axes(&emitter.module, variate)
+            .zip(tensor::real_axes(&emitter.module, step.node))
             .is_some_and(|(x, out)| x == out);
         if !same_shape {
             return Ok(None);
         }
         let elementwise =
-            tensor::real_shape(&emitter.module, variate).is_some_and(|s| !s.is_empty());
+            tensor::real_axes(&emitter.module, variate).is_some_and(|s| !s.is_empty());
         let call = if elementwise {
             tensor::broadcast
         } else {
