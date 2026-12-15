@@ -40,9 +40,9 @@ const CHANNELS: &str = "channels = record(\
 const SHARED: [&str; 4] = [
     "a_norm = record(pyhf = \"a_norm\", type = \"normfactor\", init = 1.0, lo = 0.0, hi = 10.0, fixed = false)",
     "k = record(pyhf = \"k\", type = \"normfactor\", init = 1.0, lo = 0.0, hi = 10.0, fixed = false)",
-    "stat_a = record(pyhf = \"stat_a\", type = \"staterror\", init = [1.0], lo = [0.0000000001], hi = [10.0], \
+    "stat_a = record(pyhf = \"stat_a\", type = \"staterror\", init = [1.0], lo = [1e-10], hi = [10.0], \
      fixed = [false], constraint = \"normal\", width = [0.25], auxdata = [1.0])",
-    "stat_b = record(pyhf = \"stat_b\", type = \"staterror\", init = [1.0, 1.0], lo = [0.0000000001, 0.0000000001], \
+    "stat_b = record(pyhf = \"stat_b\", type = \"staterror\", init = [1.0, 1.0], lo = [1e-10, 1e-10], \
      hi = [10.0, 10.0], fixed = [false, true], constraint = \"normal\", width = [0.1, 1.0], auxdata = [1.0, 1.0])",
 ];
 
@@ -65,7 +65,7 @@ fn records_follow_pyhf_order_defaults_and_overrides() {
             "lumi = record(pyhf = \"lumi\", type = \"lumi\", init = 1.0, lo = 0.9, hi = 1.1, fixed = false, constraint = \"normal\", width = 0.02, auxdata = 1.0)",
             "mu = record(pyhf = \"mu\", type = \"normfactor\", init = 1.0, lo = 0.0, hi = 10.0, fixed = false)",
             "sf = record(pyhf = \"sf\", type = \"shapefactor\", init = [1.0], lo = [0.0], hi = [10.0], fixed = [false])",
-            "sh = record(pyhf = \"sh\", type = \"shapesys\", init = [1.0, 1.0], lo = [0.0000000001, 0.0000000001], \
+            "sh = record(pyhf = \"sh\", type = \"shapesys\", init = [1.0, 1.0], lo = [1e-10, 1e-10], \
              hi = [10.0, 10.0], fixed = [false, true], constraint = \"poisson\", width = [0.2, 1.0], auxdata = [25.0, 1.0])",
         )
     );
@@ -80,7 +80,7 @@ fn records_follow_pyhf_order_defaults_and_overrides() {
             "lumi = record(pyhf = \"lumi\", type = \"lumi\", init = 1.0, lo = 0.5, hi = 1.5, fixed = false, constraint = \"normal\", width = 0.05, auxdata = 1.0)",
             "mu = record(pyhf = \"mu\", type = \"normfactor\", init = 2.0, lo = -1.0, hi = 5.0, fixed = true)",
             "sf = record(pyhf = \"sf\", type = \"shapefactor\", init = [1.0], lo = [0.0], hi = [10.0], fixed = [true])",
-            "sh = record(pyhf = \"sh\", type = \"shapesys\", init = [1.0, 1.0], lo = [0.0000000001, 0.0000000001], \
+            "sh = record(pyhf = \"sh\", type = \"shapesys\", init = [1.0, 1.0], lo = [1e-10, 1e-10], \
              hi = [10.0, 10.0], fixed = [false, true], constraint = \"poisson\", width = [0.1, 1.0], auxdata = [25.0, 1.0])",
         )
     );

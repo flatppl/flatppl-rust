@@ -1127,12 +1127,9 @@ fn print_scalar(s: &Scalar) -> String {
 /// Ensure a real prints with a `.`/`e` so it re-reads as a real (the shortest
 /// repr of `2.0` is `"2"`, which would re-parse as an integer).
 fn print_real(r: f64) -> String {
-    let s = format!("{r}");
-    if s.contains(['.', 'e', 'E']) || s.contains("inf") || s.contains("NaN") {
-        s
-    } else {
-        format!("{s}.0")
-    }
+    // Rust's shortest round-trip form keeps the decimal point on whole
+    // reals and uses an exponent for large bounds and tiny coefficients.
+    format!("{r:?}")
 }
 
 fn quote_string(s: &str) -> String {
