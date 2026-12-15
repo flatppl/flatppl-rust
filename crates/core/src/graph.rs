@@ -451,6 +451,9 @@ pub fn rebuild_with_children(m: &mut Module, id: NodeId, new_children: &[NodeId]
     if m.is_guarded_likelihood(id) {
         m.mark_guarded_likelihood(rebuilt);
     }
+    if m.is_volume_subtraction(id) {
+        m.mark_volume_subtraction(rebuilt);
+    }
     m.inherit_sample_origin(id, rebuilt);
     rebuilt
 }

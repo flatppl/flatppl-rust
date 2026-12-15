@@ -456,6 +456,12 @@ fn determinize_inner(
                 } else {
                     crate::canon::canonicalize(&mut work, roots);
                 }
+                if work.has_volume_subtractions() {
+                    let mut pass = crate::volume::Stabilize::new(&work);
+                    if rewrite_calls(&mut work, |m, id| Ok(pass.rewrite(m, id)))? {
+                        let _ = flatppl_infer::infer(&mut work);
+                    }
+                }
                 if has_mass_queries && crate::log_mass::lower(&mut work) {
                     if let Some(roots) = roots {
                         crate::canon::retain_reachable(&mut work, roots);
@@ -577,6 +583,15 @@ fn graft_application_callees(
     bundle: &ModuleBundle,
     imports: &mut crate::crossmodule::GraftState,
 ) -> Result<bool, RefuseError> {
+    rewrite_calls(m, |m, id| {
+        crate::density::graft_kernel_application_callee(m, id, bundle, imports)
+    })
+}
+
+fn rewrite_calls(
+    m: &mut Module,
+    mut rewrite: impl FnMut(&mut Module, NodeId) -> Result<Option<NodeId>, RefuseError>,
+) -> Result<bool, RefuseError> {
     let bindings: Vec<_> = m.bindings().map(|(bid, b)| (bid, b.rhs)).collect();
     let mut mapped: Vec<Option<NodeId>> = vec![None; m.node_count()];
     let mut stack = Vec::new();
@@ -604,10 +619,8 @@ fn graft_application_callees(
             };
             // References keep their identity; their binding roots are visited
             // separately, including bindings that occur later in source order.
-            if let Some(grafted) =
-                crate::density::graft_kernel_application_callee(m, rhs, bundle, imports)?
-            {
-                rhs = grafted;
+            if let Some(replacement) = rewrite(m, rhs)? {
+                rhs = replacement;
                 changed = true;
             }
             mapped[id.index()] = Some(rhs);
