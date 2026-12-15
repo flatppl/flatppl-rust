@@ -2,7 +2,6 @@
 mod constraints;
 use super::composite::Law;
 use super::data::Dataset;
-use super::document;
 use super::emit::Lower;
 use super::factors::{self, FactorSet};
 use super::{array, invalid, kind, strings};
@@ -441,7 +440,7 @@ impl Lower<'_, '_> {
         len: usize,
     ) -> Result<Observation> {
         let mut dependencies = BTreeSet::new();
-        for reference in document::references(obj)? {
+        for reference in self.doc.references(obj)? {
             dependencies.extend(self.doc.variables_of(&reference)?);
         }
         let mut referenced = std::collections::HashSet::new();
@@ -700,7 +699,7 @@ impl Lower<'_, '_> {
     fn observation_key(&self, obj: &Value, law: &Law, dataset: &Dataset) -> Result<Value> {
         let mut used: BTreeSet<_> = law.variates.iter().cloned().collect();
         if matches!(dataset, Dataset::Events { .. }) {
-            for reference in document::references(obj)? {
+            for reference in self.doc.references(obj)? {
                 used.extend(self.doc.variables_of(&reference)?);
             }
         }

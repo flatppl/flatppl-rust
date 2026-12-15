@@ -1,12 +1,6 @@
 //! Factor identity, observation matching, and explicit constraint terms.
 use crate::Result;
-use crate::v03::{
-    Diagnostic,
-    axes::Usage,
-    data::Dataset,
-    document::{Workspace, references},
-    factors, histfactory,
-};
+use crate::v03::{Diagnostic, axes::Usage, data::Dataset, document::Workspace, factors};
 use crate::v03::{axes, invalid, kind, primitives, strings};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -82,10 +76,10 @@ fn model_constraints(
 ) -> Result<()> {
     match kind(obj)? {
         "histfactory" | "histfactory_dist" => {
-            for (p, c) in histfactory::references(obj)?.parameters {
+            for (p, c) in &doc.channel(obj)?.references.parameters {
                 if shared
                     .insert(p.clone(), c.clone())
-                    .is_some_and(|prev| prev != c)
+                    .is_some_and(|prev| &prev != c)
                 {
                     return Err(invalid(format!(
                         "inconsistent constraints for shared parameter `{p}`"
@@ -114,7 +108,7 @@ fn model_constraints(
             let vars = doc.variates(obj, &[])?;
             for f in &leaves {
                 let own = doc.variates(f, &[])?;
-                for n in references(f)? {
+                for n in doc.references(f)? {
                     if doc
                         .variables_of(&n)?
                         .iter()
@@ -156,7 +150,7 @@ impl ConstraintCounts {
         count_factor(doc, leaf, &mut self.counted, 0)?;
         let mut stack = match leaf["name"].as_str() {
             Some(n) => vec![n.to_owned()],
-            None => references(leaf)?,
+            None => doc.references(leaf)?,
         };
         while let Some(n) = stack.pop() {
             if !self.visited.insert(n.clone()) {
@@ -165,13 +159,15 @@ impl ConstraintCounts {
             if let Some(obj) = doc.functions.get(&n).or_else(|| doc.distributions.get(&n)) {
                 if matches!(kind(obj)?, "histfactory" | "histfactory_dist") {
                     self.required.extend(
-                        histfactory::references(obj)?
+                        doc.channel(obj)?
+                            .references
                             .parameters
-                            .into_values()
-                            .flatten(),
+                            .values()
+                            .flatten()
+                            .cloned(),
                     );
                 }
-                stack.extend(references(obj)?);
+                stack.extend(doc.references(obj)?);
             }
         }
         Ok(())
@@ -337,7 +333,7 @@ fn selected_leaves(
                 let vars = doc.variates(obj, &axes)?;
                 let key = if let Some(d) = data {
                     let mut used: BTreeSet<_> = vars.iter().cloned().collect();
-                    for n in references(obj)? {
+                    for n in doc.references(obj)? {
                         used.extend(doc.variables_of(&n)?);
                     }
                     Some(d.observation_key(&vars, &used))

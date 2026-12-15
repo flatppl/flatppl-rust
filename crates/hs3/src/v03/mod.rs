@@ -18,16 +18,16 @@ use document::{Context, Workspace};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-struct Checked {
-    workspace: Workspace,
+struct Checked<'a> {
+    workspace: Workspace<'a>,
     contexts: Vec<Context>,
     warnings: Vec<Diagnostic>,
 }
 
-fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked> {
-    let mut diagnostics = check::validate(value);
+fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked<'_>> {
+    let (mut diagnostics, channels) = check::validate(value);
     let structural_errors = diagnostics.iter().any(|d| !d.root_compatible);
-    let workspace = match Workspace::parse(value, mode) {
+    let workspace = match Workspace::parse(value, mode, channels) {
         Ok(w) => w,
         Err(_) if structural_errors => return Err(Error::Validation(diagnostics)),
         Err(e) => return Err(e),

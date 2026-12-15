@@ -8,7 +8,7 @@ fn reports_independent_errors_at_their_document_paths() {
             {"name":"dupe","type":"poisson_dist","x":"y","mean":1}],
             "functions":[{"name":"dupe","type":"generic","expression":"x +"}],
             "likelihoods":[{"name":"l","distributions":["absent"],"data":[null,0]}]});
-    let ds = validate(&v);
+    let ds = validate(&v).0;
     let paths: BTreeSet<_> = ds.iter().map(|d| d.path.as_str()).collect();
     for path in [
         "/distributions/0/name",
@@ -28,7 +28,7 @@ fn reports_independent_errors_at_their_document_paths() {
 fn rejects_unknown_components_at_their_json_pointers() {
     let v = json!({"metadata":{"hs3_version":"0.3"},"distributons":[], "misc":{"anything":true},
             "distributions":[{"name":"normal","type":"gaussian_dist","x":"x","mean":0,"sigma":1,"sigm/a":2}]});
-    let ds = validate(&v);
+    let ds = validate(&v).0;
     let paths: BTreeSet<_> = ds.iter().map(|d| d.path.as_str()).collect();
     assert_eq!(
         paths,
@@ -80,7 +80,7 @@ fn checks_valid_documents_independently_of_lowering_and_analysis_names() {
             "data":[{"name":"measurement","type":"point","value":2,"uncertainty":0.1}],
             "likelihoods":[{"name":"fit","distributions":["decay"],"data":["measurement"]}],
             "analyses":[{"name":"fit","likelihood":"fit","domains":[]}]});
-    assert!(validate(&v).is_empty());
+    assert!(validate(&v).0.is_empty());
 }
 
 #[test]
@@ -132,6 +132,7 @@ fn rejects_cycles_through_generic_expressions() {
             "functions":[{"name":"p","type":"generic","expression":"q+1"},{"name":"q","type":"sum","summands":["p",2]}]});
     assert!(
         validate(&v)
+            .0
             .iter()
             .any(|d| d.path == "/functions/1/summands/0")
     );

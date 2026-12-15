@@ -207,7 +207,7 @@ impl Lower<'_, '_> {
         let mapped = self.field(t);
         let mut decay = obj.clone();
         decay["t"] = Value::from(mapped.clone());
-        if let Some(res) = self.doc.functions.get(n) {
+        if let Some(&res) = self.doc.functions.get(n) {
             let mut res = res.clone();
             res["x"] = Value::from(self.field(string(&res, "x")?));
             let log = primitives::decay_log_density(&mut self.b, &decay, &res)?;
@@ -280,7 +280,7 @@ impl Lower<'_, '_> {
 
     fn parameter_leaves(&self, obj: &Value, variates: &[String]) -> Result<Vec<String>> {
         let mut leaves = BTreeSet::new();
-        for operand in super::document::references(obj)? {
+        for operand in self.doc.references(obj)? {
             leaves.extend(
                 self.doc
                     .variables_of(&operand)?

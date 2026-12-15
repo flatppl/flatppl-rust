@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-type Objects = BTreeMap<String, Value>;
+type Objects<'a> = BTreeMap<String, &'a Value>;
 type Point = BTreeMap<String, (Value, bool)>;
 
 #[derive(Default, Clone, PartialEq)]
@@ -18,14 +18,15 @@ pub(super) struct Context {
     pub(super) fixed: BTreeMap<String, Value>,
 }
 
-pub(super) struct Workspace {
+pub(super) struct Workspace<'a> {
+    channels: histfactory::Channels<'a>,
     pub(super) root: bool,
     pub(super) clip_shapes: bool,
     leaves_cache: RefCell<BTreeMap<String, BTreeSet<String>>>,
-    pub(super) distributions: Objects,
-    pub(super) functions: Objects,
-    pub(super) likelihoods: Objects,
-    pub(super) analyses: Vec<Value>,
+    pub(super) distributions: Objects<'a>,
+    pub(super) functions: Objects<'a>,
+    pub(super) likelihoods: Objects<'a>,
+    pub(super) analyses: &'a [Value],
     pub(super) datasets: BTreeMap<String, Dataset>,
     pub(super) domains: BTreeMap<String, Axes>,
     pub(super) points: BTreeMap<String, Point>,
@@ -38,10 +39,10 @@ fn entries<'a>(doc: &'a Value, block: &str) -> Result<&'a [Value]> {
         array(doc, block)
     }
 }
-fn collect<T>(
-    doc: &Value,
+fn collect<'a, T>(
+    doc: &'a Value,
     block: &str,
-    f: impl Fn(&Value) -> Result<T>,
+    f: impl Fn(&'a Value) -> Result<T>,
 ) -> Result<BTreeMap<String, T>> {
     entries(doc, block)?
         .iter()
@@ -56,20 +57,25 @@ fn optional_names(v: &Value, key: &str) -> Result<Vec<String>> {
     }
 }
 
-impl Workspace {
-    pub(super) fn parse(doc: &Value, mode: crate::Hs3Mode) -> Result<Self> {
-        let objects = |k| collect(doc, k, |v| Ok(v.clone()));
+impl<'a> Workspace<'a> {
+    pub(super) fn parse(
+        doc: &'a Value,
+        mode: crate::Hs3Mode,
+        channels: histfactory::Channels<'a>,
+    ) -> Result<Self> {
+        let objects = |k| collect(doc, k, Ok);
         let root = doc["metadata"]["packages"]
             .as_array()
             .is_some_and(|p| p.iter().any(|v| v["name"] == "ROOT"));
         Ok(Self {
             root,
+            channels,
             clip_shapes: root && mode == crate::Hs3Mode::RootCompatible,
             leaves_cache: RefCell::default(),
             distributions: objects("distributions")?,
             functions: objects("functions")?,
             likelihoods: objects("likelihoods")?,
-            analyses: entries(doc, "analyses")?.to_vec(),
+            analyses: entries(doc, "analyses")?,
             datasets: collect(doc, "data", Dataset::parse)?,
             domains: collect(doc, "domains", |v| axes::axes(v, Usage::Domain))?,
             points: collect(doc, "parameter_points", |p| {
@@ -86,9 +92,17 @@ impl Workspace {
         })
     }
 
-    pub(super) fn dist(&self, n: &str) -> Result<&Value> {
+    pub(super) fn channel(&self, obj: &Value) -> Result<&histfactory::Channel<'a>> {
+        let n = name(obj)?;
+        self.channels
+            .get(n)
+            .ok_or_else(|| Error::UnresolvedRef(n.to_owned()))
+    }
+
+    pub(super) fn dist(&self, n: &str) -> Result<&'a Value> {
         self.distributions
             .get(n)
+            .copied()
             .ok_or_else(|| Error::UnresolvedRef(n.to_owned()))
     }
 
@@ -111,7 +125,7 @@ impl Workspace {
             )));
         }
         let mut result: BTreeSet<_> = variate_labels(obj)?.into_iter().collect();
-        for r in references(obj)? {
+        for r in self.references(obj)? {
             result.extend(self.leaves(&r, path)?);
         }
         if kind(obj)? == "integral" {
@@ -469,37 +483,46 @@ fn variate_labels(v: &Value) -> Result<Vec<String>> {
     }
 }
 
-pub(super) fn references(v: &Value) -> Result<Vec<String>> {
-    let k = kind(v)?;
-    let fields: &[&str] = match k {
-        "rate_extended_dist" | "bincounts_extended_dist" => &["rate", "dist"],
-        "rate_density_dist" | "bincounts_density_dist" => &["density"],
-        "density_function_dist" | "log_density_function_dist" => &["function"],
-        "efficiency_product_pdf_dist" => &["eff", "pdf"],
-        "mixture_dist" | "mixture_model" => &["summands", "coefficients"],
-        "product_dist" => &["factors"],
-        "combined_dist" => return Ok(factors::components(v)?.into_values().collect()),
-        "array_dist" => {
-            let mut vars = Vec::new();
-            for c in factors::array_components(v)? {
-                vars.extend(references(&c)?);
+impl Workspace<'_> {
+    pub(super) fn references(&self, v: &Value) -> Result<Vec<String>> {
+        let k = kind(v)?;
+        let fields: &[&str] = match k {
+            "rate_extended_dist" | "bincounts_extended_dist" => &["rate", "dist"],
+            "rate_density_dist" | "bincounts_density_dist" => &["density"],
+            "density_function_dist" | "log_density_function_dist" => &["function"],
+            "efficiency_product_pdf_dist" => &["eff", "pdf"],
+            "mixture_dist" | "mixture_model" => &["summands", "coefficients"],
+            "product_dist" => &["factors"],
+            "combined_dist" => return Ok(factors::components(v)?.into_values().collect()),
+            "array_dist" => {
+                let mut vars = Vec::new();
+                for c in factors::array_components(v)? {
+                    vars.extend(self.references(&c)?);
+                }
+                return Ok(vars);
             }
-            return Ok(vars);
+            "histfactory" | "histfactory_dist" => {
+                let r = &self.channel(v)?.references;
+                return Ok(r
+                    .parameters
+                    .keys()
+                    .chain(&r.custom_functions)
+                    .cloned()
+                    .collect());
+            }
+            _ => return primitives::references(v),
+        };
+        let mut result = Vec::new();
+        for field in fields {
+            match &v[*field] {
+                Value::String(n) => result.push(n.clone()),
+                Value::Number(_) => {}
+                Value::Array(a) => {
+                    result.extend(a.iter().filter_map(Value::as_str).map(str::to_owned))
+                }
+                _ => return Err(invalid(format!("invalid operand `{field}` for {k}"))),
+            }
         }
-        "histfactory" | "histfactory_dist" => {
-            let r = histfactory::references(v)?;
-            return Ok(r.parameters.into_keys().chain(r.custom_functions).collect());
-        }
-        _ => return primitives::references(v),
-    };
-    let mut result = Vec::new();
-    for field in fields {
-        match &v[*field] {
-            Value::String(n) => result.push(n.clone()),
-            Value::Number(_) => {}
-            Value::Array(a) => result.extend(a.iter().filter_map(Value::as_str).map(str::to_owned)),
-            _ => return Err(invalid(format!("invalid operand `{field}` for {k}"))),
-        }
+        Ok(result)
     }
-    Ok(result)
 }
