@@ -141,10 +141,12 @@
     (Binary "divide" (Binary "mul" (Bar) (Unary "exp" (LogCdfSafeDelta)))
       (Unary "expm1" (LogCdfSafeDelta))) (Real 0.0)) :ruleset pullbacks)
 
-; Differentiate regularized tails with respect to their integration limit.
-; Gamma shape derivatives use differentiated series and continued fractions.
-(rewrite (Pullback "gammainc" 2 0) (GammaShape) :ruleset pullbacks)
-(rewrite (Pullback "gammaincc" 2 0) (GammaShape) :ruleset pullbacks)
+; Share each shape slope between the two complementary tails. The log
+; forms keep their scaled rules since the unscaled tails can underflow.
+(rewrite (Pullback "gammainc" 2 0)
+  (Binary "mul" (Bar) (SpecialBinary "gammainc_grad_a" (Arg 0) (Arg 1))) :ruleset pullbacks)
+(rewrite (Pullback "gammaincc" 2 0)
+  (Unary "neg" (Binary "mul" (Bar) (SpecialBinary "gammainc_grad_a" (Arg 0) (Arg 1)))) :ruleset pullbacks)
 (rewrite (Pullback "log_gammainc" 2 0) (GammaShape) :ruleset pullbacks)
 (rewrite (Pullback "log_gammaincc" 2 0) (GammaShape) :ruleset pullbacks)
 (constructor LogKernelPower (Expr Expr) Expr :unextractable)
@@ -219,10 +221,14 @@
     (Unary "exp" (Binary "add" (StandardNormalLogPdf (Arg 2))
       (Binary "add" (Unary "abs" (ScaledOutput))
         (Binary "mul" (Real 2.0) (Unary "log1p" (Unary "exp" (Unary "neg" (Unary "abs" (ScaledOutput)))))))))) :ruleset pullbacks)
-(rewrite (Pullback "betainc" 3 0) (BetaShape 0) :ruleset pullbacks)
-(rewrite (Pullback "betainc" 3 1) (BetaShape 1) :ruleset pullbacks)
-(rewrite (Pullback "betaincc" 3 0) (BetaShape 0) :ruleset pullbacks)
-(rewrite (Pullback "betaincc" 3 1) (BetaShape 1) :ruleset pullbacks)
+(rewrite (Pullback "betainc" 3 0)
+  (Binary "mul" (Bar) (SpecialTernary "betainc_grad_a" (Arg 0) (Arg 1) (Arg 2))) :ruleset pullbacks)
+(rewrite (Pullback "betainc" 3 1)
+  (Binary "mul" (Bar) (SpecialTernary "betainc_grad_b" (Arg 0) (Arg 1) (Arg 2))) :ruleset pullbacks)
+(rewrite (Pullback "betaincc" 3 0)
+  (Unary "neg" (Binary "mul" (Bar) (SpecialTernary "betainc_grad_a" (Arg 0) (Arg 1) (Arg 2)))) :ruleset pullbacks)
+(rewrite (Pullback "betaincc" 3 1)
+  (Unary "neg" (Binary "mul" (Bar) (SpecialTernary "betainc_grad_b" (Arg 0) (Arg 1) (Arg 2)))) :ruleset pullbacks)
 (rewrite (Pullback "log_betainc" 3 0) (BetaShape 0) :ruleset pullbacks)
 (rewrite (Pullback "log_betainc" 3 1) (BetaShape 1) :ruleset pullbacks)
 (rewrite (Pullback "log_betaincc" 3 0) (BetaShape 0) :ruleset pullbacks)

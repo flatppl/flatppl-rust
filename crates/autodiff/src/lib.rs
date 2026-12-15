@@ -30,7 +30,6 @@ mod rule_program;
 mod rules;
 mod scan;
 mod source;
-mod special;
 mod spectral;
 mod table;
 mod tangent_sets;
@@ -1560,22 +1559,12 @@ impl<'a> Plan<'a> {
         };
         let chosen = op;
         let op = match (op, args.as_slice()) {
-            ("complex Bessel J" | "complex Bessel I" | "complex scaled Bessel I", [v, z])
+            ("complex scaled Bessel I", [v, z])
                 if bessel_range(self.module, *v, 0.0, 16.0)
                     && (bessel_range(self.module, *z, 0.125, 4.0)
                         || bessel_range(self.module, *z, -4.0, -0.125)) =>
             {
-                match op {
-                    "complex Bessel J" => "complex bounded Bessel J",
-                    "complex Bessel I" => "complex bounded Bessel I",
-                    _ => "complex bounded scaled Bessel I",
-                }
-            }
-            ("bessel_y", [v, z])
-                if bessel_range(self.module, *v, -16.0, 16.0)
-                    && bessel_range(self.module, *z, 0.125, 64.0) =>
-            {
-                "bounded Bessel Y"
+                "complex bounded scaled Bessel I"
             }
             ("log_bessel_i", [v, z])
                 if bessel_range(self.module, *v, 0.0, 16.0)
@@ -1583,12 +1572,11 @@ impl<'a> Plan<'a> {
             {
                 "bounded log Bessel I"
             }
-            ("bessel_k" | "bessel_k_scaled" | "log_bessel_k", [v, z])
+            ("bessel_k_scaled" | "log_bessel_k", [v, z])
                 if bessel_range(self.module, *v, -16.0, 16.0)
                     && bessel_range(self.module, *z, 0.125, 64.0) =>
             {
                 match op {
-                    "bessel_k" => "bounded Bessel K",
                     "bessel_k_scaled" => "bounded scaled Bessel K",
                     _ => "bounded log Bessel K",
                 }
@@ -1699,31 +1687,10 @@ fn special_op(module: &Module, callee: NodeId) -> Option<&'static str> {
             La::Eigen | La::Rank => return None,
         },
         MemberId::SpecialFunctions(member) => match member {
-            Sf::Erf => "erf",
-            Sf::Erfc => "erfc",
-            Sf::Erfcx => "erfcx",
-            Sf::LogNdtr => "log_ndtr",
-            Sf::Gammainc => "gammainc",
-            Sf::Gammaincc => "gammaincc",
-            Sf::LogGammainc => "log_gammainc",
-            Sf::LogGammaincc => "log_gammaincc",
-            Sf::Betainc => "betainc",
-            Sf::Betaincc => "betaincc",
-            Sf::LogBetainc => "log_betainc",
-            Sf::LogBetaincc => "log_betaincc",
-            Sf::Beta => "beta",
-            Sf::Logbeta => "logbeta",
-            Sf::Digamma => "digamma",
-            Sf::Polygamma => "polygamma",
-            Sf::Airy => "airy",
             Sf::BesselJ => "complex Bessel J",
             Sf::BesselI => "complex Bessel I",
             Sf::BesselIScaled => "complex scaled Bessel I",
-            Sf::BesselY => "bessel_y",
-            Sf::BesselK => "bessel_k",
-            Sf::BesselKScaled => "bessel_k_scaled",
-            Sf::LogBesselI => "log_bessel_i",
-            Sf::LogBesselK => "log_bessel_k",
+            _ => member.name(),
         },
         _ => return None,
     })
@@ -2196,18 +2163,15 @@ impl<'a> Step<'a> {
         slot: usize,
     ) -> Result<&'r rules::Template, Error> {
         rules.get(self.rule_key(mode, slot)).ok_or_else(|| {
-            if matches!(self.op, "complex Bessel J" | "complex Bessel I" | "complex scaled Bessel I")
+            if self.op == "complex scaled Bessel I"
                 && slot == 0 {
                 return Error::new(
                     Some(self.node),
-                    "source AD differentiates Bessel J and I projections with respect to order only with inferred order in [0, 16] and argument in [0.125, 4] or [-4, -0.125]",
+                    "source AD differentiates scaled Bessel I projections with respect to order only with inferred order in [0, 16] and argument in [0.125, 4] or [-4, -0.125]",
                 );
             }
-            if slot == 0 && matches!(self.op, "bessel_k" | "bessel_k_scaled" | "log_bessel_k") {
-                return Error::new(Some(self.node), "Bessel K order differentiation requires inferred order in [-16, 16] and argument in [20, 64] or, with numerical integration, [0.125, 64]");
-            }
-            if slot == 0 && self.op == "bessel_y" {
-                return Error::new(Some(self.node), "Bessel Y order differentiation requires inferred order in [-16, 16] and argument in [20, 64] or, with numerical integration, [0.125, 64]");
+            if slot == 0 && matches!(self.op, "bessel_k_scaled" | "log_bessel_k") {
+                return Error::new(Some(self.node), "Bessel K order differentiation requires inferred order in [-16, 16] and argument in [0.125, 64]");
             }
             if slot == 0 && self.op == "log_bessel_i" {
                 return Error::new(Some(self.node), "log Bessel I order differentiation requires inferred order in [0, 16] and argument in [0.125, 4]");
