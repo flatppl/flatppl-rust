@@ -10,11 +10,75 @@ use flatppl_core::width_classes::{class_width, width_classes};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Column {
+    Reals(Vec<f64>),
+    Indices(Vec<usize>),
+}
+
+/// Keep small templates readable. For dense templates, §07 Safetensors
+/// stores the same vectors without converting each coefficient to decimal.
+fn template_file(columns: &BTreeMap<String, Column>) -> Result<(&'static str, Vec<u8>)> {
+    let json = serde_json::to_vec(columns)?;
+    let mut header = BTreeMap::new();
+    let mut offset = 0;
+    for (name, column) in columns {
+        let (dtype, len) = match column {
+            Column::Reals(xs) => ("F64", xs.len()),
+            Column::Indices(xs) => ("I64", xs.len()),
+        };
+        let end = offset + len * 8;
+        if end >= json.len() {
+            return Ok(("json", json));
+        }
+        header.insert(
+            name,
+            json!({ "dtype": dtype, "shape": [len], "data_offsets": [offset, end] }),
+        );
+        offset = end;
+    }
+    let header = serde_json::to_vec(&header)?;
+    let size = header.len().next_multiple_of(8);
+    if 8 + size + offset >= json.len() {
+        return Ok(("json", json));
+    }
+    let mut bytes = Vec::with_capacity(8 + size + offset);
+    bytes.extend((size as u64).to_le_bytes());
+    bytes.extend(header);
+    bytes.resize(8 + size, b' ');
+    for column in columns.values() {
+        match column {
+            Column::Reals(xs) => bytes.extend(xs.iter().flat_map(|x| x.to_le_bytes())),
+            Column::Indices(xs) => bytes.extend(xs.iter().flat_map(|&x| (x as i64).to_le_bytes())),
+        }
+    }
+    Ok(("safetensors", bytes))
+}
+
+#[test]
+fn dense_templates_keep_real_coefficients_and_integer_indices() {
+    let coefficient = 1.0000000000000002_f64;
+    let columns = BTreeMap::from([
+        ("bin".into(), Column::Indices(vec![3, 1])),
+        ("nominal".into(), Column::Reals(vec![coefficient; 32])),
+    ]);
+    let (format, bytes) = template_file(&columns).unwrap();
+    assert_eq!(format, "safetensors");
+    let end = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&bytes[8..end]).unwrap();
+    assert_eq!(header["bin"]["dtype"], "I64");
+    assert_eq!(header["nominal"]["dtype"], "F64");
+    assert_eq!(header["nominal"]["data_offsets"], json!([16, 272]));
+    assert_eq!(&bytes[end..end + 8], &3_i64.to_le_bytes());
+    assert_eq!(&bytes[end + 16..end + 24], &coefficient.to_le_bytes());
+}
+
 /// The same prediction can carry literal columns or read them from a ZIP member.
 pub(in crate::v03) struct Columns {
     name: String,
     external: bool,
-    values: serde_json::Map<String, Value>,
+    values: BTreeMap<String, Column>,
     fields: Vec<(String, NodeId)>,
 }
 
@@ -30,7 +94,7 @@ impl Columns {
 
     pub(super) fn reals(&mut self, b: &mut Builder, key: &str, values: &[f64]) -> NodeId {
         if self.external {
-            self.column(b, key, "reals", values.len(), json!(values))
+            self.column(b, key, Column::Reals(values.to_vec()))
         } else {
             super::vector(b, values.iter().copied())
         }
@@ -38,7 +102,7 @@ impl Columns {
 
     fn indices(&mut self, b: &mut Builder, key: &str, values: &[usize]) -> NodeId {
         if self.external {
-            self.column(b, key, "integers", values.len(), json!(values))
+            self.column(b, key, Column::Indices(values.to_vec()))
         } else {
             let nodes = values
                 .iter()
@@ -48,14 +112,11 @@ impl Columns {
         }
     }
 
-    fn column(
-        &mut self,
-        b: &mut Builder,
-        key: &str,
-        kind: &str,
-        len: usize,
-        values: Value,
-    ) -> NodeId {
+    fn column(&mut self, b: &mut Builder, key: &str, values: Column) -> NodeId {
+        let (kind, len) = match &values {
+            Column::Reals(xs) => ("reals", xs.len()),
+            Column::Indices(xs) => ("integers", xs.len()),
+        };
         let domain = files::vector_set(b, kind, len);
         self.fields.push((key.to_owned(), domain));
         self.values.insert(key.to_owned(), values);
@@ -74,8 +135,9 @@ impl Columns {
             .map(|(key, ty)| (key.as_str(), *ty))
             .collect::<Vec<_>>();
         let domain = b.call_fields("cartprod", &fields);
-        let path = format!("templates/{}.json", self.name);
-        let source = files::load(b, files, path, Value::Object(self.values), domain)?;
+        let (extension, data) = template_file(&self.values)?;
+        let path = format!("templates/{}.{extension}", self.name);
+        let source = files::load(b, files, path, data, domain);
         b.bind(&self.name, source);
         Ok(())
     }
