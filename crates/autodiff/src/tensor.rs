@@ -28,6 +28,28 @@ pub(super) fn real_axes_of(ty: &Type) -> Option<&[Dim]> {
     }
 }
 
+// Complex intermediates use the same broadcast axes as real ones. Keep
+// complex types out of the real input, output and matrix rule checks.
+pub(super) fn complex_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
+    complex_axes_of(module.type_of(node)?)
+}
+
+fn complex_axes_of(ty: &Type) -> Option<&[Dim]> {
+    match ty {
+        Type::Scalar(ScalarType::Complex) => Some(&[]),
+        Type::Array { shape, elem } if **elem == Type::Scalar(ScalarType::Complex) => Some(shape),
+        _ => None,
+    }
+}
+
+pub(super) fn tangent_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
+    tangent_axes_of(module.type_of(node)?)
+}
+
+pub(super) fn tangent_axes_of(ty: &Type) -> Option<&[Dim]> {
+    real_axes_of(ty).or_else(|| complex_axes_of(ty))
+}
+
 pub(super) fn nested_vector(module: &Module, node: NodeId) -> Option<(u32, u32)> {
     nested_vector_type(module.type_of(node)?)
 }
@@ -431,7 +453,7 @@ pub(super) fn fill_typed(
             &[value, size],
         ));
     }
-    let shape = real_axes_of(ty)?;
+    let shape = tangent_axes_of(ty)?;
     if shape.is_empty() {
         return Some(value);
     }
@@ -685,7 +707,7 @@ fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<Nod
 }
 
 pub(super) fn mean_pullback(emitter: &mut Emitter, bar: NodeId, primal: NodeId) -> Option<NodeId> {
-    let shape = real_shape(&emitter.module, primal)?;
+    let shape = tangent_axes(&emitter.module, primal)?;
     let count = shape.iter().try_fold(1u64, |size, dim| match dim {
         Dim::Static(n) => size.checked_mul(u64::from(*n)),
         Dim::Dynamic => None,
@@ -704,8 +726,8 @@ pub(super) fn sum_to_shape(
     input: NodeId,
 ) -> Result<NodeId, Error> {
     let fail = || Error::new(Some(output), "pullback cannot reduce to the input shape");
-    let full = real_axes(&emitter.module, output).ok_or_else(fail)?;
-    let shape = real_axes(&emitter.module, input).ok_or_else(fail)?;
+    let full = tangent_axes(&emitter.module, output).ok_or_else(fail)?;
+    let shape = tangent_axes(&emitter.module, input).ok_or_else(fail)?;
     if full == shape {
         return Ok(bar);
     }
