@@ -560,12 +560,7 @@
 //! - a registered constructor with no `@sample` builder — "no @sample
 //!   lowering for '...'" — locked by
 //!   `builtin_sample_refuses_registered_ctor_without_sample_builder`
-//!   (`tests/golden.rs`), reached via `VonMises` (needs a dedicated rejection
-//!   sampler not in Task 15's batch; Task 15 gave `Gamma`/`InverseGamma`/
-//!   `ChiSquared`/`Beta`/`StudentT`/`GeneralizedNormal`/`Dirichlet` rejection
-//!   `@sample` builders, so — like `Cauchy`/`Logistic`/`Laplace` after Task
-//!   14 — they no longer exercise this arm). The matrix distributions
-//!   `Wishart`/`InverseWishart`/`LKJ` keep the arm reachable.
+//!   (`tests/golden.rs`), reached via `ContinuedPoisson`.
 //! - `Uniform`'s `support` parameter has no closed-form measurable
 //!   interval/box `ValueSet` (`registry::uniform_bounds` returns `None`) —
 //!   "Uniform logpdf needs a measurable interval/box support" (Task 10).

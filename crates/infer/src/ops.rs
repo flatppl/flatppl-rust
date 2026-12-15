@@ -562,15 +562,11 @@ fn op_rule(
                 || Box::new([Dim::Dynamic]) as Box<[Dim]>,
                 |a| count_dims(inf, a.0),
             ),
-            elem: Box::new(Type::Scalar(
-                arg_ty(args, 0)
-                    .and_then(|t| match t {
-                        Type::Scalar(s) => Some(*s),
-                        Type::Array { .. } => elem_scalar_kind_of(t),
-                        _ => None,
-                    })
-                    .unwrap_or(ScalarType::Real),
-            )),
+            elem: match arg_ty(args, 0) {
+                Some(Type::Array { elem, .. }) => elem.clone(),
+                Some(s @ Type::Scalar(_)) => Box::new(s.clone()),
+                _ => Box::new(Type::Scalar(ScalarType::Real)),
+            },
         },
         // tile(A, size) keeps A's rank and element kind; only the sizes change.
         Some(BuiltinId::Tile) => match (args.first(), args.get(1)) {
@@ -11204,6 +11200,17 @@ fn distribution_domain(
         let n = named_or_positional_node(inf.module, named, args, "n", 0);
         return Some(lkj_matrix_domain(inf, n));
     }
+    if matches!(
+        op,
+        BuiltinId::Dist(DistId::Wishart | DistId::InverseWishart)
+    ) {
+        let scale = named_or_positional_node(inf.module, named, args, "scale", 1);
+        let n = match scale.and_then(|id| inf.lookup_type(id)) {
+            Some(Type::Array { shape, .. }) if shape.len() == 2 => shape[0],
+            _ => Dim::Dynamic,
+        };
+        return Some(square_matrix_domain(n));
+    }
     // Build a context whose `param_dim` delegates to the existing helper
     // so that VectorFromParam dims (MvNormal/Dirichlet/Multinomial) resolve
     // the same way as before.  The closure borrows `inf` as `&Inferencer`
@@ -11281,8 +11288,10 @@ fn kernel_variate(
         && let [inner] = call.args.as_ref()
     {
         let inner = *inner;
-        let cell = kernel_variate(inf, inner, None)?;
-        if !matches!(cell, Type::Scalar(_)) {
+        let mut cell = kernel_variate(inf, inner, None)?;
+        let matrix = matches!(inf.module.node(inner), Node::Const(sym)
+            if matches!(inf.module.resolve(*sym), "Wishart" | "InverseWishart"));
+        if !matrix && !matches!(cell, Type::Scalar(_)) {
             return None;
         }
         let input = resolve_binding_refs(inf, kernel_input_node?);
@@ -11293,7 +11302,16 @@ fn kernel_variate(
         for (_, ty) in fields {
             match ty {
                 Type::Scalar(_) => {}
-                Type::Array { shape: s, elem } if matches!(elem.as_ref(), Type::Scalar(_)) => {
+                Type::Array { shape: s, elem } => {
+                    match elem.as_ref() {
+                        Type::Scalar(_) => {}
+                        Type::Array {
+                            shape: dimensions, ..
+                        } if matrix && dimensions.len() == 2 => {
+                            cell = square_matrix_domain(dimensions[0]);
+                        }
+                        _ => return None,
+                    }
                     shape = Some(match shape {
                         None => s.clone(),
                         Some(previous) => broadcast_shape_join(&previous, s)?,
@@ -11357,6 +11375,13 @@ fn kernel_variate(
     let Sig::Distribution { .. } = sig else {
         return None;
     };
+    if matches!(name, "Wishart" | "InverseWishart") {
+        return Some(square_matrix_domain(record_field_dim(
+            inf,
+            kernel_input_node,
+            "scale",
+        )));
+    }
     if matches!(name, "LKJ" | "LKJCholesky") {
         let input = kernel_input_node.map(|node| resolve_binding_refs(inf, node));
         let n = input.and_then(|node| match inf.module.node(node) {
@@ -11375,7 +11400,10 @@ fn kernel_variate(
 /// §08 LKJ and LKJCholesky produce n-by-n matrices. Retain the catalogue's
 /// dynamic fallback when the existing fixed-size resolver cannot prove n.
 fn lkj_matrix_domain(inf: &mut Inferencer<'_, '_>, n: Option<NodeId>) -> Type {
-    let dimension = n.map_or(Dim::Dynamic, |node| resolve_dim(inf, node));
+    square_matrix_domain(n.map_or(Dim::Dynamic, |node| resolve_dim(inf, node)))
+}
+
+fn square_matrix_domain(dimension: Dim) -> Type {
     Type::Array {
         shape: Box::new([dimension, dimension]),
         elem: Box::new(Type::Scalar(ScalarType::Real)),
@@ -11386,8 +11414,7 @@ fn lkj_matrix_domain(inf: &mut Inferencer<'_, '_>, n: Option<NodeId>) -> Type {
 /// (`MvNormal` `mu`, `Dirichlet` `alpha`, `Multinomial` `p`). The kernel_input is a
 /// `record(...)` call whose fields are its `named` args (`NamedKind::Field`); read the
 /// named field's value type. `Dim::Dynamic` if the input is absent / not a record /
-/// lacks the field / the field is not an array — the honest under-approximation (matrix
-/// dists never call this; a not-yet-inferred field also yields `Dynamic`).
+/// lacks the field / the field is not an array.
 fn record_field_dim(inf: &Inferencer<'_, '_>, rec: Option<NodeId>, kwarg: &str) -> Dim {
     let Some(rec) = rec else { return Dim::Dynamic };
     let rec = resolve_binding_refs(inf, rec);

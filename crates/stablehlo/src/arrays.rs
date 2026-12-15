@@ -551,10 +551,12 @@ pub(crate) fn lower_partition(
     let [xs, spec] = args_exact(id, args)?;
     let v = e.lower_node(xs)?;
     let d = dims(e, id, &v, "partition")?;
-    let [len] = d[..] else {
+    let [len, ref cell @ ..] = d[..] else {
         return Err(EmitError::at(id, "`partition` splits a vector"));
     };
-    plain(e, id, xs, "partition")?;
+    if !matches!(e.type_of(xs), Some(Type::Array { shape, .. }) if shape.len() == 1) {
+        return Err(EmitError::at(id, "`partition` splits a vector"));
+    }
     let sizes = fixed_sizes(e, spec, "partition")?;
     let n = sizes.first().copied().unwrap_or(0);
     let k = if e.node_ty(spec)?.0 == MlirTy::Scalar {
@@ -585,8 +587,10 @@ pub(crate) fn lower_partition(
         }
         sizes.len() as u64
     };
-    let r = e.reshape(&v, tensor(&[k, n]));
-    Ok(layered(e, &r, vec![1, 1]))
+    let mut shape = vec![k, n];
+    shape.extend_from_slice(cell);
+    let r = e.reshape(&v, tensor(&shape));
+    Ok(e.typed_axes(id, r))
 }
 
 /// `blockdiagmat(mats)`: each matrix padded to its diagonal position, summed.

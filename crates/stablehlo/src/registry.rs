@@ -344,7 +344,7 @@ static REGISTRY: &[(&str, DistLowering)] = &[
         "Wishart",
         DistLowering {
             logpdf: wishart_logpdf,
-            sample: None,
+            sample: Some(|e, p| wishart_sample(e, p, false)),
             touniform: None,
             broadcast: Broadcast::PerCell(&["nu", "scale"]),
         },
@@ -353,7 +353,7 @@ static REGISTRY: &[(&str, DistLowering)] = &[
         "InverseWishart",
         DistLowering {
             logpdf: inverse_wishart_logpdf,
-            sample: None,
+            sample: Some(|e, p| wishart_sample(e, p, true)),
             touniform: None,
             broadcast: Broadcast::PerCell(&["nu", "scale"]),
         },
@@ -1297,6 +1297,19 @@ pub(crate) fn lower_sample(
         value = e.convert(&value, elem);
     }
 
+    // Sampling uses temporary batch axes for the kernel. Once the draw is
+    // complete, the requested iid dimensions are ordinary array axes.
+    if !batch_shape.is_empty() && e.batch_rank(&value) != 0 {
+        let rank = batch_shape.len();
+        let mut layers = vec![rank];
+        if let MlirTy::Ranked(dims) = &value.ty
+            && dims.len() > rank
+        {
+            layers.push(dims.len() - rank);
+        }
+        value = e.axes_view(&value, Axes { batch: 0, layers });
+    }
+
     // The builder advanced the key via `Emitter::rng`; record it for this
     // node's advanced-rng slot. Fan-out draws ONE `[n]` batch, so a fanned
     // sample records exactly one advanced key too (spec §07: a size-dims
@@ -1411,6 +1424,8 @@ const FANOUT_SAFE: &[&str] = &[
     // Batched vector/matrix draws share parameters and retain independent lanes.
     "MvNormal",
     "Dirichlet",
+    "Wishart",
+    "InverseWishart",
     "LKJ",
     "LKJCholesky",
     // Tier 3 (batched discrete NON-elementwise — inner-axis reduce / broadcast):
@@ -3915,13 +3930,7 @@ fn multinomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, E
 
 // ---- §08 matrix distribution batch (Task 13) --------------------------------
 //
-// Wishart/InverseWishart/LKJ/LKJCholesky, registered alongside the rest of
-// §08 in `REGISTRY` with `sample: None` (no sampler is scheduled for this
-// batch). The hardest batch so far: matrix trace/log-determinant, the
-// multivariate gamma function, and the LKJ normalizer, composed entirely
-// from Task 3's matrix helpers (`cholesky`/`diag`/`tri_solve`/`reduce_sum`)
-// plus `lgamma` — never a full matrix inverse, which this emitter has no
-// helper for at all.
+// Matrix densities share the same Cholesky, trace and normalizer helpers.
 //
 // Three shared building blocks, used across all four builders below:
 //
@@ -3990,14 +3999,14 @@ fn static_square_matrix_dim(
             (Some(_), Some(_)) => Err(EmitError::at(
                 blame,
                 format!(
-                    "{ctor} logdensity: '{param_name}' must be a square matrix, got {:?}",
+                    "{ctor}: '{param_name}' must be a square matrix, got {:?}",
                     m.ty
                 ),
             )),
             _ => Err(EmitError::at(
                 blame,
                 format!(
-                    "{ctor} logdensity needs a statically-known square matrix for \
+                    "{ctor} needs a statically-known square matrix for \
                      '{param_name}', got {:?}",
                     m.ty
                 ),
@@ -4005,9 +4014,7 @@ fn static_square_matrix_dim(
         },
         other => Err(EmitError::at(
             blame,
-            format!(
-                "{ctor} logdensity: '{param_name}' must be a rank-2 square matrix, got {other:?}"
-            ),
+            format!("{ctor}: '{param_name}' must be a rank-2 square matrix, got {other:?}"),
         )),
     }
 }
@@ -4238,8 +4245,7 @@ fn vector_elem(e: &mut Emitter, vec: &Value, idx: u64) -> Value {
 /// and reused for both their own `log|.|` term and
 /// [`trace_via_frobenius`]'s `tr(V^-1 X)`; `nu/2` is likewise computed once
 /// and reused for [`log_mv_gamma`]'s argument and its own `log|V|`
-/// coefficient. No `@sample` builder (`sample: None` — no sampler is
-/// planned for this batch).
+/// coefficient.
 fn wishart_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let scale_id = p.field_id(e, "scale")?;
     let scale = e.lower_node(scale_id)?;
@@ -4293,7 +4299,7 @@ fn wishart_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitE
 /// anyway for `log|X|`) doubles as the trace's left Cholesky factor instead
 /// of computing a third one. `nu/2` is reused for [`log_mv_gamma`]'s
 /// argument and the leading `log|Psi|` coefficient, same reuse discipline as
-/// [`wishart_logpdf`]. No `@sample` builder (`sample: None`).
+/// [`wishart_logpdf`].
 fn inverse_wishart_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let scale_id = p.field_id(e, "scale")?;
     let psi = e.lower_node(scale_id)?;
@@ -4876,6 +4882,118 @@ fn beta_sample(e: &mut Emitter, p: &Params) -> Result<Value, EmitError> {
     let odds = e.exp(&gap);
     let denominator = e.add(&one, &odds);
     Ok(e.div(&one, &denominator))
+}
+
+/// Bartlett factor A has independent N(0,1) entries below the diagonal
+/// and A[i,i]^2 ~ ChiSquared(nu - i) for zero-based i. With scale L Lᵀ,
+/// the two laws are row Grams of L A and L A⁻ᵀ respectively.
+fn wishart_sample(e: &mut Emitter, p: &Params, inverse: bool) -> Result<Value, EmitError> {
+    let name = if inverse { "InverseWishart" } else { "Wishart" };
+    let scale_id = p.field_id(e, "scale")?;
+    let scale = e.lower_node(scale_id)?;
+    let scale = e.convert(&scale, ElemKind::Real);
+    let n = static_square_matrix_dim(e, scale_id, &scale, name, "scale")?;
+    if n == 0 {
+        return Err(EmitError::at(
+            scale_id,
+            format!("{name} needs a nonempty scale matrix"),
+        ));
+    }
+    let l = e.wishart_sample_factor(scale_id, name, &scale)?;
+    let nu = p.get(e, "nu")?;
+    let nu = e.convert(&nu, ElemKind::Real);
+    if e.cell_ty(&nu) != MlirTy::Scalar {
+        return Err(EmitError::at(
+            p.field_id(e, "nu")?,
+            format!("{name} needs a scalar nu"),
+        ));
+    }
+    if e.batch_rank(&nu) == 0
+        && let Some(Scalar::Real(df)) = e.fixed_scalar_at(&nu, 0)
+    {
+        if !(df.is_finite() && df >= n as f64) {
+            return Err(EmitError::at(
+                p.field_id(e, "nu")?,
+                format!("{name} requires finite nu >= {n}"),
+            ));
+        }
+    } else {
+        let minimum = e.scalar(n as f64);
+        let infinity = e.scalar(f64::INFINITY);
+        let finite = e.compare("LT", &nu, &infinity);
+        let enough = e.compare("GE", &nu, &minimum);
+        let valid = e.and(&finite, &enough);
+        e.record_parameter_validity(&valid);
+    }
+
+    // One rejection loop for all diagonal entries across all samples.
+    let (nu, l) = e.broadcast_batches(&nu, &l);
+    let rank = e.batch_rank(&nu);
+    let lanes = if rank == 0 {
+        e.batch_shape().unwrap_or_default()
+    } else {
+        let MlirTy::Ranked(batch) = &nu.ty else {
+            return Err(EmitError::at(
+                scale_id,
+                "Wishart requires ranked parameters",
+            ));
+        };
+        batch[..rank]
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                EmitError::at(scale_id, "Wishart requires static broadcast dimensions")
+            })?
+    };
+    let lead = lanes.len() as u64;
+    let indices = e.index_vector(n, true);
+    let offsets = e.convert(&indices, ElemKind::Real);
+    let row_ty = MlirTy::Ranked(lanes.iter().copied().chain([n]).map(Some).collect());
+    let nu = e.broadcast_in_dim(&nu, &(0..rank as u64).collect::<Vec<_>>(), row_ty.clone());
+    let offsets = e.broadcast_in_dim(&offsets, &[lead], row_ty);
+    let df = e.sub(&nu, &offsets);
+    let half = e.scalar(0.5);
+    let shapes = e.mul(&df, &half);
+    let gamma = draw_unit_gammas(e, &shapes);
+    let two = e.scalar(2.0);
+    let squares = e.mul(&gamma, &two);
+    let diag = e.sqrt(&squares);
+
+    let mut dims = lanes;
+    dims.extend([n, n]);
+    let ty = MlirTy::Ranked(dims.iter().copied().map(Some).collect());
+    let a = if n == 1 {
+        e.reshape(&diag, ty)
+    } else {
+        let rows = e.broadcast_in_dim(&indices, &[lead], ty.clone());
+        let cols = e.broadcast_in_dim(&indices, &[lead + 1], ty.clone());
+        let lower = e.compare("GT", &rows, &cols);
+        let diagonal = e.compare("EQ", &rows, &cols);
+        // Threefry can lay out bits differently for different tensor ranks.
+        // Use the same stream for an iid batch and an equal dotted batch.
+        let normals = draw_standard(e, "NORMAL", &[dims.iter().product()]);
+        let normals = e.reshape(&normals, ty.clone());
+        let zero = e.scalar(0.0);
+        let strict = e.select(&lower, &normals, &zero);
+        let diag = e.broadcast_in_dim(&diag, &(0..=lead).collect::<Vec<_>>(), ty);
+        e.select(&diagonal, &diag, &strict)
+    };
+    let a = e.axes_view(
+        &a,
+        Axes {
+            batch: lead as usize,
+            layers: vec![2],
+        },
+    );
+    let factor = if inverse {
+        let lt = crate::ops::adjoint_matrix(e, &l);
+        let solved = e.tri_solve(&a, &lt);
+        crate::ops::adjoint_matrix(e, &solved)
+    } else {
+        e.matmat(&l, &a)
+    };
+    Ok(crate::ops::row_gram(e, &factor))
 }
 
 /// §08: `LKJ(n, eta) = pushfwd(row_gram, LKJCholesky(n, eta))`.
