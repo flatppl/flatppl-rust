@@ -49,12 +49,12 @@ pub(in crate::v03) fn factor_semantics(
                         ));
                     }
                 }
-                if let Err(e) = result {
-                    let field = if datum.is_some() { "data" } else { group };
-                    diagnostics.push(Diagnostic::error(
-                        format!("/likelihoods/{i}/{field}/{j}"),
-                        e.to_string(),
-                    ));
+                let field = if datum.is_some() { "data" } else { group };
+                let path = || format!("/likelihoods/{i}/{field}/{j}");
+                match result {
+                    Ok(Some(message)) => diagnostics.push(Diagnostic::fallback(path(), message)),
+                    Err(e) => diagnostics.push(Diagnostic::error(path(), e.to_string())),
+                    Ok(None) => {}
                 }
             }
         }
@@ -192,7 +192,7 @@ fn check_term(
     dist: &Value,
     datum: Option<&Value>,
     mut audit: Option<&mut ConstraintCounts>,
-) -> Result<()> {
+) -> Result<Option<&'static str>> {
     let n = dist
         .as_str()
         .ok_or_else(|| invalid("expected distribution name"))?;
@@ -212,12 +212,14 @@ fn check_term(
         ),
         _ => None,
     };
-    for leaf in selected_leaves(doc, doc.dist(n)?, data, 0)? {
+    let obj = doc.dist(n)?;
+    let reversed = doc.reversed_gaussian(obj, data)?;
+    for leaf in selected_leaves(doc, reversed.as_ref().unwrap_or(obj), data, 0)? {
         if let Some(a) = audit.as_deref_mut() {
             a.record(doc, &leaf)?;
         }
     }
-    Ok(())
+    Ok(reversed.map(|_| "the data observe the Gaussian mean. ROOT compatibility exchanges x and mean for this term"))
 }
 
 fn count_factor(

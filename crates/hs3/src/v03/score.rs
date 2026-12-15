@@ -273,6 +273,8 @@ impl Lower<'_, '_> {
         terms: &mut Vec<Observation>,
     ) -> Result<()> {
         let axes = dataset.axes().to_vec();
+        let reversed = self.doc.reversed_gaussian(obj, Some(dataset))?;
+        let obj = reversed.as_ref().unwrap_or(obj);
         let law = self.law(obj, &axes)?;
         if let Some(shared) = shared {
             let observation = self.doc.observation_key(obj, &law.variates, dataset)?;

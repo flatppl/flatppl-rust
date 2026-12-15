@@ -192,7 +192,7 @@ pub fn read_hs3_unchecked(json: &str) -> Result<Module> {
     Ok(native(reader::parse(json)?, Hs3Mode::default())?.module)
 }
 
-fn native(value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> {
+fn native(mut value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> {
     if value.get("channels").is_some() {
         return Err(Error::Unsupported(
             "this looks like a pyhf workspace (top-level `channels` present); \
@@ -201,6 +201,9 @@ fn native(value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> {
         ));
     }
     match reader::version(&value)? {
+        reader::Version::Legacy if reader::upgrade_root_response(&mut value) => {
+            v03::convert(&value, mode, None)
+        }
         reader::Version::Legacy => {
             let legacy_analyses = value_has_analyses(&value);
             let module = convert::document_to_module(&serde_json::from_value(value)?)?;

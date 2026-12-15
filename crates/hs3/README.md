@@ -33,6 +33,10 @@ outputs = (observed = logdensityof(model.observed, point),
 
 The default mode recovers omitted constants from fixed axes in `default_domain` or constant entries in `default_values`. For ROOT exports, a missing free parameter with a matching initial value and range remains free. The converter also recognizes derived auxiliary variables, paired modifier labels and `**` powers. The CLI summarizes warnings by section. Use `--check` for all locations or `--hs3-strict` to reject these extensions.
 
+RooFit can use one Gaussian response for two measurements. With `x = reading` and `mean = signal`, a dataset containing `reading` scores the reading at a given signal. A dataset containing only `signal` scores the signal at a given reading. Each likelihood normalizes over its observed axis.
+
+The converter warns when it exchanges `x` and `mean`. This requires a ROOT export, two direct variables and a width independent of the observed mean. For ROOT 0.2 files with such a pairing, the converter reads observations from entries and ranges from domains, then applies the 0.3 checks.
+
 For ROOT exports, HistFactory clips a negative interpolated shape to zero before applying sample scales. Strict mode uses the HS3 sum of additive shifts without clipping.
 
 When a document lists ROOT in `metadata.packages` and has no likelihoods, the converter can infer standalone distribution ranges from unbinned data. All datasets must agree on axis names and ranges, and each axis must match `default_domain`. The CLI warns which axes it used. This creates no likelihood and leaves free parameters visible. Strict mode disables this inference.
