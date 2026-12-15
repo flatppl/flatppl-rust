@@ -307,14 +307,28 @@ fn categorical0_domain_integer_support_nonnegintegers() {
     );
 }
 
+#[test]
+fn wishart_domain_takes_the_order_of_the_scale() {
+    for law in ["Wishart", "InverseWishart"] {
+        let out = ir(&format!("m = {law}(3.0, eye(3))"));
+        assert!(
+            out.contains("(%measure (%domain (%array 2 (3 3) (%scalar real)))"),
+            "{out}"
+        );
+    }
+}
+
 /// Matrix distributions retain dynamic dimensions without a resolved size.
 #[test]
 fn matrix_dists_domain_is_rank2_dynamic_real() {
     let expected_domain = "(%array 2 (%dynamic %dynamic) (%scalar real))";
 
     let cases = [
-        ("Wishart(3.0, eye(3))", "Wishart"),
-        ("InverseWishart(3.0, eye(3))", "InverseWishart"),
+        ("Wishart(3.0, eye(external(posintegers)))", "Wishart"),
+        (
+            "InverseWishart(3.0, eye(external(posintegers)))",
+            "InverseWishart",
+        ),
         ("LKJ(external(posintegers), 1.0)", "LKJ"),
         ("LKJCholesky(external(posintegers), 1.0)", "LKJCholesky"),
     ];

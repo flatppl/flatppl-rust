@@ -138,6 +138,20 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
         |c: &MeasureChart| matches!(c, MeasureChart::PointMass | MeasureChart::PointMassMix);
     let walked = match head {
         "LKJ" | "LKJCholesky" => Some(MeasureChart::NoReference),
+        // A symmetric matrix has n(n+1)/2 free entries. Knowing the scale's
+        // shape must not enable an affine Jacobian over all n² cells.
+        "Wishart" | "InverseWishart" => {
+            use flatppl_core::{Dim, Type};
+            match module.type_of(node) {
+                Some(Type::Measure { domain, .. })
+                    if matches!(domain.as_ref(), Type::Array { shape, .. }
+                        if matches!(shape.as_ref(), [Dim::Static(1), Dim::Static(1)])) =>
+                {
+                    None
+                }
+                _ => Some(MeasureChart::NoReference),
+            }
+        }
         "Dirac" => Some(MeasureChart::PointMass),
         "pushfwd" | "weighted" | "logweighted" | "bayesupdate" => inner(1),
         "locscale" | "normalize" | "truncate" | "relabel" => inner(0),

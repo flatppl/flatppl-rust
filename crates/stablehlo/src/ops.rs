@@ -1054,7 +1054,7 @@ pub(crate) fn row_gram(e: &mut Emitter, matrix: &Value) -> Value {
     e.matmat(matrix, &adjoint)
 }
 
-fn adjoint_matrix(e: &mut Emitter, matrix: &Value) -> Value {
+pub(crate) fn adjoint_matrix(e: &mut Emitter, matrix: &Value) -> Value {
     let axes = e.axes_of(matrix);
     let mut permutation: Vec<_> = (0..axes.batch as u64 + 2).collect();
     permutation.swap(axes.batch, axes.batch + 1);
@@ -1107,6 +1107,8 @@ enum Stack {
 
 fn lower_array(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     let [data, size, order] = args_exact(id, args)?;
+    let nested = matches!(e.type_of(data), Some(Type::Array { elem, shape })
+        if shape.len() == 1 && matches!(elem.as_ref(), Type::Array { .. }));
     let data = e.lower_node(data)?;
     let size = e.lower_node(size)?;
     let order = e.lower_node(order)?;
@@ -1128,22 +1130,37 @@ fn lower_array(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Em
         ));
     }
     let count = size.iter().try_fold(1_u64, |n, &d| n.checked_mul(d as u64));
-    if !matches!(&data.ty, MlirTy::Ranked(dims) if dims.as_slice() == [count] && count.is_some()) {
-        return Err(EmitError::at(
-            id,
-            "array data length must equal the product of its sizes",
-        ));
-    }
+    // Only the vector axis is reshaped. An element can itself be an array.
+    let input = e.cell_ty(&data);
+    let cell = match &input {
+        MlirTy::Ranked(dims)
+            if count.is_some() && dims.first() == Some(&count) && (dims.len() == 1 || nested) =>
+        {
+            &dims[1..]
+        }
+        _ => {
+            return Err(EmitError::at(
+                id,
+                "array data length must equal the product of its sizes",
+            ));
+        }
+    };
     let shape = order
         .iter()
         .map(|&axis| Some(size[axis as usize - 1] as u64))
+        .chain(cell.iter().copied())
         .collect();
-    let reshaped = e.reshape(&data, MlirTy::Ranked(shape));
-    let mut permutation = vec![0; order.len()];
+    let reshaped = e.reshape_cell(&data, MlirTy::Ranked(shape));
+    let batch = e.batch_rank(&data);
+    let mut permutation: Vec<u64> = (0..(batch + order.len() + cell.len()) as u64).collect();
     for (position, &axis) in order.iter().enumerate() {
-        permutation[axis as usize - 1] = position as u64;
+        permutation[batch + axis as usize - 1] = (batch + position) as u64;
     }
-    Ok(e.transpose(&reshaped, &permutation))
+    if permutation.iter().copied().eq(0..permutation.len() as u64) {
+        return Ok(reshaped);
+    }
+    let permuted = e.transpose(&reshaped, &permutation);
+    Ok(e.axes_view(&permuted, e.axes_of(&reshaped)))
 }
 
 /// Lower §07 "Array and table operations"'s `rowstack(vs)` / `colstack(vs)`,
