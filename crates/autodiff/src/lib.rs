@@ -589,9 +589,13 @@ fn reverse_values(
                 template.instantiate(emitter, step, bar)?
             };
             if math::complex_rule_name(step.op)
-                && tensor::real_shape(plan.module, step.args[slot]).is_some()
+                && tensor::real_axes(plan.module, step.args[slot]).is_some()
             {
-                contribution = graph::call(&mut emitter.module, BuiltinId::Real, &[contribution]);
+                contribution = if step.pointwise(plan.module) {
+                    tensor::broadcast(&mut emitter.module, BuiltinId::Real, &[contribution])
+                } else {
+                    graph::call(&mut emitter.module, BuiltinId::Real, &[contribution])
+                };
             }
             let contribution = if step.pointwise(plan.module) {
                 tensor::sum_to_shape(emitter, contribution, step.node, step.args[slot])?
@@ -741,8 +745,8 @@ fn forward_values(
                 let term = template.instantiate(emitter, step, tangent)?;
                 // A term of the output's shape already spans every output cell.
                 if step.pointwise(plan.module)
-                    && tensor::real_axes(plan.module, step.args[slot])
-                        != tensor::real_axes(plan.module, step.node)
+                    && tensor::tangent_axes(plan.module, step.args[slot])
+                        != tensor::tangent_axes(plan.module, step.node)
                     && !spans_output(emitter, term, plan.module, step.node)
                 {
                     tensor::expand_like(emitter, term, step.node)
@@ -761,8 +765,8 @@ fn spans_output(emitter: &mut Emitter, term: NodeId, module: &Module, output: No
     let (types, _) = flatppl_infer::infer_expression(&mut emitter.module, term, &[]);
     types
         .get(&term)
-        .and_then(tensor::real_axes_of)
-        .is_some_and(|shape| Some(shape) == tensor::real_axes(module, output))
+        .and_then(tensor::tangent_axes_of)
+        .is_some_and(|shape| Some(shape) == tensor::tangent_axes(module, output))
 }
 
 fn check_flatpdl(module: &Module, options: &LoweringOptions<'_>) -> Result<(), Error> {
@@ -1703,7 +1707,11 @@ fn bessel_range(module: &Module, node: NodeId, lower: f64, upper: f64) -> bool {
         Node::Lit(Scalar::Int(value)) => return (lower..=upper).contains(&(*value as f64)),
         _ => {}
     }
-    match module.valueset_of(node) {
+    let mut set = module.valueset_of(node);
+    while let Some(ValueSet::CartPow(elem, _)) = set {
+        set = Some(elem.as_ref());
+    }
+    match set {
         Some(ValueSet::Interval(lo, hi)) => lower <= *lo && *lo <= *hi && *hi <= upper,
         Some(ValueSet::UnitInterval) => lower <= 0.0 && 1.0 <= upper,
         _ => false,
@@ -2196,7 +2204,7 @@ impl<'a> Step<'a> {
 
     fn pointwise(&self, module: &Module) -> bool {
         !structural(self.op)
-            && tensor::real_axes(module, self.node).is_some_and(|shape| !shape.is_empty())
+            && tensor::tangent_axes(module, self.node).is_some_and(|shape| !shape.is_empty())
     }
 
     fn record_access(&self, module: &Module) -> Option<Vec<Symbol>> {
@@ -2300,18 +2308,41 @@ impl<'a> Step<'a> {
                         i64::from(self.operator == Some(BuiltinId::Get)),
                     )));
         if math::complex_rule_name(self.op) {
-            if math::scalar_arithmetic(module, self.node)
-                && self
-                    .args
-                    .iter()
-                    .all(|&arg| math::scalar_arithmetic(module, arg))
-            {
+            // Undotted array multiplication contracts axes. Only scalar
+            // scaling shares the pointwise rule with a dotted product.
+            let elementwise = self.broadcast
+                || matches!(
+                    self.op,
+                    "complex identity" | "complex add" | "complex sub" | "complex neg"
+                )
+                || (self.op == "complex mul"
+                    && self
+                        .args
+                        .iter()
+                        .any(|&a| math::scalar_arithmetic(module, a)))
+                || (self.op == "complex divide" && math::scalar_arithmetic(module, self.args[1]));
+            let arithmetic = |node| {
+                if elementwise {
+                    tensor::numeric_axes(module, node).is_some()
+                        || tensor::complex_axes(module, node).is_some()
+                } else {
+                    math::scalar_arithmetic(module, node)
+                }
+            };
+            if arithmetic(self.node) && self.args.iter().copied().all(arithmetic) {
                 return Ok(());
             }
             return Err(Error::new(
                 Some(self.node),
-                "complex pullbacks currently require scalar intermediates",
+                "complex pullbacks require scalar or broadcast arithmetic",
             ));
+        }
+        if matches!(self.op, "sum" | "mean")
+            && let [input] = *self.args
+            && tensor::complex_axes(module, input).is_some_and(|axes| !axes.is_empty())
+            && math::scalar_complex(module, self.node)
+        {
+            return Ok(());
         }
         // These rules preserve the primal axes or contract them at runtime.
         // Keep the fixed-shape gate for rules that build static selectors.

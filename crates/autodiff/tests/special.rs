@@ -208,3 +208,28 @@ outputs = real(sf.bessel_i_scaled(v, z))
         lower(&printed);
     }
 }
+
+#[test]
+fn complex_broadcasts_preserve_real_input_shapes_and_bounded_orders() {
+    for output in [
+        "sum(imag.(sf.bessel_i.(v, z)))",
+        "real(sum(sf.bessel_j.(v, z)))",
+        "sum(real.(sf.bessel_i_scaled.(v, z)))",
+        "sum(sf.log_bessel_k.(v, z))",
+        "real(mean(2.0 * complex.(v,z) + cis.(z)))",
+    ] {
+        let module = lower(&format!(
+            r#"
+sf = standard_module("special-functions", "0.1")
+v = elementof(interval(0.125, 4.0))
+z = elementof(cartpow(interval(0.125, 4.0), 2))
+inputs = (v, z)
+outputs = {output}
+"#
+        ));
+        for differentiate in [gradient, jvp, vjp] {
+            let result = differentiate(&module, &["v", "z"]).unwrap();
+            lower(&flatppl_syntax::print(&result));
+        }
+    }
+}
