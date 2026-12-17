@@ -443,6 +443,13 @@ impl<'m, 's> Inferencer<'m, 's> {
     /// sees it, and each call would substitute the body again. Fail the binding
     /// before the trace starts.
     fn refuse_recursive_callables(&mut self) {
+        // A lowered gradient can have many bindings sharing the same large
+        // expression. Only build the reference graph if there is a callable
+        // binding to check.
+        let callable = |rhs| matches!(self.module.node(rhs), Node::Call(c) if c.is_reification());
+        if !self.module.bindings().any(|(_, b)| callable(b.rhs)) {
+            return;
+        }
         let bindings: Vec<(BindingId, NodeId)> =
             self.module.bindings().map(|(id, b)| (id, b.rhs)).collect();
         let index: HashMap<BindingId, usize> = bindings
@@ -469,9 +476,8 @@ impl<'m, 's> Inferencer<'m, 's> {
                 self.module.for_each_child(id, |child| stack.push(child));
             }
         }
-        let callable = |i: usize| matches!(self.module.node(bindings[i].1), Node::Call(c) if c.is_reification());
         let mut reported = HashSet::new();
-        for start in (0..bindings.len()).filter(|&i| callable(i)) {
+        for start in (0..bindings.len()).filter(|&i| callable(bindings[i].1)) {
             // A path back to `start` through the reference graph.
             let mut parent = vec![usize::MAX; bindings.len()];
             let mut stack = edges[start].clone();

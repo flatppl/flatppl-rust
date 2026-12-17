@@ -36,13 +36,12 @@ impl Interpolation {
     }
 }
 
-/// One lane tensor's lanes, and where its rows and single factors sit.
+/// One lane tensor and the positions of its rows.
 struct Layout {
     lanes: Vec<Interpolation>,
     rows: usize,
     /// (first lane, width, rows) per class, rows in decreasing length.
     classes: Vec<(usize, usize, Vec<usize>)>,
-    singles_start: usize,
 }
 
 /// Module-local reuse keeps shared nuisances out of repeated tensor lanes.
@@ -55,15 +54,12 @@ pub(crate) struct Factors {
     lanes: BTreeMap<&'static str, Lanes>,
 }
 
-/// Rows are contiguous blocks of one width, padded with unit lanes, so each
-/// row is a slice and the reverse pass needs no scatter. Single factors follow
-/// the rows.
+/// Rows of each width form one contiguous block, padded with unit lanes.
 #[derive(Default)]
 struct Lanes {
-    /// Bindings of the lanes, the row products and the single factors.
-    names: Option<[String; 3]>,
+    /// Bindings of the lanes and the row products.
+    names: Option<[String; 2]>,
     rows: Vec<Vec<Interpolation>>,
-    singles: Vec<Interpolation>,
     index: BTreeMap<Vec<Key>, usize>,
 }
 
@@ -93,13 +89,10 @@ impl Lanes {
             }
             start = end;
         }
-        let singles_start = lanes.len();
-        lanes.extend(&self.singles);
         Layout {
             lanes,
             rows: self.rows.len(),
             classes,
-            singles_start,
         }
     }
 }
@@ -167,8 +160,8 @@ impl Factors {
     ///
     /// Per-channel vectors with gathered rows emit one gather per row, and the
     /// reverse pass one scatter per row, each its own GPU kernel. Here every run
-    /// owns a contiguous row of interpolated lanes, so rows are slices and the
-    /// whole model shares one interpolation and one `prod`. A unit lane is
+    /// owns a contiguous row of interpolated lanes. The model shares one
+    /// interpolation and each width class shares one `prod`. A unit lane is
     /// `normsys(1, 1, alpha) = 1` for every alpha, the identity of `prod`
     /// (§07), and a repeated factor repeats its lane. The product takes the
     /// place of the run's first batched factor, and the other factors keep
@@ -202,30 +195,20 @@ impl Factors {
 
     fn row(&mut self, b: &mut Builder, row: Vec<Interpolation>) -> NodeId {
         let lanes = self.lanes.entry(row[0].function).or_default();
-        let [_, products_name, singles_name] = lanes
+        let [_, products_name] = lanes
             .names
             .get_or_insert_with(|| {
-                ["lanes", "products", "singles"]
+                ["lanes", "products"]
                     .map(|part| b.alloc_name(&format!("normsys_{}_{part}", row[0].function)))
             })
             .clone();
         let key: Vec<_> = row.iter().map(|r| r.key()).collect();
-        let (source, index) = if let [single] = row[..] {
-            let next = lanes.singles.len();
-            let index = *lanes.index.entry(key).or_insert(next);
-            if index == next {
-                lanes.singles.push(single);
-            }
-            (singles_name, index)
-        } else {
-            let next = lanes.rows.len();
-            let index = *lanes.index.entry(key).or_insert(next);
-            if index == next {
-                lanes.rows.push(row);
-            }
-            (products_name, index)
-        };
-        let values = b.self_ref(&source);
+        let next = lanes.rows.len();
+        let index = *lanes.index.entry(key).or_insert(next);
+        if index == next {
+            lanes.rows.push(row);
+        }
+        let values = b.self_ref(&products_name);
         let index = b.lit_int(index as i64 + 1);
         b.call("get", &[values, index])
     }
@@ -244,7 +227,7 @@ impl Factors {
             .collect();
         let alphas = crate::alphas::gathered(b, "normsys", &params);
         for ((function, names, layout), alpha) in tensors.into_iter().zip(alphas) {
-            let [lanes_name, products_name, singles_name] = names;
+            let [lanes_name, products_name] = names;
             let [lo, hi] = [
                 |lane: &Interpolation| lane.lo,
                 |lane: &Interpolation| lane.hi,
@@ -271,23 +254,28 @@ impl Factors {
             b.bind_doc(
                 lanes_name,
                 factors,
-                &["Normalization factors, one padded row per modifier run, then single factors."],
+                &["Normalization factors, one padded row per modifier run."],
             );
             let mut places = vec![None; layout.rows];
             for (first, width, members) in layout.classes {
-                let rows: Vec<_> = (0..members.len())
-                    .map(|k| {
-                        let lanes = first + k * width;
-                        let indices: Vec<_> = (lanes + 1..=lanes + width)
-                            .map(|i| b.lit_int(i as i64))
-                            .collect();
-                        let indices = b.array(&indices);
-                        let values = b.self_ref(lanes_name);
-                        b.call("get", &[values, indices])
-                    })
-                    .collect();
-                let rows = b.array(&rows);
-                let rows = b.call("rowstack", &[rows]);
+                // One slice per class. Gathering each row separately would
+                // scatter into the entire lane vector once per row in reverse.
+                let values = b.self_ref(lanes_name);
+                let count = members.len() * width;
+                let block = if count == layout.lanes.len() {
+                    values
+                } else {
+                    let indices: Vec<_> = (first + 1..=first + count)
+                        .map(|i| b.lit_int(i as i64))
+                        .collect();
+                    let indices = b.array(&indices);
+                    b.call("get", &[values, indices])
+                };
+                let shape = [members.len(), width].map(|n| b.lit_int(n as i64));
+                let order = [1, 2].map(|i| b.lit_int(i));
+                let shape = b.array(&shape);
+                let order = b.array(&order);
+                let rows = b.call("array", &[block, shape, order]);
                 let products = b.row_products(rows);
                 let class = b.bind_unique_doc(
                     &format!("{products_name}_{width}"),
@@ -298,37 +286,21 @@ impl Factors {
                     places[member] = Some((class.clone(), k));
                 }
             }
-            if !places.is_empty() {
-                let products: Vec<_> = places
-                    .into_iter()
-                    .map(|place| {
-                        let (class, k) = place.expect("every row has a class");
-                        let values = b.self_ref(&class);
-                        let index = b.lit_int(k as i64 + 1);
-                        b.call("get", &[values, index])
-                    })
-                    .collect();
-                let products = b.array(&products);
-                b.bind_doc(
-                    products_name,
-                    products,
-                    &["Products of normalization factor rows, one per modifier run."],
-                );
-            }
-            if layout.singles_start < layout.lanes.len() {
-                let start = layout.singles_start;
-                let indices: Vec<_> = (start + 1..=layout.lanes.len())
-                    .map(|i| b.lit_int(i as i64))
-                    .collect();
-                let indices = b.array(&indices);
-                let values = b.self_ref(lanes_name);
-                let singles = b.call("get", &[values, indices]);
-                b.bind_doc(
-                    singles_name,
-                    singles,
-                    &["Normalization factors that no run multiplies with another."],
-                );
-            }
+            let products: Vec<_> = places
+                .into_iter()
+                .map(|place| {
+                    let (class, k) = place.expect("every row has a class");
+                    let values = b.self_ref(&class);
+                    let index = b.lit_int(k as i64 + 1);
+                    b.call("get", &[values, index])
+                })
+                .collect();
+            let products = b.array(&products);
+            b.bind_doc(
+                products_name,
+                products,
+                &["Products of normalization factor rows, one per modifier run."],
+            );
         }
     }
 }

@@ -755,15 +755,12 @@ pub fn bind_likelihood(b: &mut Builder, terms: &Terms) {
         .finish(b, terms.pyhf_helpers.as_deref());
     crate::histosys::finish(b, &terms.histosys_shifts);
     let mut all = Vec::new();
-    // Keep channel order: it determines the likelihood's input label order.
-    for rows in terms
-        .observation
-        .chunk_by(|_, _| terms.pyhf_helpers.is_some())
-    {
-        if rows.len() == 1 {
-            all.push(rows[0].likelihood);
-            continue;
-        }
+    // Both HS3 and pyhf use ContinuedPoisson. Batch the observations in
+    // channel order so the reverse pass visits shared systematics only once.
+    let rows = &terms.observation;
+    if let [row] = rows.as_slice() {
+        all.push(row.likelihood);
+    } else if !rows.is_empty() {
         let expected = b.call(
             "cat",
             &rows.iter().map(|row| row.expected).collect::<Vec<_>>(),

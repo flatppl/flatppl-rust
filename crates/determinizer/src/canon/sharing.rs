@@ -41,6 +41,7 @@ pub(super) fn share_broadcasts(m: &mut Module, lift_scopes: bool) -> bool {
     }
 
     let closed = lift_scopes.then(|| closed_numeric_candidates(m, &order));
+    let mut integral_free = HashSet::new();
     let mut mapped: Vec<Option<NodeId>> = vec![None; m.node_count()];
     let mut changed = false;
     for id in order {
@@ -56,7 +57,7 @@ pub(super) fn share_broadcasts(m: &mut Module, lift_scopes: bool) -> bool {
         };
         let rhs = if lift_scopes
             && is_numeric_broadcast(m, rhs)
-            && !contains_integral(m, rhs)
+            && !contains_integral(m, rhs, &mut integral_free)
             && let Some(lifted) = scoped::lift_broadcast(m, rhs)
         {
             changed = true;
@@ -72,7 +73,7 @@ pub(super) fn share_broadcasts(m: &mut Module, lift_scopes: bool) -> bool {
                 && is_numeric_broadcast(m, id)
                 && !crate::kernel::has_free_local(m, rhs)
                 && !has_free_axis(m, rhs)
-                && !contains_integral(m, rhs)
+                && !contains_integral(m, rhs, &mut integral_free)
             {
                 changed = true;
                 bind(m, rhs, "__broadcast")
@@ -219,17 +220,19 @@ fn has_free_axis(m: &Module, root: NodeId) -> bool {
     free[&root]
 }
 
-fn contains_integral(m: &Module, root: NodeId) -> bool {
+fn contains_integral(m: &Module, root: NodeId, integral_free: &mut HashSet<NodeId>) -> bool {
     let mut pending = vec![root];
-    let mut seen = HashSet::new();
     while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
+        if !integral_free.insert(id) {
             continue;
         }
         if let Node::Call(c) = m.node(id)
             && matches!(c.head, CallHead::Builtin(h)
                 if matches!(h, BuiltinId::LogIntegral | BuiltinId::MassIntegral | BuiltinId::IntegrationPoint))
         {
+            // Only a completed search proves every visited node integral-free.
+            // Discard the partial walk before testing the next broadcast.
+            integral_free.clear();
             return true;
         }
         if let Node::Ref(r) = m.node(id)
