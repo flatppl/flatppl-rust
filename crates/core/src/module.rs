@@ -814,9 +814,17 @@ impl Module {
     /// Reification boundaries can hold references outside the expression children.
     /// Include these sources and imported module aliases when pruning bindings.
     pub fn collect_referenced_names(&self, root: NodeId, out: &mut HashSet<Symbol>) {
+        self.collect_unvisited_names(root, out, &mut HashSet::new());
+    }
+
+    pub(crate) fn collect_unvisited_names(
+        &self,
+        root: NodeId,
+        out: &mut HashSet<Symbol>,
+        visited: &mut HashSet<NodeId>,
+    ) {
         use crate::node::Inputs;
         let mut pending = vec![root];
-        let mut visited = HashSet::new();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) {
                 continue;

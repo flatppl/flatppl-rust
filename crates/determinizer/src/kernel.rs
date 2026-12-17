@@ -398,7 +398,8 @@ fn substitute_dependencies(
     scopes: &mut Vec<Vec<(Symbol, NodeId)>>,
     memo: &mut HashMap<(NodeId, usize, bool), NodeId>,
 ) -> NodeId {
-    if scopes[scope].is_empty()
+    if !matches!(m.node(root), Node::Call(_) | Node::Ref(_))
+        || scopes[scope].is_empty()
         || (mode == Substitute::DeclaredDraws && crate::sample::is_rand_boundary(m, root))
     {
         return root;
@@ -437,17 +438,23 @@ fn substitute_dependencies(
         let absorbed = absorbed
             || matches!(m.node(root), Node::Call(c)
             if matches!(c.head, CallHead::Builtin(BuiltinId::Lawof | BuiltinId::Kernelof)));
-        let active: Vec<_> = scopes[scope]
-            .iter()
-            .copied()
-            .filter(|(name, _)| !shadows_name(m, root, *name))
-            .collect();
         let children = m.node(root).children();
-        let child_scope = if let Some(existing) = scopes.iter().position(|s| *s == active) {
-            existing
+        // Only a nested reification can shadow the boundary. Ordinary calls
+        // keep the same scope even when it contains hundreds of parameters.
+        let child_scope = if matches!(m.node(root), Node::Call(c) if c.is_reification()) {
+            let active: Vec<_> = scopes[scope]
+                .iter()
+                .copied()
+                .filter(|(name, _)| !shadows_name(m, root, *name))
+                .collect();
+            if let Some(existing) = scopes.iter().position(|s| *s == active) {
+                existing
+            } else {
+                scopes.push(active);
+                scopes.len() - 1
+            }
         } else {
-            scopes.push(active);
-            scopes.len() - 1
+            scope
         };
         let changed: Vec<_> = children
             .iter()

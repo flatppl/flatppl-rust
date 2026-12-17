@@ -472,10 +472,13 @@ pub fn retain_reachable(m: &mut Module, roots: &[Symbol]) {
         }
     }
     // Transitive closure: for each kept binding, mark every binding it references.
+    // Shared expression nodes contribute the same dependencies to the closure
+    // no matter which reachable binding first visits them.
+    let mut visited = HashSet::new();
     while let Some(bid) = work.pop() {
         let rhs = m.binding(bid).rhs;
         let mut names: HashSet<Symbol> = HashSet::new();
-        m.collect_referenced_names(rhs, &mut names);
+        m.collect_unvisited_names(rhs, &mut names, &mut visited);
         for name in names {
             if let Some(dep) = m.binding_by_name(name)
                 && keep.insert(dep)
