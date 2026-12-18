@@ -879,6 +879,53 @@ fn a_permutation_needs_the_reference_of_its_input() {
 }
 
 #[test]
+fn applications_and_images_require_a_proven_reference() {
+    for location in ["mu", "1.0-2.0*mu", "mu*mu", "exp(mu)"] {
+        let why = refusal(&format!(
+            "mu=elementof(reals)
+K=functionof(Dirac({location}),mu)
+lp=logdensityof(K(0.25),0.25)"
+        ));
+        assert!(
+            why.contains("no density exists") && why.contains("uncountably"),
+            "{why}"
+        );
+    }
+    for location in ["mu*mu+mu", "sin(mu)", "ifelse(mu>0.0,mu,0.0)"] {
+        let why = refusal(&format!(
+            "mu=elementof(reals)\nK=functionof(Dirac({location}),mu)\nlp=logdensityof(K(0.5),0.75)"
+        ));
+        assert!(
+            why.contains("unsupported reference") && why.contains("locations"),
+            "{why}"
+        );
+    }
+    for (n, scale, shift, lo, point) in [
+        (2, "9.1", "0.64", "3.9099999999999997", "[0.27,7.55]"),
+        (
+            5,
+            "14.38",
+            "1.6",
+            "1.276",
+            "[1.276,1.276,1.276,1.276,1.276]",
+        ),
+    ] {
+        let why = refusal(&format!(
+            "lp=logdensityof(superpose(pushfwd(x -> {scale} .* x .- {shift},Uniform(stdsimplex({n}))),Uniform(cartpow(interval({lo},20.0),{n}))),{point})"
+        ));
+        assert!(why.contains("disagree on the overlap"), "{why}");
+    }
+    let why = refusal(
+        "lp=logdensityof(locscale(iid(Normal(0.0,1.0),2),[0.0,0.0],rowstack([[1.0,2.0],[2.0,4.0]])),[1.0,2.0])",
+    );
+    assert!(why.contains("singular matrix"), "{why}");
+    let why = refusal(
+        "lp=logdensityof(superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(1.0+1.0,4.0),2))),[3.0,3.0])",
+    );
+    assert!(why.contains("unsupported reference"), "{why}");
+}
+
+#[test]
 fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     use std::{
         f64::consts::PI,
@@ -1093,6 +1140,65 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             );
         }
     }
+    // A product of points charges each marginal. A vector point only
+    // charges its full location. Check both cases on and off the line.
+    for (law, off) in [
+        ("joint(U,U)", 1.),
+        ("iid(U,2)", 1.),
+        ("Uniform(cartpow(unitinterval,2))", 1.),
+        ("Lebesgue(cartpow(unitinterval,2))", 1.),
+        ("MvNormal([0.0,0.0],eye(2))", phi(0.25) * phi(0.5)),
+    ] {
+        for p in ["joint(A,Dirac(0.75))", "Dirac.([0.25,0.75])"] {
+            score(&format!("superpose({p},{law}),[0.25,0.5]"), 0.);
+            score(&format!("superpose({law},{p}),[0.25,0.75]"), 1.);
+        }
+        score(
+            &format!("superpose(Dirac([0.25,0.75]),{law}),[0.25,0.5]"),
+            off,
+        );
+    }
+    for p in [
+        "joint(a=A,b=Dirac(0.75))",
+        "relabel(joint(A,Dirac(0.75)),[\"a\",\"b\"])",
+    ] {
+        score(
+            &format!("superpose({p},joint(b=U,a=U)),record(a=0.25,b=0.5)"),
+            0.,
+        );
+    }
+    score(
+        "superpose(Dirac([0.25,0.75]),joint(A,U),Uniform(cartpow(unitinterval,2))),[0.25,0.5]",
+        1.,
+    );
+    score(
+        "superpose(Dirac([0.9,0.9]),joint(A,Normal(0.0,1.0)),MvNormal([0.0,0.0],eye(2))),[0.25,0.5]",
+        phi(0.5),
+    );
+    score(
+        "superpose(Dirac([0.25,0.75]),joint(S,Dirac(0.75)),iid(U,2)),[0.25,0.75]",
+        2.,
+    );
+    score(
+        "superpose(D,truncate(Uniform(cartpow(unitinterval,2)),cartpow(interval(0.6,1.0),2))),[0.25,0.75]",
+        1.,
+    );
+    score(
+        "superpose(pushfwd(x -> 3.0 .* x,Uniform(stdsimplex(3))),Uniform(cartpow(interval(1.0,2.0),3))),[0.5,1.0,1.5]",
+        2. / 9.,
+    );
+    score("superpose(joint(Dirac(0.25),Dirac(0.5)),D),[0.25,0.75]", 1.);
+    score("superpose(Dirac(integer(1.0)),U),1.0", 1.);
+    score(
+        "locscale(locscale(D,[0.0,0.0],2.0),[0.0,0.0],rowstack([[0.0,1.0],[1.0,0.0]])),[0.5,1.5]",
+        0.5,
+    );
+    score("pushfwd(fn(log.(_)),D),log.([0.25,0.75])", 0.25);
+    score("pushfwd(fn(sqrt.(_)),D),sqrt.([0.25,0.75])", 1.);
+    score(
+        "pushfwd(fn(sqrt.(_)),Dirichlet([1.0,1.0,1.0])),sqrt.([0.2,0.3,0.5])",
+        8. * 0.06_f64.sqrt(),
+    );
     let mix = "superpose(weighted(0.5,Normal(0.0,1.0)),weighted(0.5,Dirac(1.2)))";
     for base in [
         mix.into(),
@@ -1102,6 +1208,51 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         for (y, w) in [("0.1+0.3*1.2", 0.5), ("0.46", phi(1.2) / 0.6)] {
             score(&format!("locscale({base},0.1,0.3),{y}"), w);
         }
+    }
+    for parts in [
+        "superpose(P,Q),H",
+        "superpose(P,H),Q",
+        "superpose(Q,H),P",
+        "P,Q,H",
+    ] {
+        add(
+            format!(
+                "{MIX}P=joint(a=A,b=U)\nQ=joint(a=U,b=A)\nH=relabel(pushfwd(x -> 5.0 .* x,Uniform(stdsimplex(2))),[\"a\",\"b\"])\ns=densityof(superpose({parts}),record(a=0.25,b=0.25))"
+            ),
+            0.,
+        );
+    }
+    for (location, x, w) in [
+        ("n+1", "1.0", 0.),
+        ("2*n", "1.0", 1.),
+        ("1-2*n", "1.0", 0.),
+        ("2*n", "0.0", 0.),
+        ("2*n", "4.0", 1.),
+    ] {
+        add(
+            format!(
+                "{MIX}n=elementof(integers)\nK=functionof(superpose(Dirac({location}),U),n)\ns=densityof(K(2),{x})"
+            ),
+            w,
+        );
+    }
+    for location in ["0.0*mu", "mu-mu", "ifelse(mu>0.0,0.0,1.0)"] {
+        add(
+            format!(
+                "mu=elementof(reals)\nK=functionof(Dirac({location}),mu)\ns=densityof(K(0.5),0.0)"
+            ),
+            1.,
+        );
+    }
+    for (x, w) in [("0.5", 1.), ("1.0", 0.), ("2.0", 1.)] {
+        add(
+            format!(
+                "{MIX}n=elementof(integers)
+K=functionof(superpose(Dirac(n),U),n)
+s=densityof(K(2),{x})"
+            ),
+            w,
+        );
     }
     for (flag, x) in [("true", "0.75"), ("false", "0.25")] {
         add(

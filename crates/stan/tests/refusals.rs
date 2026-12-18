@@ -1192,6 +1192,11 @@ fn a_mapped_simplex_still_needs_a_chart_volume() {
     let r = refuse_with(&target("cartpow(reals, 2)", dims), Some("lp"));
     assert_eq!(r.kind, RefusalKind::MixedReference, "{r}");
     assert!(r.reason.contains("different dimension"), "{r}");
+    let disjoint =
+        "normalize(superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(2.0,4.0),2))))";
+    let r = refuse_with(&target("cartpow(reals, 2)", disjoint), Some("lp"));
+    assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
+    assert!(r.reason.contains("different dimensions"), "{r}");
 }
 
 #[test]

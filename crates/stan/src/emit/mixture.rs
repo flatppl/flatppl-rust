@@ -767,6 +767,14 @@ impl<'m> Emitter<'m> {
         }
         if flatppl_infer::measure_chart(self.m, mix) == flatppl_infer::MeasureChart::MixedDimension
         {
+            if !flatppl_determinizer::references_conflict(self.m, mix) {
+                return Err(Refusal::new(
+                    RefusalKind::NotYetSupported,
+                    Some(mix),
+                    "superpose",
+                    "Stan emission does not support a mixture of charts of different dimensions",
+                ));
+            }
             return Err(Refusal::new(
                 RefusalKind::MixedReference,
                 Some(mix),

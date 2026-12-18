@@ -518,8 +518,7 @@ fn refuse_zero_scale_step(
             return Err(refuse(
                 *a,
                 m,
-                "elementwise affine forward map has a zero scale entry, which collapses the map \
-                 onto a hyperplane: it is not a bijection and has no density (§06 case 3) — refuse",
+                "unsupported elementwise affine inverse: zero scale entry",
             ));
         }
     }
@@ -640,8 +639,7 @@ fn derive_broadcast_affine(
         return Err(refuse(
             a,
             m,
-            "elementwise affine forward map has a zero scale entry, which collapses the map onto \
-             a hyperplane: it is not a bijection and has no density (§06 case 3) — refuse",
+            "unsupported elementwise affine inverse: zero scale entry",
         ));
     }
     let f_inv = lambda(m, |m, y| {
@@ -1387,26 +1385,50 @@ pub(crate) fn fixed_affine(m: &Module, f: NodeId) -> Option<(f64, f64)> {
         &|n| refs_placeholder(m, n, ph),
         &|n| crate::density::static_real(m, n).is_some(),
     )?;
+    affine_coefficients(m, &steps)
+}
+
+pub(crate) fn affine_coefficients(
+    m: &Module,
+    steps: &[flatppl_infer::AffineStep],
+) -> Option<(f64, f64)> {
     use crate::density::static_real;
     use flatppl_infer::AffineStep::*;
     let (mut a, mut b) = (1.0_f64, 0.0_f64);
+    // Only collapse steps whose coefficients stay exact. A rounded
+    // intercept can turn a positive overlap into a single point.
     for step in steps.iter().rev() {
         match *step {
-            Add(c) => b += static_real(m, c)?,
-            Sub(c) => b -= static_real(m, c)?,
-            RSub(c) => {
-                a = -a;
-                b = static_real(m, c)? - b;
-            }
-            Mul(c) => {
+            Add(c) | Sub(c) | RSub(c) => {
                 let x = static_real(m, c)?;
-                a *= x;
-                b *= x;
+                if matches!(step, RSub(_)) {
+                    a = -a;
+                    b = -b;
+                }
+                let y = if matches!(step, Sub(_)) { -x } else { x };
+                let z = b + y;
+                if z - b != y || z - y != b {
+                    return None;
+                }
+                b = z;
             }
-            Div(c) => {
+            Mul(c) | Div(c) => {
                 let x = static_real(m, c)?;
-                a /= x;
-                b /= x;
+                for v in [&mut a, &mut b] {
+                    if matches!(step, Div(_)) {
+                        let q = *v / x;
+                        if q.mul_add(x, -*v) != 0. {
+                            return None;
+                        }
+                        *v = q;
+                    } else {
+                        let p = *v * x;
+                        if v.mul_add(x, -p) != 0. {
+                            return None;
+                        }
+                        *v = p;
+                    }
+                }
             }
             Neg => {
                 a = -a;
@@ -2360,6 +2382,10 @@ fn invprobit_at(x: f64) -> f64 {
 /// `sqrt` as §06's literal-exponent `pow`: `sqrt(x) = pow(x, 1/2)`.
 const SQRT_EXPONENT: f64 = 0.5;
 
+pub(super) fn is_scalar_bijection(op: BuiltinId) -> bool {
+    unary_entry(op).is_some()
+}
+
 /// Look `name` up in the shared [`REGISTRY`]. The ONE lookup both `pushfwd`
 /// entry points use — [`bare_bijection`] for the bare-builtin spelling and
 /// [`classify`] for the lambda/chain spelling — so their coverage cannot drift.
@@ -2920,6 +2946,7 @@ fn derive_matrix_affine(
              refuse rather than mislower",
         ));
     }
+    check_literal_matrix(m, l)?;
     // f_inv(y) = linsolve(L, sub(y, mu)) — solve L x = y − mu.
     let f_inv = lambda(m, |m, y| {
         let diff = graph::call(m, BuiltinId::Sub, &[y, mu]);
@@ -2999,9 +3026,14 @@ fn permutation_invariant(m: &Module, base: NodeId) -> bool {
         return false;
     };
     match call.head {
-        CallHead::Builtin(BuiltinId::Normalize | BuiltinId::Truncate) => {
+        CallHead::Builtin(BuiltinId::Locscale)
+            if matches!(m.type_of(call.args[2]), Some(Type::Scalar(_))) =>
+        {
             permutation_invariant(m, call.args[0])
         }
+        CallHead::Builtin(
+            BuiltinId::Normalize | BuiltinId::Truncate | BuiltinId::Lawof | BuiltinId::Draw,
+        ) => permutation_invariant(m, call.args[0]),
         CallHead::Builtin(
             BuiltinId::Weighted | BuiltinId::Logweighted | BuiltinId::Bayesupdate | BuiltinId::Tilt,
         ) => permutation_invariant(m, call.args[1]),
@@ -3011,6 +3043,61 @@ fn permutation_invariant(m: &Module, base: NodeId) -> bool {
         ),
         _ => false,
     }
+}
+
+// A literal matrix needs a nonzero pivot in each column. Test the
+// matrix, since a zero entry alone says nothing about invertibility.
+fn check_literal_matrix(m: &Module, scale: NodeId) -> Result<(), RefuseError> {
+    let Some(c) = graph::expect_call(m, resolve_ref(m, scale).0, BuiltinId::Rowstack) else {
+        return Ok(());
+    };
+    let Some(rows) = c
+        .args
+        .first()
+        .and_then(|&v| graph::expect_call(m, resolve_ref(m, v).0, BuiltinId::Vector))
+    else {
+        return Ok(());
+    };
+    let n = rows.args.len();
+    let mut a = Vec::new();
+    for &arg in &rows.args {
+        let Some(row) = graph::expect_call(m, resolve_ref(m, arg).0, BuiltinId::Vector) else {
+            return Ok(());
+        };
+        let Some(values) = row
+            .args
+            .iter()
+            .map(|&v| signed_literal(m, v))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(());
+        };
+        if values.len() != n {
+            return Ok(());
+        }
+        a.push(values);
+    }
+    for i in 0..n {
+        let Some(p) = (i..n).max_by(|&j, &k| a[j][i].abs().total_cmp(&a[k][i].abs())) else {
+            break;
+        };
+        a.swap(p, i);
+        if a[i][i] == 0. || !a[i][i].is_finite() {
+            return Err(refuse(
+                scale,
+                m,
+                "unsupported affine inverse: singular matrix or unresolved pivot",
+            ));
+        }
+        let (top, rest) = a.split_at_mut(i + 1);
+        for row in rest {
+            let ratio = row[i] / top[i][i];
+            for j in i + 1..n {
+                row[j] -= ratio * top[i][j];
+            }
+        }
+    }
+    Ok(())
 }
 
 fn permutation(m: &Module, scale: NodeId, domain: &Type) -> bool {
@@ -3181,6 +3268,7 @@ pub(crate) fn derive_locscale(
             refuse_zero_scale_step(m, &steps)?;
             return Ok(uniform_affine_bijection(m, &steps, domain, deficit));
         }
+        check_literal_matrix(m, scale)?;
         // f_inv(y) = linsolve(scale, y − shift); logvol(_) = logabsdet(scale).
         let f_inv = lambda(m, |m, y| {
             let diff = graph::call(m, BuiltinId::Sub, &[y, shift]);
@@ -3426,6 +3514,7 @@ fn vector_elem_domain(domain: &Type) -> Type {
 fn elem_support(support: &ValueSet) -> ValueSet {
     match support {
         ValueSet::CartPow(elem, _) => (**elem).clone(),
+        ValueSet::StdSimplex(_) => ValueSet::UnitInterval,
         _ => ValueSet::Unknown,
     }
 }

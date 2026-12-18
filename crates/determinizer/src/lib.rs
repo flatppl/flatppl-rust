@@ -6,6 +6,7 @@ mod chain;
 mod conformance;
 mod crossmodule;
 mod density;
+pub use density::references_conflict;
 mod disintegrate;
 mod driver;
 mod extras;
