@@ -1820,7 +1820,7 @@ fn lower_measure_density_in_reference(
         // before lowering, unlike a named one, so type what it rebuilt.
         crate::kernel::annotate_rebuilt(m, app.body);
         refuse_boundary_named_query_point(m, v, &app.bound)?;
-        // Reference proof uses the actual named arguments; density lowering
+        // The reference keeps all kernel locations. Density lowering
         // still substitutes their boundaries after scoring, as before.
         let application_atoms = if atoms.is_empty() {
             match superposition_reference(m, measure_node, &mut Vec::new()) {
@@ -1890,6 +1890,16 @@ fn lower_measure_density_in_reference(
                 let (away, point) = continuous_reference_point(m, measure_node, v, atoms)?;
                 let density = lower_measure_density_at(m, measure_expr, point, origin)?;
                 return Ok(gate_density(m, away, density));
+            }
+            Some(SuperpositionReference::Mixed(own)) => {
+                let score = lower_measure_density_at(m, measure_expr, v, origin)?;
+                return Ok(convert_product_density(
+                    m,
+                    &SuperpositionReference::Mixed(own),
+                    &SuperpositionReference::Mixed(atoms.to_vec()),
+                    v,
+                    score,
+                ));
             }
             Some(SuperpositionReference::Atoms(_) | SuperpositionReference::Counting) => {}
             _ => {
@@ -1970,18 +1980,53 @@ fn lower_measure_density_in_reference(
         Some(BuiltinId::Functionof | BuiltinId::Kernelof) => {
             lower_reified_measure(m, measure_node, v, origin, atoms)
         }
-        // Refused combinators — refused here rather than mis-lowered.
-        // `likelihoodof` / `joint_likelihood` / `bayesupdate` are normally
-        // intercepted at the `logdensityof` entry (where the `bundle` needed to
-        // lower their likelihood term is in scope; `bayesupdate`'s arg2 and
-        // `likelihoodof`'s are θ, not a variate); reaching the measure dispatcher
-        // means they were entered as a bare measure — refuse (safety net) rather
-        // than emit `builtin_logdensityof(joint_likelihood, …)`. `restrict` is
-        // likewise normally intercepted BEFORE the density query, at the driver's
-        // `restrict` scan (desugared into `bayesupdate(likelihoodof(kernel, x),
-        // marginal)`, §06 "Measure restriction"); reaching here means the
-        // desugaring did not fire, so refuse rather than treat `restrict` as a
-        // primitive constructor via the fallthrough below.
+        // The driver resolves the likelihood against its module bundle on
+        // the next pass. The prior retains its locations inside a sum.
+        Some(BuiltinId::Bayesupdate) => {
+            let call = graph::expect_call(m, measure_node, BuiltinId::Bayesupdate).unwrap();
+            let [likelihood, prior] = *call.args else {
+                return Err(refuse_op(measure_node, m));
+            };
+            let term = lower_measure_density_in_reference(m, prior, v, origin, atoms)?;
+            let score = graph::call(m, BuiltinId::Logdensityof, &[likelihood, v]);
+            Ok(graph::call(m, BuiltinId::Add, &[term, score]))
+        }
+        Some(BuiltinId::Relabel) => {
+            let call = graph::expect_call(m, measure_node, BuiltinId::Relabel).unwrap();
+            let [base, labels] = *call.args else {
+                return Err(refuse_op(measure_node, m));
+            };
+            let labels = string_literal_vector(m, resolve_ref(m, labels).0)
+                .ok_or_else(|| refuse(measure_node, m, "relabel needs fixed field names"))?;
+            let (domain, _) = measure_domain_and_support(m, base);
+            let fields: Vec<_> = labels
+                .iter()
+                .map(|name| {
+                    let key = m.intern(name);
+                    flatppl_core::calling::project_field(m, v, key)
+                })
+                .collect();
+            let point = match domain {
+                Type::Array { .. } => graph::call(m, BuiltinId::Vector, &fields),
+                Type::Record(entries) if entries.len() == fields.len() => {
+                    let pairs: Vec<_> = entries
+                        .iter()
+                        .zip(fields)
+                        .map(|((name, _), x)| (*name, x))
+                        .collect();
+                    graph::build_record(m, &pairs)
+                }
+                Type::Scalar(_) if fields.len() == 1 => fields[0],
+                _ => {
+                    return Err(refuse(
+                        measure_node,
+                        m,
+                        "relabel needs one field per component",
+                    ));
+                }
+            };
+            lower_measure_density_in_reference(m, base, point, origin, atoms)
+        }
         // `locscale(m, shift, scale)` = `pushfwd(x -> scale * x + shift, m)`
         // (§06 line 369/402): the affine change-of-variables, reusing the same
         // scalar / matrix-affine synthesis as `pushfwd` (Task 5).
@@ -1990,8 +2035,7 @@ fn lower_measure_density_in_reference(
         Some(BuiltinId::Markovchain) => crate::chain::lower_markovchain(m, measure_node, v),
         Some(BuiltinId::Kscan) => crate::chain::lower_kscan(m, measure_node, v),
         Some(
-            BuiltinId::Bayesupdate
-            | BuiltinId::Disintegrate
+            BuiltinId::Disintegrate
             | BuiltinId::Restrict
             | BuiltinId::Likelihoodof
             | BuiltinId::JointLikelihood,
@@ -3279,7 +3323,83 @@ fn weight_function_body(
     Some((body, coordinate))
 }
 
-/// Add component densities only after expressing them against a common reference.
+// A simplex and a box with disjoint ranges of the coordinate sum do
+// not need a common dimension.
+fn disjoint_supports(m: &Module, measures: &[NodeId]) -> bool {
+    let [a, b] = measures else { return false };
+    let set = |n| m.valueset_of(resolve_ref(m, n).0);
+    match (set(*a), set(*b)) {
+        (Some(ValueSet::StdSimplex(_)), Some(ValueSet::CartPow(elem, Dim::Static(n))))
+        | (Some(ValueSet::CartPow(elem, Dim::Static(n))), Some(ValueSet::StdSimplex(_))) => {
+            matches!(elem.as_ref(),ValueSet::Interval(lo,hi) if *lo*f64::from(*n)>1.0 || *hi*f64::from(*n)<1.0)
+        }
+        _ => false,
+    }
+}
+
+// Restrict a term to the strata it charges. A zero factor suppresses the
+// whole density, even when the term is correlated across several fields.
+fn convert_product_density(
+    m: &mut Module,
+    from: &SuperpositionReference,
+    to: &SuperpositionReference,
+    v: NodeId,
+    mut term: NodeId,
+) -> NodeId {
+    use SuperpositionReference as R;
+    match (from, to) {
+        (R::Product(_) | R::Lebesgue, R::Product(target)) => {
+            for (i, (key, reference)) in target.iter().enumerate() {
+                let field = match key {
+                    Some(k) => flatppl_core::calling::project_field(m, v, *k),
+                    None => {
+                        let idx = m.alloc(Node::Lit(Scalar::Int(i as i64)));
+                        graph::call(m, BuiltinId::Get0, &[v, idx])
+                    }
+                };
+                let component = if let R::Product(source) = from {
+                    let j = key
+                        .and_then(|k| source.iter().position(|(name, _)| *name == Some(k)))
+                        .unwrap_or(i);
+                    &source[j].1
+                } else {
+                    from
+                };
+                term = convert_product_density(m, component, reference, field, term);
+            }
+        }
+        (R::Lebesgue, R::VectorAtoms(points)) => {
+            for point in points {
+                let mut same = m.alloc(Node::Lit(Scalar::Bool(true)));
+                for (i, &x) in point.iter().enumerate() {
+                    let idx = m.alloc(Node::Lit(Scalar::Int(i as i64)));
+                    let value = graph::call(m, BuiltinId::Get0, &[v, idx]);
+                    let literal = m.alloc(Node::Lit(Scalar::Real(x)));
+                    let delta = graph::call(m, BuiltinId::Sub, &[value, literal]);
+                    let zero = graph::call(m, BuiltinId::Iszero, &[delta]);
+                    same = graph::call(m, BuiltinId::Land, &[same, zero]);
+                }
+                let away = graph::call(m, BuiltinId::Lnot, &[same]);
+                term = gate_density(m, away, term);
+            }
+        }
+        (_, R::Mixed(atoms)) => {
+            for &location in atoms {
+                if !from.scalar_atoms().contains(&location) {
+                    let x = m.alloc(Node::Lit(Scalar::Real(location)));
+                    let delta = graph::call(m, BuiltinId::Sub, &[v, x]);
+                    let equal = graph::call(m, BuiltinId::Iszero, &[delta]);
+                    let away = graph::call(m, BuiltinId::Lnot, &[equal]);
+                    term = gate_density(m, away, term);
+                }
+            }
+        }
+        _ => {}
+    }
+    term
+}
+
+/// Express all summands against the common reference before adding densities.
 fn lower_superpose(
     m: &mut Module,
     node: NodeId,
@@ -3287,46 +3407,55 @@ fn lower_superpose(
     atoms: &[f64],
 ) -> Result<NodeId, RefuseError> {
     // Read the args list before any mutable borrow.
-    let inner_measures: Vec<NodeId> = {
-        let c = graph::expect_call(m, node, BuiltinId::Superpose)
-            .ok_or_else(|| refuse(node, m, "expected superpose"))?;
-        if c.args.len() < 2 {
-            return Err(refuse(node, m, "superpose needs at least 2 components"));
-        }
-        c.args.to_vec()
-    };
-    if flatppl_infer::measure_chart(m, node) == flatppl_infer::MeasureChart::MixedDimension {
+    let mut inner_measures = Vec::new();
+    collect_superposition_components(m, node, &mut inner_measures);
+    if inner_measures.len() < 2 {
+        return Err(refuse(node, m, "superpose needs at least 2 components"));
+    }
+    let references: Option<Vec<_>> = inner_measures
+        .iter()
+        .map(|&measure| superposition_reference(m, measure, &mut Vec::new()))
+        .collect();
+    let references = references.ok_or_else(|| refuse(
+        node, m, "no density exists without a fixed common reference; continuous components may mix only with proven fixed locations"
+    ))?;
+    let chart = flatppl_infer::measure_chart(m, node);
+    if chart == flatppl_infer::MeasureChart::NoReference {
+        return Err(refuse(
+            node,
+            m,
+            "unsupported reference: cannot prove agreement on the overlap",
+        ));
+    }
+    let common = SuperpositionReference::common(&references)
+        .ok_or_else(|| crate::invert::refuse_mixed_dimension(node, m))?;
+    if chart == flatppl_infer::MeasureChart::MixedDimension
+        && !matches!(common, SuperpositionReference::VectorAtoms(_))
+        && !disjoint_supports(m, &inner_measures)
+    {
         return Err(crate::invert::refuse_mixed_dimension(node, m));
     }
-
-    let own_atoms = if atoms.is_empty() {
-        let references: Option<Vec<_>> = inner_measures
-            .iter()
-            .map(|&measure| superposition_reference(m, measure, &mut Vec::new()))
-            .collect();
-        let common = references.and_then(|r| SuperpositionReference::common(&r))
-            .ok_or_else(|| refuse(node, m,
-                "superpose densities need a fixed common reference; continuous components may mix only with proven finite fixed scalar atoms"))?;
-        match common {
-            SuperpositionReference::Mixed(atoms) | SuperpositionReference::Atoms(atoms) => atoms,
-            _ => Vec::new(),
+    if matches!(
+        common,
+        SuperpositionReference::Product(_) | SuperpositionReference::VectorAtoms(_)
+    ) {
+        let mut terms = Vec::new();
+        for (&measure, source) in inner_measures.iter().zip(&references) {
+            let term = lower_measure_density(m, measure, v)?;
+            terms.push(convert_product_density(m, source, &common, v, term));
         }
-    } else {
-        Vec::new()
-    };
+        let vector = graph::call(m, BuiltinId::Vector, &terms);
+        return Ok(graph::call(m, BuiltinId::Logsumexp, &[vector]));
+    }
     let atoms = if atoms.is_empty() {
-        own_atoms.as_slice()
+        common.scalar_atoms()
     } else {
         atoms
     };
 
-    let mut components = Vec::new();
-    for &measure in &inner_measures {
-        collect_superposition_components(m, measure, &mut components);
-    }
     let mut atom_groups: Vec<CoincidentAtoms> = Vec::new();
     let mut other_measures = Vec::new();
-    for measure in components {
+    for &measure in &inner_measures {
         if let Some((atom, base, weight)) = fixed_atom_weight(m, measure) {
             if let Some(group) = atom_groups
                 .iter_mut()
@@ -3346,7 +3475,7 @@ fn lower_superpose(
     }
     let coalesced = atom_groups.iter().any(|group| group.components.len() > 1);
     if !coalesced {
-        // Preserve the original reduction tree when no atom masses combine.
+        // Keep the written order when no atom masses combine.
         other_measures = inner_measures;
         atom_groups.clear();
     }
@@ -3480,6 +3609,11 @@ enum SuperpositionReference {
     Counting,
     Atoms(Vec<f64>),
     Mixed(Vec<f64>),
+    // A reduced block within a product. Equal total dimensions do not
+    // imply that the same factors carry the coordinate volumes.
+    Coordinates(u64),
+    Product(Vec<(Option<Symbol>, Self)>),
+    VectorAtoms(Vec<Vec<f64>>),
 }
 
 fn continuous_reference_point(
@@ -3527,7 +3661,90 @@ fn marginal_in_reference(
 }
 
 impl SuperpositionReference {
+    fn scalar_atoms(&self) -> &[f64] {
+        match self {
+            Self::Atoms(v) | Self::Mixed(v) => v,
+            _ => &[],
+        }
+    }
+
+    fn whole_point(&self) -> Option<Vec<f64>> {
+        let Self::Product(parts) = self else {
+            return None;
+        };
+        parts
+            .iter()
+            .map(|(key, r)| match (key, r) {
+                (None, Self::Atoms(v)) if v.len() == 1 => Some(v[0]),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn common(references: &[Self]) -> Option<Self> {
+        if references.iter().any(|r| matches!(r, Self::Coordinates(_))) {
+            let first = references.first()?;
+            return references.iter().all(|r| r == first).then(|| first.clone());
+        }
+        if let Some(Self::Product(first)) =
+            references.iter().find(|r| matches!(r, Self::Product(_)))
+        {
+            if references
+                .iter()
+                .all(|r| matches!(r,Self::Product(parts) if parts.len()==first.len()))
+            {
+                let mut out = Vec::new();
+                for (i, (key, _)) in first.iter().enumerate() {
+                    let group: Option<Vec<_>> = references
+                        .iter()
+                        .map(|r| {
+                            let Self::Product(parts) = r else { return None };
+                            let position = if key.is_some() {
+                                parts.iter().position(|(name, _)| name == key)?
+                            } else {
+                                i
+                            };
+                            (parts[position].0 == *key).then(|| parts[position].1.clone())
+                        })
+                        .collect();
+                    out.push((*key, Self::common(&group?)?));
+                }
+                return Some(Self::Product(out));
+            }
+            if references
+                .iter()
+                .all(|r| matches!(r, Self::Lebesgue) || r.whole_point().is_some())
+            {
+                return Some(Self::VectorAtoms(
+                    references.iter().filter_map(Self::whole_point).collect(),
+                ));
+            }
+            if references
+                .iter()
+                .all(|r| matches!(r, Self::Product(_) | Self::Lebesgue))
+            {
+                let products: Vec<_> = references
+                    .iter()
+                    .filter(|r| matches!(r, Self::Product(_)))
+                    .cloned()
+                    .collect();
+                if products.len() != references.len() {
+                    return Self::common(&products);
+                }
+            }
+            return None;
+        }
+        if references.iter().any(|r| matches!(r, Self::VectorAtoms(_))) {
+            let mut points = Vec::new();
+            for r in references {
+                match r {
+                    Self::VectorAtoms(locations) => points.extend_from_slice(locations),
+                    Self::Lebesgue => {}
+                    _ => return None,
+                }
+            }
+            return Some(Self::VectorAtoms(points));
+        }
         let continuous = references
             .iter()
             .any(|r| matches!(r, Self::Lebesgue | Self::Mixed(_)));
@@ -3555,6 +3772,21 @@ impl SuperpositionReference {
     }
 }
 
+fn factor_reference(
+    m: &mut Module,
+    node: NodeId,
+    path: &mut Vec<NodeId>,
+) -> Option<SuperpositionReference> {
+    let reference = superposition_reference(m, node, path)?;
+    if matches!(reference, SuperpositionReference::Lebesgue)
+        && let flatppl_infer::MeasureChart::Deficit(d) = flatppl_infer::measure_chart(m, node)
+        && d > 0
+    {
+        return Some(SuperpositionReference::Coordinates(d));
+    }
+    Some(reference)
+}
+
 /// Follow output measures only. A Dirac among a Normal's parameters does not
 /// make that Normal atomic, while a real-valued Dirac is never Lebesgue density.
 fn superposition_reference(
@@ -3578,17 +3810,12 @@ fn superposition_reference(
         if let Some(body) = crate::kernel::resolve_closed_reification(m, node) {
             return superposition_reference(m, body, path);
         }
-        if let Some(app) =
-            crate::kernel::reduce_kernel_application_bound(m, node, crate::kernel::Substitute::All)
-        {
-            let body = crate::kernel::substitute_admitted(
-                m,
-                app.body,
-                &app.bound,
-                crate::kernel::Substitute::All,
-                false,
-            );
-            return superposition_reference(m, body, path);
+        if let Some(app) = crate::kernel::reduce_kernel_application_bound(
+            m,
+            node,
+            crate::kernel::Substitute::LocalOnly,
+        ) {
+            return superposition_reference(m, app.body, path);
         }
         let Node::Call(call) = m.node(node).clone() else {
             return None;
@@ -3611,6 +3838,22 @@ fn superposition_reference(
                     == Some(Reference::Counting)
                 {
                     Some(SuperpositionReference::Counting)
+                } else if let Some(vector) =
+                    graph::expect_call(m, resolve_ref(m, value).0, BuiltinId::Vector)
+                {
+                    let values: Option<Vec<_>> =
+                        vector.args.iter().map(|&x| static_real(m, x)).collect();
+                    Some(SuperpositionReference::VectorAtoms(vec![values?]))
+                } else if let Some(choice) =
+                    graph::expect_call(m, resolve_ref(m, value).0, BuiltinId::Ifelse)
+                {
+                    let yes = static_real(m, *choice.args.get(1)?)?;
+                    let no = static_real(m, *choice.args.get(2)?)?;
+                    let locations = match m.node(*choice.args.first()?) {
+                        Node::Lit(Scalar::Bool(b)) => vec![if *b { yes } else { no }],
+                        _ => vec![yes, no],
+                    };
+                    Some(SuperpositionReference::Atoms(locations))
                 } else {
                     None
                 }
@@ -3629,21 +3872,83 @@ fn superposition_reference(
                 (reference_measure(&domain) == Some(Reference::Counting))
                     .then_some(SuperpositionReference::Counting)
             }
-            Some(BuiltinId::Weighted | BuiltinId::Logweighted | BuiltinId::Tilt) => {
-                superposition_reference(m, *call.args.get(1)?, path)
-            }
+            Some(
+                BuiltinId::Weighted
+                | BuiltinId::Logweighted
+                | BuiltinId::Tilt
+                | BuiltinId::Bayesupdate,
+            ) => superposition_reference(m, *call.args.get(1)?, path),
             Some(
                 BuiltinId::Normalize | BuiltinId::Truncate | BuiltinId::Lawof | BuiltinId::Draw,
             ) => superposition_reference(m, *call.args.first()?, path),
-            Some(BuiltinId::Pushfwd | BuiltinId::Locscale | BuiltinId::Iid) => {
-                let base = *call.args.get(usize::from(op == Some(BuiltinId::Pushfwd)))?;
-                match superposition_reference(m, base, path)? {
-                    SuperpositionReference::Lebesgue => Some(SuperpositionReference::Lebesgue),
-                    SuperpositionReference::Counting => Some(SuperpositionReference::Counting),
-                    // The image atom locations or product reference need their
-                    // own proof; forwarding the input points would be wrong.
-                    _ => None,
+            Some(BuiltinId::Iid) => {
+                let base = factor_reference(m, *call.args.first()?, path)?;
+                match base {
+                    SuperpositionReference::Lebesgue | SuperpositionReference::Counting => {
+                        Some(base)
+                    }
+                    _ => Some(SuperpositionReference::Product(vec![
+                        (None, base);
+                        iid_static_size(
+                            m, node
+                        )?
+                    ])),
                 }
+            }
+            Some(BuiltinId::Relabel) => {
+                let labels = string_literal_vector(m, resolve_ref(m, *call.args.get(1)?).0)?;
+                let base = superposition_reference(m, *call.args.first()?, path)?;
+                let mut factors = match base {
+                    SuperpositionReference::Product(parts) if parts.len() == labels.len() => parts,
+                    SuperpositionReference::Lebesgue
+                        if flatppl_infer::measure_chart(m, node)
+                            == flatppl_infer::MeasureChart::Deficit(0) =>
+                    {
+                        vec![(None, base); labels.len()]
+                    }
+                    _ => return Some(base),
+                };
+                for ((name, _), label) in factors.iter_mut().zip(labels) {
+                    *name = Some(m.intern(&label));
+                }
+                Some(SuperpositionReference::Product(factors))
+            }
+            Some(BuiltinId::Pushfwd | BuiltinId::Locscale) => {
+                let base = *call.args.get(usize::from(op == Some(BuiltinId::Pushfwd)))?;
+                if op == Some(BuiltinId::Pushfwd)
+                    && let Some(projection) = recognize_get_projection(m, call.args[0])
+                    && let Some(parts) = flatppl_infer::projection::retained(m, base, &projection)
+                {
+                    let factors: Option<Vec<_>> = parts
+                        .into_iter()
+                        .map(|(key, law)| Some((key, factor_reference(m, law, path)?)))
+                        .collect();
+                    return Some(SuperpositionReference::Product(factors?));
+                }
+                let mut reference = superposition_reference(m, base, path)?;
+                match &mut reference {
+                    SuperpositionReference::Lebesgue | SuperpositionReference::Counting => {}
+                    SuperpositionReference::Atoms(points)
+                    | SuperpositionReference::Mixed(points) => {
+                        if op == Some(BuiltinId::Pushfwd) {
+                            let [f, _] = *call.args else { return None };
+                            crate::invert::map_locations(m, f, points)?;
+                        } else {
+                            let [_, shift, scale] = *call.args else {
+                                return None;
+                            };
+                            let (shift, scale) = (static_real(m, shift)?, static_real(m, scale)?);
+                            for x in points {
+                                *x = scale * *x + shift;
+                                if !x.is_finite() {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+                Some(reference)
             }
             Some(BuiltinId::Superpose) => {
                 let references: Option<Vec<_>> = call
@@ -3653,27 +3958,17 @@ fn superposition_reference(
                     .collect();
                 SuperpositionReference::common(&references?)
             }
-            // A product measure has the product of its factors' references. Only
-            // factors on one common reference give a reference this enum names.
-            Some(BuiltinId::Joint) => {
+            Some(BuiltinId::Joint | BuiltinId::Record) => {
                 let factors = call
                     .args
                     .iter()
-                    .copied()
-                    .chain(call.named.iter().map(|a| a.value));
-                let mut common = None;
-                for factor in factors.collect::<Vec<_>>() {
-                    let reference = superposition_reference(m, factor, path)?;
-                    if !matches!(
-                        reference,
-                        SuperpositionReference::Lebesgue | SuperpositionReference::Counting
-                    ) || common.as_ref().is_some_and(|c| *c != reference)
-                    {
-                        return None;
-                    }
-                    common = Some(reference);
+                    .map(|&a| (None, a))
+                    .chain(call.named.iter().map(|a| (Some(a.name), a.value)));
+                let mut parts = Vec::new();
+                for (key, factor) in factors {
+                    parts.push((key, factor_reference(m, factor, path)?));
                 }
-                common
+                Some(SuperpositionReference::Product(parts))
             }
             // A constructor broadcast is the product of its cells' laws, which share
             // the constructor's reference. A Dirac cell has no density on it.
@@ -5152,6 +5447,181 @@ fn support_witness_point(m: &mut Module, measure: NodeId, v: NodeId) -> Option<N
     }
 }
 
+// Invert a fieldwise map before scoring the original joint law. Dependencies
+// between fields belong to the joint score, not to the diagonal Jacobian.
+fn record_image(
+    m: &mut Module,
+    base: NodeId,
+    forward: NodeId,
+    v: NodeId,
+    origin: VariateOrigin,
+) -> Result<Option<NodeId>, RefuseError> {
+    let Some(map) = crate::kernel::resolve_reified(m, forward) else {
+        return Ok(None);
+    };
+    let [(_, input)] = *map.inputs.as_slice() else {
+        return Ok(None);
+    };
+    let Some(out) = graph::expect_call(m, map.body, BuiltinId::Record).cloned() else {
+        return Ok(None);
+    };
+    let (Type::Record(fields), support) = measure_domain_and_support(m, base) else {
+        return Ok(None);
+    };
+    if fields.len() != out.named.len() {
+        return Ok(None);
+    }
+    let mut original = Vec::new();
+    let mut volumes = Vec::new();
+    for (name, domain) in &fields {
+        let Some(expr) = lookup_field(m, &out.named, *name) else {
+            return Ok(None);
+        };
+        let val = flatppl_core::calling::project_field(m, v, *name);
+        let (label, ph, point) = broadcast::placeholder(m, domain.clone());
+        let body = crate::driver::map_tree(m, expr, &mut |m, id| {
+            let [r, k] = *graph::expect_call(m, id, BuiltinId::Get)?.args else {
+                return None;
+            };
+            (is_ref_to(m, r, input)
+                && matches!(m.node(k),Node::Lit(Scalar::Str(s)) if s.as_ref()==m.resolve(*name)))
+            .then_some(point)
+        });
+        if references_ref(m, body, input) {
+            return Ok(None);
+        }
+        if body == point {
+            original.push((*name, val));
+            continue;
+        }
+        if reference_measure(domain) != Some(Reference::Lebesgue) {
+            return Ok(None);
+        }
+        let set = match &support {
+            ValueSet::RecordSet(parts) => parts.iter().find(|(k, _)| k == name).map(|p| &p.1),
+            _ => None,
+        }
+        .unwrap_or(&ValueSet::Unknown);
+        let field_map = crate::invert::wrap_functionof(m, label, ph.name, body);
+        let carrier = if fields.len() == 1 {
+            crate::invert::carrier(m, base, set)
+        } else {
+            match set.chart_deficit() {
+                Some(0) if *set != ValueSet::Unknown => crate::invert::Carrier::Full,
+                Some(deficit) if deficit > 0 => crate::invert::Carrier::Chart { deficit },
+                _ => return Ok(None),
+            }
+        };
+        if !matches!(
+            carrier,
+            crate::invert::Carrier::Full | crate::invert::Carrier::Chart { .. }
+        ) {
+            return Ok(None);
+        }
+        let Some(bij) = crate::invert::derive_bijection(m, field_map, domain, set, carrier)? else {
+            return Ok(None);
+        };
+        let inv = apply_change_of_variables(m, field_map, bij.f_inv, val, &[], "f_inv")?;
+        m.set_type(inv, domain.clone());
+        original.push((*name, inv));
+        volumes.push(apply_change_of_variables(
+            m,
+            field_map,
+            bij.logvol,
+            val,
+            &[],
+            "logvol",
+        )?);
+    }
+    let preimage = graph::build_record(m, &original);
+    m.set_type(preimage, Type::Record(fields));
+    let mut score = lower_measure_density_at(m, base, preimage, origin)?;
+    for vol in volumes {
+        score = crate::volume::subtract(m, score, vol)
+    }
+    Ok(Some(score))
+}
+
+// Test the forward images exactly. Inverting an image can miss its atom
+// by one rounding step. At a hit, score the atom and charge no volume.
+fn mixed_preimage(
+    m: &mut Module,
+    base: NodeId,
+    v: NodeId,
+    mut point: NodeId,
+    domain: &Type,
+    mut image: impl FnMut(&mut Module, NodeId) -> Result<NodeId, RefuseError>,
+) -> Result<(NodeId, Option<NodeId>), RefuseError> {
+    if flatppl_infer::measure_chart(m, base) != flatppl_infer::MeasureChart::PointMassMix
+        || reference_measure(domain) != Some(Reference::Lebesgue)
+    {
+        return Ok((point, None));
+    }
+    let Some(SuperpositionReference::Mixed(atoms) | SuperpositionReference::Atoms(atoms)) =
+        superposition_reference(m, base, &mut Vec::new())
+    else {
+        return Err(crate::invert::refuse_point_mass_mix(base, m));
+    };
+    let mut at = None;
+    for location in atoms {
+        let c = m.alloc(Node::Lit(Scalar::Real(location)));
+        let back = image(m, c)?;
+        let hit = lattice_test(m, v, back, domain);
+        point = graph::call(m, BuiltinId::Ifelse, &[hit, c, point]);
+        at = Some(match at {
+            None => hit,
+            Some(previous) => graph::call(m, BuiltinId::Lor, &[previous, hit]),
+        });
+    }
+    Ok((point, at))
+}
+
+// A neighbouring value can round to the same inverse as an atom. Decide
+// which part of the sum contributes by comparing in the image instead.
+fn image_score(
+    m: &mut Module,
+    base: NodeId,
+    point: NodeId,
+    origin: VariateOrigin,
+    hit: Option<NodeId>,
+) -> Result<NodeId, RefuseError> {
+    let Some(hit) = hit else {
+        return lower_measure_density_at(m, base, point, origin);
+    };
+    let resolved = resolve_ref_chain(m, base).0;
+    if builtin_op(m, resolved) != Some(BuiltinId::Superpose) {
+        return lower_measure_density_at(m, base, point, origin);
+    }
+    let mut parts = Vec::new();
+    collect_superposition_components(m, resolved, &mut parts);
+    let mut terms = Vec::new();
+    let away = graph::call(m, BuiltinId::Lnot, &[hit]);
+    for part in parts {
+        let term = match superposition_reference(m, part, &mut Vec::new()) {
+            Some(SuperpositionReference::Lebesgue) => {
+                let witness = support_witness_point(m, part, point);
+                let safe = gate_point(m, away, point, witness);
+                let density = lower_measure_density_at(m, part, safe, origin)?;
+                gate_density(m, away, density)
+            }
+            Some(SuperpositionReference::Atoms(_)) => {
+                let density = lower_measure_density_at(m, part, point, origin)?;
+                gate_density(m, hit, density)
+            }
+            _ => return lower_measure_density_at(m, base, point, origin),
+        };
+        terms.push(term)
+    }
+    let terms = graph::call(m, BuiltinId::Vector, &terms);
+    Ok(graph::call(m, BuiltinId::Logsumexp, &[terms]))
+}
+
+fn image_volume(m: &mut Module, at: Option<NodeId>, volume: NodeId) -> NodeId {
+    let Some(at) = at else { return volume };
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    graph::call(m, BuiltinId::Ifelse, &[at, zero, volume])
+}
+
 /// `logdensityof(pushfwd(bij, M), v)` = `logdensityof(M, f_inv(v)) - logvol(f_inv(v))`
 /// where `bij = bijection(f, f_inv, logvol)`, over a base with a LEBESGUE
 /// reference. Over a discrete (counting-reference) base the volume term is
@@ -5285,6 +5755,13 @@ fn lower_pushfwd(
     // depend on which spelling supplied the inverse.
     let (domain, support) = measure_domain_and_support(m, m_inner);
 
+    if matches!(domain, Type::Record(_))
+        && parameter.is_empty()
+        && let Some(score) = record_image(m, m_inner, bij_resolved, v, origin)?
+    {
+        return Ok(score);
+    }
+
     // `forward` is the map itself, kept beside the change of variables for the image
     // gate ([`crate::invert::forward_image`]) — arg 0 of an explicit `bijection`, else
     // the whole forward argument.
@@ -5328,9 +5805,6 @@ fn lower_pushfwd(
                     crate::invert::Carrier::PointMass if point_mass_atom(m, m_inner).is_none() => {
                         return Err(refuse_unwritten_point_mass(node, m));
                     }
-                    crate::invert::Carrier::PointMassMix => {
-                        return Err(crate::invert::refuse_point_mass_mix(bij_resolved, m));
-                    }
                     _ => {}
                 }
             }
@@ -5349,6 +5823,9 @@ fn lower_pushfwd(
     // preimage = f_inv(v)
     let preimage = apply_change_of_variables(m, bij_resolved, f_inv_node, v, &parameter, "f_inv")?;
     // Applying f_inv rebuilt the point without a type, and a multi-axis base reads it.
+    let (preimage, hit) = mixed_preimage(m, m_inner, v, preimage, &domain, |m, c| {
+        apply_change_of_variables(m, bij_resolved, forward, c, &parameter, "f")
+    })?;
     crate::kernel::annotate_rebuilt(m, preimage);
     // The inverse has the base variate's shape, even off the integer lattice;
     // retain real leaves so an off-support point is not coerced to an integer.
@@ -5358,7 +5835,7 @@ fn lower_pushfwd(
         m.set_type(preimage, shape);
     }
     // inner_density = logdensityof(M, preimage)
-    let inner_density = lower_measure_density_at(m, m_inner, preimage, origin)?;
+    let inner_density = image_score(m, m_inner, preimage, origin, hit)?;
     // Decided AFTER the base has lowered, so a base that refuses for its own
     // reason reports that reason rather than this one.
     let reference = reference_measure(&domain).ok_or_else(|| refuse_unproven_reference(node, m))?;
@@ -5394,6 +5871,7 @@ fn lower_pushfwd(
             } else {
                 apply_change_of_variables(m, bij_resolved, logvol_node, at, &parameter, "logvol")?
             };
+            let logvol_val = image_volume(m, hit, logvol_val);
             (crate::volume::subtract(m, inner_density, logvol_val), None)
         }
     };
@@ -5776,13 +6254,28 @@ fn lower_locscale(
             0
         }
         crate::invert::Carrier::PointMass => return Err(refuse_unwritten_point_mass(node, m)),
-        crate::invert::Carrier::PointMassMix
-            if reference_measure(&domain) != Some(Reference::Lebesgue) =>
-        {
-            0
-        }
         crate::invert::Carrier::PointMassMix => {
-            return Err(crate::invert::refuse_point_mass_mix(node, m));
+            if matches!(domain, Type::Array { .. })
+                && reference_measure(&domain) == Some(Reference::Lebesgue)
+            {
+                let factor = if scalar_value(m, scale) {
+                    scale
+                } else {
+                    crate::invert::identity_scale(m, scale, &domain)
+                        .ok_or_else(|| crate::invert::refuse_point_mass_mix(node, m))?
+                };
+                let components = independent_product_components(m, m_inner)?;
+                let mut terms = Vec::new();
+                for (i, base) in components.into_iter().enumerate() {
+                    let index = m.alloc(Node::Lit(Scalar::Int(i as i64)));
+                    let offset = graph::call(m, BuiltinId::Get0, &[shift, index]);
+                    let cell = graph::call(m, BuiltinId::Get0, &[v, index]);
+                    let law = graph::call(m, BuiltinId::Locscale, &[base, offset, factor]);
+                    terms.push(lower_locscale(m, law, cell, VariateOrigin::Other)?);
+                }
+                return Ok(fold_add(m, &terms));
+            }
+            0
         }
         crate::invert::Carrier::MixedDimension => {
             return Err(crate::invert::refuse_mixed_dimension(node, m));
@@ -5797,7 +6290,11 @@ fn lower_locscale(
     // applications go through the same reduce-or-refuse check as [`lower_pushfwd`]'s
     // tail — this shares that tail's shape, so it shares its residual-`%call` risk.
     let preimage = apply_change_of_variables(m, node, bij.f_inv, v, &[], "f_inv")?;
-    let inner_density = lower_measure_density_at(m, m_inner, preimage, origin)?;
+    let (preimage, hit) = mixed_preimage(m, m_inner, v, preimage, &domain, |m, c| {
+        let scaled = graph::call(m, BuiltinId::Mul, &[scale, c]);
+        Ok(graph::call(m, BuiltinId::Add, &[scaled, shift]))
+    })?;
+    let inner_density = image_score(m, m_inner, preimage, origin, hit)?;
     let reference = reference_measure(&domain).ok_or_else(|| refuse_unproven_reference(node, m))?;
     match (reference, point_mass_atom(m, m_inner)) {
         // A point mass: no volume element, the base scored at its atom and the
@@ -5832,185 +6329,15 @@ fn lower_locscale(
             // variate either way — `log|scale|` / `logabsdet(L)` ignore the argument —
             // so the emission is unchanged by which point it reads.
             let logvol_val = apply_change_of_variables(m, node, bij.logvol, v, &[], "logvol")?;
+            let logvol_val = image_volume(m, hit, logvol_val);
             Ok(crate::volume::subtract(m, inner_density, logvol_val))
         }
     }
 }
 
-/// Which components a §06 case-2 projection selects.
-enum Selector {
-    /// Field names, in selection order — a FIELD-KEYED product's components.
-    Names(Vec<Box<str>>),
-    /// Component positions, in selection order, as WRITTEN — an INDEX-KEYED
-    /// product's slots. `one_based` records which `get` spelling supplied them
-    /// (`get` is 1-based, `get0` 0-based, §07 `get0`), so the lowering can refuse
-    /// an out-of-range index by the user's own convention instead of wrapping it.
-    Indices { raw: Vec<i64>, one_based: bool },
-    /// A selector form this arm does not lower, carrying the name of the form for
-    /// the refusal. Classified rather than left unrecognised so a projection is
-    /// never reported as an unrecognised forward map — a reader would go looking
-    /// for a `bijection` annotation, which no projection can have.
-    Unsupported(&'static str),
-}
-
-/// A recognised **pure structural projection** forward function (§06 case 2).
-struct GetProjection {
-    sel: Selector,
-    /// `true` for a SUBSET selector `get(_, [a, b])` — §06 case 2's pattern; the
-    /// projected variate keeps the product's shape over the selected components.
-    /// `false` for single-element access `get(_, a)`, whose projected variate is
-    /// the component's own — recognised only so the lowering can refuse it by
-    /// name rather than let it fall through to the bijection diagnostic.
-    subset: bool,
-}
-
-/// Recognise a pure structural-projection forward function `fn(get(_, sel))` — a
-/// one-input `functionof` lambda whose body is exactly `get(<the input
-/// placeholder>, sel)` or `get0(<placeholder>, sel)` (§06 case 2).
-///
-/// The projection must be PURE: the `get`'s first argument is the bare input
-/// placeholder (no wrapping transform). A `get` that also transforms is NOT this
-/// pattern (`None`) — the caller then treats the forward as a bijection candidate.
-///
-/// A pure `get` on the placeholder is ALWAYS a projection, never a bijection, so
-/// every selector form is recognised: one it cannot classify comes back as
-/// [`Selector::Unsupported`] for the lowering to refuse BY NAME, rather than as
-/// `None`, which would reach the bijection-synthesis diagnostic and send a reader
-/// after an annotation a projection can never carry.
-///
-/// Field names are returned as owned strings (not interned `Symbol`s) so this
-/// stays an immutable read; the caller matches them against the product's
-/// component names by resolving each component symbol to its string.
-fn recognize_get_projection(m: &Module, f: NodeId) -> Option<GetProjection> {
-    // f = functionof with exactly one %local placeholder input.
-    let Node::Call(c) = m.node(f) else {
-        return None;
-    };
-    let CallHead::Builtin(sym) = c.head else {
-        return None;
-    };
-    if sym != BuiltinId::Functionof || c.args.len() != 1 {
-        return None;
-    }
-    let Some(Inputs::Spec(entries)) = &c.inputs else {
-        return None;
-    };
-    if entries.len() != 1 || entries[0].1.ns != RefNs::Local {
-        return None;
-    }
-    let ph = entries[0].1.name;
-
-    // body = get(<ph>, sel…) / get0(<ph>, sel…) — a pure selection.
-    let (get, one_based) = match graph::expect_call(m, c.args[0], BuiltinId::Get) {
-        Some(g) => (g, true),
-        None => (graph::expect_call(m, c.args[0], BuiltinId::Get0)?, false),
-    };
-    if get.args.is_empty() {
-        return None;
-    }
-    // First arg is EXACTLY the input placeholder (no transform).
-    if !matches!(m.node(get.args[0]), Node::Ref(Ref { ns: RefNs::Local, name }) if *name == ph) {
-        return None;
-    }
-    // A pure `get` on the placeholder: from here every exit is a projection.
-    let unsupported = |what: &'static str| {
-        Some(GetProjection {
-            sel: Selector::Unsupported(what),
-            subset: true,
-        })
-    };
-    if !get.named.is_empty() {
-        return unsupported("a keyword selector argument");
-    }
-    if get.args.len() > 2 {
-        // §07 spells a multi-axis subset `get(A, [1, 3, 4], 2)`. A product measure's
-        // components live on ONE axis, so a second selector axis has no component
-        // meaning here.
-        return unsupported("a multi-axis selector (more than one selector argument)");
-    }
-    if get.args.len() < 2 {
-        return unsupported("no selector argument");
-    }
-    let sel = get.args[1];
-    // Subset selector: a non-empty `vector` of string literals (fields) or of
-    // integer literals (component slots).
-    if let Some(names) = string_literal_vector(m, sel) {
-        return Some(GetProjection {
-            sel: Selector::Names(names),
-            subset: true,
-        });
-    }
-    if let Some(raw) = int_literal_vector(m, sel) {
-        return Some(GetProjection {
-            sel: Selector::Indices { raw, one_based },
-            subset: true,
-        });
-    }
-    // Single-element access: a bare string or integer literal.
-    match m.node(sel) {
-        Node::Lit(Scalar::Str(s)) => Some(GetProjection {
-            sel: Selector::Names(vec![s.clone()]),
-            subset: false,
-        }),
-        Node::Lit(Scalar::Int(i)) => Some(GetProjection {
-            sel: Selector::Indices {
-                raw: vec![*i],
-                one_based,
-            },
-            subset: false,
-        }),
-        // The `all` / `only` axis keywords (§07 `get`) parse to a `%const`.
-        Node::Const(_) => match m.const_ref(sel) {
-            Some(ConstRef::Builtin(BuiltinId::All)) => unsupported("the `all` axis keyword"),
-            Some(ConstRef::Builtin(BuiltinId::Only)) => unsupported("the `only` axis keyword"),
-            _ => unsupported("a non-literal selector"),
-        },
-        // A `vector(...)` that is neither all-strings nor all-integers (mixed
-        // int/string entries, or a computed entry).
-        _ if graph::expect_call(m, sel, BuiltinId::Vector).is_some() => {
-            unsupported("a selector vector that is not all field names or all integer indices")
-        }
-        _ => unsupported("a non-literal selector"),
-    }
-}
-
-/// Read a `vector(1, 3, …)` node as owned INTEGER literals, in order, or `None` if
-/// it is not a non-empty positional vector of integer literals. The index-keyed
-/// counterpart of [`string_literal_vector`].
-fn int_literal_vector(m: &Module, node: NodeId) -> Option<Vec<i64>> {
-    let vec = graph::expect_call(m, node, BuiltinId::Vector)?;
-    if !vec.named.is_empty() || vec.args.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(vec.args.len());
-    for &a in vec.args.iter() {
-        let Node::Lit(Scalar::Int(i)) = m.node(a) else {
-            return None; // a non-integer entry is not an index list
-        };
-        out.push(*i);
-    }
-    Some(out)
-}
-
-/// Read a `vector("a", "b", …)` node as owned STRING-literal strings, in order,
-/// or `None` if it is not a non-empty positional vector of string literals. Shared
-/// by [`recognize_get_projection`] (the projected FIELD names) and the
-/// `relabel(_, [labels])` arm of [`lower_projection_pushfwd`] (the component
-/// LABELS) — both read the identical `[ "a", "b", … ]` surface form.
-fn string_literal_vector(m: &Module, node: NodeId) -> Option<Vec<Box<str>>> {
-    let vec = graph::expect_call(m, node, BuiltinId::Vector)?;
-    if !vec.named.is_empty() || vec.args.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(vec.args.len());
-    for &a in vec.args.iter() {
-        let Node::Lit(Scalar::Str(s)) = m.node(a) else {
-            return None; // a non-string entry is not a field/label list
-        };
-        out.push(s.clone());
-    }
-    Some(out)
-}
+use flatppl_infer::projection::{
+    GetProjection, Selector, recognize_get_projection, string_literal_vector,
+};
 
 /// Lower `pushfwd(fn(get(_, [fields])), M)` — the §06 case-2 structural
 /// projection — as the closed-form MARGINAL over the SELECTED components of an
@@ -6063,6 +6390,35 @@ fn lower_projection_pushfwd(
             "§06 case 2 projection needs the SUBSET selector `pushfwd(fn(get(_, [k, …])), M)`; \
              `get(_, k)` projects onto one component, changing the variate kind",
         ));
+    }
+    let base = resolve_ref(m, m_inner_expr).0;
+    if let Some(normalized) = graph::expect_call(m, base, BuiltinId::Normalize)
+        && let Some(&inner) = normalized.args.first()
+        && matches!(
+            m.type_of(resolve_ref(m, inner).0),
+            Some(Type::Measure {
+                mass: Mass::Normalized,
+                ..
+            })
+        )
+    {
+        return lower_projection_pushfwd(m, inner, proj, v);
+    }
+    if let Some(map) = graph::expect_call(m, base, BuiltinId::Pushfwd)
+        && let [f, source] = *map.args
+        && let Some(inner) = recognize_get_projection(m, f)
+        && inner.subset
+        && let Selector::Indices { raw, one_based } = &inner.sel
+        && let Selector::Indices {
+            raw: outer,
+            one_based: outer_one,
+        } = &proj.sel
+        && let Some(n) = iid_static_size(m, resolve_ref(m, source).0)
+    {
+        let indices = normalize_selected_indices(m, base, raw, *one_based, n)?;
+        let kept = normalize_selected_indices(m, base, outer, *outer_one, indices.len())?;
+        let composed: Vec<_> = kept.iter().map(|&i| indices[i] as i64).collect();
+        return lower_index_projection(m, source, &composed, false, v);
     }
     match &proj.sel {
         Selector::Names(fields) => lower_named_projection(m, m_inner_expr, fields, v),
@@ -6345,8 +6701,8 @@ fn lower_index_projection(
                          record keyed by field name — project it by name, `get(_, [\"a\", …])`",
                     ));
                 }
-                if c.args.len() < 2 {
-                    return Err(refuse(m_inner, m, "joint needs at least 2 components"));
+                if c.args.is_empty() {
+                    return Err(refuse(m_inner, m, "joint needs at least one component"));
                 }
                 c.args.to_vec()
             };
@@ -6841,11 +7197,11 @@ fn independent_product_components(m: &Module, inner: NodeId) -> Result<Vec<NodeI
                      directly rather than relabeling — refuse rather than mislower",
                 ));
             }
-            if c.args.len() < 2 {
+            if c.args.is_empty() {
                 return Err(refuse(
                     inner_resolved,
                     m,
-                    "joint needs at least 2 components",
+                    "joint needs at least one component",
                 ));
             }
             Ok(c.args.to_vec())
@@ -8820,8 +9176,8 @@ fn lower_joint(
     }
 
     let inner = positional;
-    if inner.len() < 2 {
-        return Err(refuse(node, m, "joint needs at least 2 components"));
+    if inner.is_empty() {
+        return Err(refuse(node, m, "joint needs at least one component"));
     }
     let record_fields: Option<Vec<Vec<Symbol>>> = inner
         .iter()

@@ -1097,9 +1097,7 @@ fn a_bare_name_over_a_vector_law_is_an_inference_error_and_its_written_form_not_
 }
 
 #[test]
-fn a_map_of_a_lower_dimensional_law_has_no_stan_form_but_a_uniform_scale() {
-    // §03/§06 fix the image's reference measure only for a uniform scale and
-    // shift of a stdsimplex or zerosum support; the rest has no density.
+fn a_map_of_a_lower_dimensional_law_needs_a_chart_volume() {
     let source = |map: &str, base: &str, v: &str| {
         posterior(
             &format!("mu ~ Normal(0, 1)\nv ~ pushfwd({map}, {base})\ny ~ Normal(mu, 1)"),
@@ -1118,12 +1116,7 @@ fn a_map_of_a_lower_dimensional_law_has_no_stan_form_but_a_uniform_scale() {
         ("fn(2.0 * _)", "LKJCholesky(2, 2.0)", lkj),
     ] {
         let r = refuse(&source(map, base, v));
-        assert_eq!(
-            r.kind,
-            RefusalKind::NonBijectivePushfwd,
-            "{map} {base}: {r}"
-        );
-        assert!(r.reason.contains("lower-dimensional support"), "{r}");
+        assert_eq!(r.kind, RefusalKind::NotYetSupported, "{map} {base}: {r}");
     }
     for map in [
         "fn(2.0 .* _ .+ 1.0)",
@@ -1148,8 +1141,7 @@ fn a_map_of_a_lower_dimensional_law_has_no_stan_form_but_a_uniform_scale() {
         "pushfwd(fn(exp.(_)), logweighted(fn(-0.5 * sum(_ .^ 2)), Lebesgue(zerosum(3))))",
     ] {
         let r = refuse_with(&target(m), Some("lp"));
-        assert_eq!(r.kind, RefusalKind::NonBijectivePushfwd, "{m}: {r}");
-        assert!(r.reason.contains("lower-dimensional support"), "{r}");
+        assert_eq!(r.kind, RefusalKind::NotYetSupported, "{m}: {r}");
     }
     let r = refuse_with(
         &target("pushfwd(fn(2.0 .* _), Lebesgue(zerosum(3)))"),
@@ -1163,33 +1155,22 @@ fn a_map_of_a_lower_dimensional_law_has_no_stan_form_but_a_uniform_scale() {
              lp = logdensityof(M, y)\ninputs = (y)\noutputs = (lp)\n"
         )
     };
-    for (source, never) in [
-        (
-            nested("pushfwd(fn(broadcast(fn(exp.(_)), _)), iid(Dirichlet([2.0, 3.0, 4.0]), 2))"),
-            true,
-        ),
-        (
-            nested("pushfwd(fn(2.0 .* _), iid(Dirichlet([2.0, 3.0, 4.0]), 2))"),
-            false,
-        ),
-        (
-            target("pushfwd(fn(exp.(_)), D)").replace("y =", "D = Dirichlet([2.0, 3.0, 4.0])\ny ="),
-            true,
+    for source in [
+        nested("pushfwd(fn(broadcast(fn(exp.(_)), _)), iid(Dirichlet([2.0, 3.0, 4.0]), 2))"),
+        nested("pushfwd(fn(2.0 .* _), iid(Dirichlet([2.0, 3.0, 4.0]), 2))"),
+        target("pushfwd(fn(exp.(_)), D)").replace(
+            "y =",
+            "D = Dirichlet([2.0, 3.0, 4.0])
+y =",
         ),
     ] {
         let r = refuse_with(&source, Some("lp"));
-        if never {
-            assert_eq!(r.kind, RefusalKind::NonBijectivePushfwd, "{source}: {r}");
-        } else {
-            assert_eq!(r.kind, RefusalKind::NotYetSupported, "{source}: {r}");
-        }
+        assert_eq!(r.kind, RefusalKind::NotYetSupported, "{source}: {r}");
     }
 }
 
 #[test]
-fn a_map_of_a_mapped_simplex_law_keeps_the_determinizer_class() {
-    // A bijection keeps the dimension of its support, and the uniform affine set
-    // is the determinizer's (`flatppl_infer::uniform_affine_steps`).
+fn a_mapped_simplex_still_needs_a_chart_volume() {
     let target = |y: &str, m: &str| {
         format!(
             "D = Dirichlet([2.0, 3.0, 4.0])\ny = elementof({y})\nM = {m}\n\
@@ -1197,23 +1178,14 @@ fn a_map_of_a_mapped_simplex_law_keeps_the_determinizer_class() {
         )
     };
     let v3 = "cartpow(reals, 3)";
-    for (m, kind) in [
-        (
-            "pushfwd(fn(3.0 .* _), pushfwd(fn(2.0 .* _), D))",
-            RefusalKind::NotYetSupported,
-        ),
-        ("pushfwd(fn(_ ./ 2.0), D)", RefusalKind::NotYetSupported),
-        (
-            "pushfwd(fn(exp.(_)), pushfwd(fn(2.0 .* _), D))",
-            RefusalKind::NonBijectivePushfwd,
-        ),
-        (
-            "pushfwd(fn(exp.(_)), pushfwd(neg, D))",
-            RefusalKind::NonBijectivePushfwd,
-        ),
+    for m in [
+        "pushfwd(fn(3.0 .* _), pushfwd(fn(2.0 .* _), D))",
+        "pushfwd(fn(_ ./ 2.0), D)",
+        "pushfwd(fn(exp.(_)), pushfwd(fn(2.0 .* _), D))",
+        "pushfwd(fn(exp.(_)), pushfwd(neg, D))",
     ] {
         let r = refuse_with(&target(v3, m), Some("lp"));
-        assert_eq!(r.kind, kind, "{m}: {r}");
+        assert_eq!(r.kind, RefusalKind::NotYetSupported, "{m}: {r}");
     }
     let dims =
         "superpose(weighted(0.5, iid(Normal(0.0, 1.0), 2)), weighted(0.5, Dirichlet([1.0, 1.0])))";

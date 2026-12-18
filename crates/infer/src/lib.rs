@@ -30,6 +30,7 @@ pub mod constructors;
 pub mod extras;
 mod modules;
 mod ops;
+pub mod projection;
 mod rule;
 mod trace;
 
@@ -86,8 +87,7 @@ pub enum MeasureChart {
     Deficit(u64),
     /// A point mass (`Dirac`).
     PointMass,
-    /// A lower-dimensional support with no reference measure in §03 (the
-    /// correlation sets of `LKJ` and `LKJCholesky`).
+    /// The reference or its coordinate count could not be established.
     NoReference,
     /// A `superpose` whose components have reference measures of different
     /// dimension.
@@ -101,7 +101,7 @@ pub enum MeasureChart {
 /// bindings and through `normalize`, `truncate`, `weighted` and `logweighted`,
 /// which keep the support. Elsewhere the inferred value set decides.
 pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
-    use flatppl_core::{CallHead, Node, RefNs};
+    use flatppl_core::{CallHead, Dim, Node, RefNs, Scalar};
     let own = || match module.valueset_of(node).map(|s| s.chart_deficit()) {
         Some(Some(d)) => MeasureChart::Deficit(d),
         Some(None) => MeasureChart::NoReference,
@@ -136,8 +136,42 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
     let inner = |i: usize| call.args.get(i).map(|&a| measure_chart(module, a));
     let point =
         |c: &MeasureChart| matches!(c, MeasureChart::PointMass | MeasureChart::PointMassMix);
+    let product = |factors: Vec<NodeId>| {
+        let mut deficit = 0_u64;
+        for factor in factors {
+            match measure_chart(module, factor) {
+                MeasureChart::PointMass | MeasureChart::PointMassMix => {
+                    return MeasureChart::PointMassMix;
+                }
+                MeasureChart::Deficit(d) => {
+                    let Some(total) = deficit.checked_add(d) else {
+                        return MeasureChart::NoReference;
+                    };
+                    deficit = total;
+                }
+                other => return other,
+            }
+        }
+        MeasureChart::Deficit(deficit)
+    };
     let walked = match head {
-        "LKJ" | "LKJCholesky" => Some(MeasureChart::NoReference),
+        "LKJ" | "LKJCholesky" => {
+            let n = call.args.first().copied().or_else(|| {
+                call.named
+                    .iter()
+                    .find(|a| module.resolve(a.name) == "n")
+                    .map(|a| a.value)
+            });
+            let n = n.and_then(|id| {
+                match module.node(flatppl_core::graph::resolve_ref(module, id).0) {
+                    Node::Lit(Scalar::Int(n)) => u32::try_from(*n).ok().map(u64::from),
+                    _ => None,
+                }
+            });
+            Some(n.map_or(MeasureChart::NoReference, |n| {
+                MeasureChart::Deficit(n * (n + 1) / 2)
+            }))
+        }
         // A symmetric matrix has n(n+1)/2 free entries. Knowing the scale's
         // shape must not enable an affine Jacobian over all n² cells.
         "Wishart" | "InverseWishart" => {
@@ -153,19 +187,48 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
             }
         }
         "Dirac" => Some(MeasureChart::PointMass),
-        "pushfwd" | "weighted" | "logweighted" | "bayesupdate" => inner(1),
+        "pushfwd" => {
+            if let Some(proj) = call
+                .args
+                .first()
+                .and_then(|&f| projection::recognize_get_projection(module, f))
+            {
+                return call
+                    .args
+                    .get(1)
+                    .and_then(|&base| projection::retained(module, base, &proj))
+                    .map_or(MeasureChart::NoReference, |parts| {
+                        product(parts.into_iter().map(|(_, x)| x).collect())
+                    });
+            }
+            inner(1)
+        }
+        "weighted" | "logweighted" | "bayesupdate" => inner(1),
         "locscale" | "normalize" | "truncate" | "relabel" => inner(0),
         // The tilted measure lives on its base measure `B` (§06 `tilt(M, B)`).
         "tilt" => inner(1),
-        // A product of point masses is a point mass; any other product keeps its
-        // value set's deficit (`cartpow` of a simplex counts each factor).
-        "iid" => inner(0).filter(point),
-        // The law of a draw is the measure of its `~` binding when that measure has
-        // no stochastic ancestor; with one, `lawof` marginalises it and keeps its
-        // value set. A record, tuple or array of draws holds a point mass when a
-        // draw's own measure does, whatever its ancestors (`x ~ Dirac(mu)` beside
-        // `mu` is a point mass in `x` given `mu`), read as `joint` is. The law of
-        // any other expression keeps its value set.
+        "iid" => match inner(0) {
+            Some(MeasureChart::Deficit(d)) if d > 0 => {
+                let copies = match module.type_of(node) {
+                    Some(Type::Measure { domain, .. }) => match domain.as_ref() {
+                        Type::Array { shape, .. } => {
+                            shape.iter().try_fold(1u64, |acc, n| match n {
+                                Dim::Static(n) => acc.checked_mul(u64::from(*n)),
+                                Dim::Dynamic => None,
+                            })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                Some(
+                    copies
+                        .and_then(|k| d.checked_mul(k))
+                        .map_or(MeasureChart::NoReference, MeasureChart::Deficit),
+                )
+            }
+            other => other,
+        },
         "lawof" => call.args.first().and_then(|&a| {
             if let Some(law) = drawn_law(module, a) {
                 if module.phase_of(law) == Some(flatppl_core::Phase::Stochastic) {
@@ -191,16 +254,13 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
                 .any(|c| point(&c))
                 .then_some(MeasureChart::PointMassMix)
         }),
-        // A product with a point-mass part holds a point mass beside its other
-        // parts; any other product keeps its value set's deficit.
-        "joint" => call
-            .args
-            .iter()
-            .copied()
-            .chain(call.named.iter().map(|a| a.value))
-            .map(|a| measure_chart(module, a))
-            .any(|c| point(&c))
-            .then_some(MeasureChart::PointMassMix),
+        "joint" => Some(product(
+            call.args
+                .iter()
+                .copied()
+                .chain(call.named.iter().map(|a| a.value))
+                .collect(),
+        )),
         "superpose" => {
             let parts: Vec<MeasureChart> = call
                 .args
@@ -265,7 +325,7 @@ fn drawn_law(module: &Module, node: NodeId) -> Option<NodeId> {
 /// reification, through bindings. `None` where it does not resolve to one.
 fn applied_body(module: &Module, mut callee: NodeId) -> Option<NodeId> {
     use flatppl_core::{Node, RefNs};
-    for _ in 0..64 {
+    for _ in 0..=module.binding_count() {
         match module.node(callee) {
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
                 callee = module.binding(module.binding_by_name(r.name)?).rhs;

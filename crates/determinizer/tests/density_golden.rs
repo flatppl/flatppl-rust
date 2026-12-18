@@ -523,22 +523,23 @@ lp = logdensityof(mix, [0.5, 0.2])";
     );
 }
 
-// A joint of a Lebesgue and a counting factor has a mixed product reference.
-// Two such components could share it, but no reference here names it, so the
-// superposition refuses rather than add densities against unproven references.
+// A common product reference may have both continuous and discrete factors.
 #[test]
-fn a_superposition_of_mixed_reference_joints_refuses() {
+fn matching_mixed_products_share_their_reference() {
     let src = "\
 mix = superpose(weighted(0.3, joint(Exponential(1.0), Poisson(2.0))), \
 weighted(0.7, joint(Exponential(3.0), Poisson(4.0))))
 lp = logdensityof(mix, [0.5, 2])";
-    let mut m = flatppl_syntax::parse(src).unwrap();
-    let _ = flatppl_infer::infer(&mut m);
-    let err = determinize(&m).expect_err("a mixed product reference must refuse");
-    assert!(
-        err.reason.contains("fixed common reference"),
-        "expected the common-reference refusal, got: {}",
-        err.reason
+    let text = flatppl_syntax::print(&determinize_src(src));
+    assert_eq!(
+        text.matches("builtin_logdensityof(Exponential").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("builtin_logdensityof(Poisson").count(),
+        2,
+        "{text}"
     );
 }
 

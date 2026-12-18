@@ -11196,6 +11196,14 @@ fn distribution_domain(
     let Sig::Distribution { .. } = sig else {
         return None;
     };
+    // Uniform has the variate type of its support, including arrays and records.
+    if support_is_structural(sig) {
+        let node = lebesgue_counting_support_node(inf, args, named);
+        let domain = set_element_type(inf, node);
+        if !matches!(domain, Type::Deferred | Type::Any) {
+            return Some(domain);
+        }
+    }
     if matches!(op, BuiltinId::Dist(DistId::LKJ | DistId::LKJCholesky)) {
         let n = named_or_positional_node(inf.module, named, args, "n", 0);
         return Some(lkj_matrix_domain(inf, n));
@@ -12165,7 +12173,8 @@ fn distribution_support(
     // Currently only Uniform; the static catalogue approximation (Unknown) is
     // not used here — the concrete arg-dependent value is what inference needs.
     if support_is_structural(sig) {
-        return set_expr_valueset(inf, args.first().map(|a| a.0));
+        let node = lebesgue_counting_support_node(inf, args, named);
+        return set_expr_valueset(inf, node);
     }
     // All other distributions: lower via the catalogue to get the support ValueSet.
     // A `BinCounts` support reads its edges by position, so bind keywords first.
