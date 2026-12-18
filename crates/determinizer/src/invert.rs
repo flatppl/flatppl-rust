@@ -292,7 +292,13 @@ pub(crate) fn derive_bijection(
     let (f_resolved, _) = resolve_ref(m, f);
     match carrier {
         Carrier::Unreferenced => return Err(refuse_lower_dimensional(f, m)),
-        Carrier::MixedDimension => return Err(refuse_mixed_dimension(f, m)),
+        Carrier::MixedDimension => {
+            return Err(refuse(
+                f,
+                m,
+                "unsupported map of different chart dimensions",
+            ));
+        }
         // A point mass derives as a full-dimensional base; the density takes no
         // volume element or refuses (`crate::density::lower_pushfwd`).
         Carrier::Full | Carrier::PointMass | Carrier::PointMassMix | Carrier::Chart { .. } => {}
@@ -1367,6 +1373,82 @@ fn elementwise_operator(m: &mut Module, f: NodeId) -> Option<NodeId> {
         Recognized::Lambda { body, ph, .. } => elementwise_cell(m, body, ph),
         Recognized::Unrecognized => None,
     }
+}
+
+pub(crate) fn fixed_affine(m: &Module, f: NodeId) -> Option<(f64, f64)> {
+    let Recognized::Lambda { body, ph } = recognise(m, resolve_ref(m, f).0) else {
+        return None;
+    };
+    let steps = flatppl_infer::uniform_affine_steps(
+        m,
+        body,
+        &|n| resolve_ref(m, n).0,
+        &|n| is_placeholder_ref(m, n, ph),
+        &|n| refs_placeholder(m, n, ph),
+        &|n| crate::density::static_real(m, n).is_some(),
+    )?;
+    use crate::density::static_real;
+    use flatppl_infer::AffineStep::*;
+    let (mut a, mut b) = (1.0_f64, 0.0_f64);
+    for step in steps.iter().rev() {
+        match *step {
+            Add(c) => b += static_real(m, c)?,
+            Sub(c) => b -= static_real(m, c)?,
+            RSub(c) => {
+                a = -a;
+                b = static_real(m, c)? - b;
+            }
+            Mul(c) => {
+                let x = static_real(m, c)?;
+                a *= x;
+                b *= x;
+            }
+            Div(c) => {
+                let x = static_real(m, c)?;
+                a /= x;
+                b /= x;
+            }
+            Neg => {
+                a = -a;
+                b = -b;
+            }
+        }
+    }
+    (a.is_finite() && a != 0. && b.is_finite()).then_some((a, b))
+}
+
+/// Scalar action of a separable map, shared by product scores and support tests.
+pub(crate) fn component_map(m: &mut Module, f: NodeId) -> Option<NodeId> {
+    let f = resolve_ref(m, f).0;
+    if let Recognized::Lambda { body, ph } = recognise(m, f)
+        && let Some(steps) = flatppl_infer::uniform_affine_steps(
+            m,
+            body,
+            &|n| resolve_ref(m, n).0,
+            &|n| is_placeholder_ref(m, n, ph),
+            &|n| refs_placeholder(m, n, ph),
+            &|n| {
+                matches!(m.node(resolve_ref(m, n).0), Node::Lit(_))
+                    || matches!(m.type_of(n), Some(Type::Scalar(_)))
+            },
+        )
+    {
+        use flatppl_infer::AffineStep::*;
+        return Some(lambda(m, |m, mut x| {
+            for step in steps.iter().rev() {
+                x = match *step {
+                    Neg => graph::call(m, BuiltinId::Neg, &[x]),
+                    Add(b) => graph::call(m, BuiltinId::Add, &[x, b]),
+                    Sub(b) => graph::call(m, BuiltinId::Sub, &[x, b]),
+                    RSub(b) => graph::call(m, BuiltinId::Sub, &[b, x]),
+                    Mul(b) => graph::call(m, BuiltinId::Mul, &[x, b]),
+                    Div(b) => graph::call(m, BuiltinId::Divide, &[x, b]),
+                };
+            }
+            x
+        }));
+    }
+    elementwise_operator(m, f)
 }
 
 /// The STATIC length of a vector `domain`, or `None` for a dynamic one.
@@ -2581,8 +2663,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
         _ => Err(refuse(
             cur,
             m,
-            "forward op is a recognised builtin with no analytic inverse — refuse rather \
-             than mislower",
+            "unsupported forward map: no analytic inverse is implemented for this operation",
         )),
     }
 }
@@ -2912,6 +2993,26 @@ pub(crate) fn identity_scale(m: &mut Module, scale: NodeId, domain: &Type) -> Op
     .then_some(factor)
 }
 
+fn permutation_invariant(m: &Module, base: NodeId) -> bool {
+    let base = resolve_ref(m, base).0;
+    let Node::Call(call) = m.node(base) else {
+        return false;
+    };
+    match call.head {
+        CallHead::Builtin(BuiltinId::Normalize | BuiltinId::Truncate) => {
+            permutation_invariant(m, call.args[0])
+        }
+        CallHead::Builtin(
+            BuiltinId::Weighted | BuiltinId::Logweighted | BuiltinId::Bayesupdate | BuiltinId::Tilt,
+        ) => permutation_invariant(m, call.args[1]),
+        CallHead::Builtin(BuiltinId::Dist(_) | BuiltinId::Lebesgue) => matches!(
+            m.valueset_of(base),
+            Some(ValueSet::StdSimplex(_) | ValueSet::ZeroSum(_))
+        ),
+        _ => false,
+    }
+}
+
 fn permutation(m: &Module, scale: NodeId, domain: &Type) -> bool {
     let Some(c) = graph::expect_call(m, resolve_ref(m, scale).0, BuiltinId::Rowstack) else {
         return false;
@@ -3025,7 +3126,14 @@ pub(crate) fn derive_locscale(
         };
         let scalar_scale = matches!(m.node(resolve_ref(m, scale).0), Node::Lit(_))
             || matches!(m.type_of(scale), Some(Type::Scalar(_)));
-        if !scalar_scale && deficit > 0 && !(deficit == 1 && permutation(m, scale, domain)) {
+        if !scalar_scale
+            && deficit > 0
+            && !(deficit == 1
+                && permutation(m, scale, domain)
+                && graph::expect_call(m, node, BuiltinId::Locscale)
+                    .and_then(|c| c.args.first())
+                    .is_some_and(|&base| permutation_invariant(m, base)))
+        {
             return Err(refuse_lower_dimensional(node, m));
         }
         if !scalar_scale && !type_is_matrix(m, scale) {
@@ -3431,7 +3539,11 @@ fn matrix_confirmed_non_square(m: &Module, l: NodeId) -> bool {
 /// `None`, so a shape that merely cannot be checked keeps the path it has today and the
 /// StableHLO bare-op domain guard stays its backstop. Only a statically-decidable
 /// disagreement refuses.
-fn shift_confirmed_shape_mismatch(m: &Module, shift: NodeId, domain: &Type) -> Option<String> {
+pub(crate) fn shift_confirmed_shape_mismatch(
+    m: &Module,
+    shift: NodeId,
+    domain: &Type,
+) -> Option<String> {
     let Type::Array {
         shape: dom_shape, ..
     } = domain

@@ -210,6 +210,31 @@ pub fn retained(
                 proj,
             );
         }
+        BuiltinId::Relabel => {
+            let names = string_literal_vector(m, graph::resolve_ref(m, *call.args.get(1)?).0)?;
+            let Selector::Names(fields) = &proj.sel else {
+                return None;
+            };
+            let raw = fields
+                .iter()
+                .map(|key| {
+                    let i = names.iter().position(|name| name == key)?;
+                    i64::try_from(i).ok()
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let indices = GetProjection {
+                sel: Selector::Indices {
+                    raw,
+                    one_based: false,
+                },
+                subset: true,
+            };
+            return retained(m, *call.args.first()?, &indices)?
+                .into_iter()
+                .zip(fields)
+                .map(|((_, law), key)| Some((Some(m.symbol(key)?), law)))
+                .collect();
+        }
         BuiltinId::Iid => {
             let Selector::Indices { raw, .. } = &proj.sel else {
                 return None;

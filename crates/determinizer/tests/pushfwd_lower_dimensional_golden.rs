@@ -360,19 +360,13 @@ lp = logdensityof(d, {point})"
             "{out}"
         );
     }
-    for (src, point) in [
-        (format!("locscale({atomic}, 0.1, 0.3)"), "0.4"),
-        (
-            "pushfwd(fn(2.0 .* _), joint(Dirac(0.5), Normal(0.0, 1.0)))".to_string(),
-            "[1.0, 0.4]",
-        ),
-    ] {
-        let reason = refusal(&format!("d = {src}\nlp = logdensityof(d, {point})"));
-        assert!(
-            reason.contains("holds a point mass beside other components"),
-            "`{src}`: {reason}"
-        );
-    }
+    let reason = refusal(&format!(
+        "d=locscale({atomic},0.1,0.3)\nlp=logdensityof(d,0.4)"
+    ));
+    assert!(
+        reason.contains("holds a point mass beside other components"),
+        "{reason}"
+    );
     // A superposition holding the law of a `Dirac` draw.
     let out = lp(
         "x ~ Dirac(1.0)\nd = pushfwd(fn(2.0 * _), normalize(superpose(weighted(0.5, lawof(x)), \
@@ -786,5 +780,391 @@ fn weighting_truncation_and_normalization_keep_the_point_in_the_reference() {
                 "{out}"
             );
         }
+    }
+}
+
+#[test]
+fn incompatible_and_unresolved_references_have_distinct_reasons() {
+    // At [0.5,1.5] only the simplex contributes, with density 1/2.
+    let why = refusal(&format!(
+        "{SIMPLEX}lp=logdensityof(pushfwd(fn(2.0 .* _),superpose(D,Uniform(cartpow(interval(2.0,4.0),2)))),[0.5,1.5])"
+    ));
+    assert!(why.contains("unsupported image"), "{why}");
+    let mismatch = "no common reference: the references disagree on the overlap";
+    // Three copies of this lower bound add to 1 - 2^-54.
+    let thin =
+        "superpose(Uniform(stdsimplex(3)),Uniform(cartpow(interval(0.3333333333333333,1.0),3)))";
+    let why = refusal(&format!("lp=logdensityof({thin},[0.2,0.3,0.5])"));
+    assert!(why.contains(mismatch), "{why}");
+    for point in ["[0.25,0.75]", "[2.0,2.0]"] {
+        let why = refusal(&format!(
+            "{SIMPLEX}lp=logdensityof(superpose(Dirac({point}),D,Uniform(cartpow(unitinterval,2))),[0.3,0.7])"
+        ));
+        assert!(why.contains(mismatch), "{why}");
+    }
+    let box_law = "Lebesgue(cartpow(interval(-1.0,1.0),[2,2]))";
+    for dist in ["LKJ", "LKJCholesky"] {
+        let corr = format!("{dist}(1+1,1.0)");
+        for (lhs, rhs) in [
+            (
+                format!("a=Dirac(0.0),b={corr}"),
+                format!("a=Dirac(0.0),b={box_law}"),
+            ),
+            (
+                format!("b={corr},a=Dirac(0.0)"),
+                format!("b={box_law},a=Dirac(0.0)"),
+            ),
+            (format!("a=S,b={corr}"), format!("a=U,b={box_law}")),
+        ] {
+            let why = refusal(&format!(
+                "{MIX}lp=logdensityof(superpose(joint({lhs}),joint({rhs})),record(a=0.0,b=eye(2)))"
+            ));
+            assert!(why.contains(mismatch), "{why}");
+        }
+    }
+    let why = refusal(&format!(
+        "{SIMPLEX}lp=logdensityof(superpose(pushfwd(fn(get(_,[\"a\"])),relabel(iid(D,2),[\"a\",\"b\"])),joint(a=iid(Uniform(unitinterval),2))),record(a={POINT}))"
+    ));
+    assert!(why.contains(mismatch), "{why}");
+    for src in [
+        "superpose(iid(S,[2,2]),iid(U,[2,2])),rowstack([[0.25,0.75],[0.75,0.75]])",
+        "superpose(joint(a=A,b=U),Uniform(cartprod(a=unitinterval,b=unitinterval))),record(a=0.25,b=0.5)",
+        "superpose(Dirac(eye(2)),LKJ(2,1.0)),eye(2)",
+    ] {
+        let why = refusal(&format!("{MIX}lp=logdensityof({src})"));
+        assert!(why.contains("unsupported reference"), "{why}");
+    }
+    let why = refusal(
+        "n=elementof(integers)\nK=functionof(superpose(Dirac(0.5*n),Uniform(unitinterval)),n)\nlp=logdensityof(K(2),0.5)",
+    );
+    assert!(
+        why.contains("unsupported reference") && why.contains("locations"),
+        "{why}"
+    );
+    for location in ["n", "1.0-2.0*n"] {
+        let why = refusal(&format!(
+            "n=elementof(reals)\nK=functionof(superpose(Dirac({location}),Uniform(unitinterval)),n)\nlp=logdensityof(K(0.2),0.5)",
+        ));
+        assert!(
+            why.contains("no density exists") && why.contains("uncountably"),
+            "{why}"
+        );
+    }
+    let why = refusal(&format!(
+        "{MIX}lp=logdensityof(locscale(joint(S,U),1.0,2.0),[1.5,1.5])"
+    ));
+    assert!(why.contains("shift of the same shape"), "{why}");
+}
+
+#[test]
+fn a_permutation_needs_the_reference_of_its_input() {
+    // At (.5,.5) the new first coordinate is 2(1-p), with density 1/2.
+    // For the exponential map the corresponding density is exp(-.75).
+    for (map, x) in [
+        ("[1.0,2.0] .* _", "[1.0,0.5]"),
+        ("exp.(_)", "exp.([0.75,0.25])"),
+    ] {
+        let m = format!("locscale(pushfwd(fn({map}),D),[0.0,0.0],rowstack([[0.0,1.0],[1.0,0.0]]))");
+        for base in [
+            m.clone(),
+            format!("superpose({m},pushfwd(fn([2.0,1.0] .* _),D))"),
+        ] {
+            let why = refusal(&format!("{SIMPLEX}lp=logdensityof({base},{x})"));
+            assert!(
+                why.contains("unsupported map on a lower-dimensional support"),
+                "{why}"
+            );
+        }
+    }
+}
+
+#[test]
+fn emitted_densities_match_coordinate_volumes_and_point_masses() {
+    use std::{
+        f64::consts::PI,
+        io::Write,
+        process::{Command, Stdio},
+    };
+    // The parity suite supplies this checkout under Node 22.
+    let Some(root) = std::env::var_os("FLATPPL_JS_DIR") else {
+        eprintln!("Set FLATPPL_JS_DIR to score emitted densities");
+        return;
+    };
+    let phi = |x: f64| (-x * x / 2.).exp() / (2. * PI).sqrt();
+    let mut cases = Vec::new();
+    let mut add = |src: String, want: f64| {
+        let mut m = flatppl_syntax::parse(&src).unwrap();
+        for d in flatppl_infer::infer(&mut m) {
+            assert!(d.severity != flatppl_infer::Severity::Error, "{src}\n{d:?}");
+        }
+        let roots = [m.symbol("s").unwrap()];
+        let out =
+            common::determinize_with_roots(&m, &flatppl_infer::ModuleBundle::new(), Some(&roots))
+                .unwrap_or_else(|e| panic!("{src}\n{e:?}"));
+        assert!(is_flatpdl(&out).is_ok(), "{src}");
+        cases.push((src, flatppl_syntax::print(&out), want));
+    };
+    let mut score = |query: &str, value| add(format!("{SIMPLEX}{MIX}s=densityof({query})"), value);
+    for (m, x, v) in [
+        ("pushfwd(fn(get(_,[1])),iid(D,2))", "[[0.25,0.75]]", 1.),
+        (
+            "pushfwd(fn(get(_,[1])),normalize(iid(D,2)))",
+            "[[0.25,0.75]]",
+            1.,
+        ),
+        (
+            "superpose(pushfwd(fn(get(_,[1])),pushfwd(fn(get(_,[1,2])),iid(D,3))),iid(D,1))",
+            "[[0.25,0.75]]",
+            2.,
+        ),
+        (
+            "superpose(pushfwd(fn(get(_,[\"b\"])),joint(a=A,b=D)),joint(b=D))",
+            "record(b=[0.25,0.75])",
+            2.,
+        ),
+        (
+            "superpose(pushfwd(fn(get(_,[2,1])),iid(D,2)),iid(D,2))",
+            "[[0.25,0.75],[0.25,0.75]]",
+            2.,
+        ),
+        ("superpose(LKJ(2,1.0),LKJ(2,1.0))", "eye(2)", 1.),
+        (
+            "superpose(joint(A,Normal(0.0,1.0)),MvNormal([0.0,0.0],eye(2)))",
+            "[0.25,0.5]",
+            phi(0.5),
+        ),
+        (
+            "superpose(joint(A,U),Uniform(cartpow(unitinterval,2)))",
+            "[0.25,0.5]",
+            1.,
+        ),
+        ("superpose(iid(U,2),joint(U,Dirac(0.75)))", "[0.5,0.75]", 1.),
+        ("superpose(joint(U,A),iid(U,2))", "[0.5,0.75]", 1.),
+        ("superpose(Dirac([0.25,0.75]),joint(A,U))", POINT, 1.),
+        ("superpose(joint(A,Dirac(0.75)),D)", POINT, 1.),
+        (
+            "superpose(Dirac([0.0,1.0]),Dirichlet([0.5,2.0]))",
+            "[0.0,1.0]",
+            1.,
+        ),
+        ("superpose(Dirac(2.0),U)", "2.0", 1.),
+        (
+            "superpose(Lebesgue(zerosum(2)),Uniform(cartpow(interval(2.0,4.0),2)))",
+            "[3.0,3.0]",
+            0.25,
+        ),
+        (
+            "superpose(D,Uniform(cartpow(interval(0.5,1.0),2)))",
+            POINT,
+            1.,
+        ),
+        (
+            "superpose(D,Uniform(cartpow(interval(2.0,4.0),2)),Uniform(cartpow(interval(2.0,4.0),2)))",
+            "[3.0,3.0]",
+            0.5,
+        ),
+        (
+            "superpose(Uniform(stdsimplex(3)),Uniform(cartpow(interval(0.5,1.0),3)))",
+            "[0.2,0.3,0.5]",
+            2.,
+        ),
+        (
+            "superpose(Dirac(ifelse(1.0 < 2.0,0.25,0.75)),U)",
+            "0.75",
+            1.,
+        ),
+        (
+            "PoissonProcess(superpose(weighted(2.0,A),weighted(3.0,U)))",
+            POINT,
+            6. * (-5.0_f64).exp(),
+        ),
+        ("pushfwd(fn(2.0 .* _),joint(S,U))", "[0.5,1.0]", 0.5),
+        ("pushfwd(fn(2.0 .* _),joint(S,U))", "[1.5,1.0]", 0.25),
+        (
+            "locscale(joint(S,U),[0.0,0.0],2.0 .* eye(2))",
+            "[1.5,1.0]",
+            0.25,
+        ),
+        ("locscale(D,[0.0,0.0],2.0)", "[0.5,1.5]", 0.5),
+        ("locscale(D,[0.0,0.0],2.0 .* eye(2))", "[0.5,1.5]", 0.5),
+        (
+            "locscale(D,[0.0,0.0],rowstack([[0.0,1.0],[1.0,0.0]]))",
+            POINT,
+            1.,
+        ),
+        ("pushfwd(fn([2.0,1.0] .* _),D)", "[1.0,0.5]", 0.5),
+        ("pushfwd(exp,S)", "exp(0.25)", 1.),
+        ("pushfwd(exp,S)", "exp(0.5)", (-0.5_f64).exp()),
+        ("pushfwd(fn(2.0*_),normalize(S))", "0.5", 0.5),
+        ("pushfwd(fn(2.0*_),normalize(S))", "1.5", 0.25),
+        (
+            "pushfwd(fn(2.0*_),truncate(S,interval(0.5,1.0)))",
+            "0.5",
+            0.,
+        ),
+        ("superpose(pushfwd(fn(2.0*_),S),Dirac(0.5))", "0.5", 2.),
+        (
+            "pushfwd(fn(2.0 .* _ .+ 1.0),Uniform(stdsimplex(3)))",
+            "[1.4,1.6,2.0]",
+            2. / 4.,
+        ),
+        (
+            "pushfwd(fn(exp.(_)),Dirichlet([1.0,1.0,1.0]))",
+            "exp.([0.2,0.3,0.5])",
+            2. * (-0.5_f64).exp(),
+        ),
+        (
+            "pushfwd(fn(2.0 .* _),Lebesgue(zerosum(3)))",
+            "[0.5,-1.0,0.5]",
+            0.25,
+        ),
+        (
+            "pushfwd(r -> record(a=2.0 .* r.a,b=r.b),joint(a=D,b=Normal(0.0,1.0)))",
+            "record(a=[0.5,1.5],b=0.3)",
+            phi(0.3) / 2.,
+        ),
+        (
+            "pushfwd(r -> record(a=2.0*r.a,b=r.b),relabel(MvNormal([0.0,0.0],rowstack([[1.0,0.6],[0.6,1.0]])),[\"a\",\"b\"]))",
+            "record(a=0.6,b=0.3)",
+            (-0.09_f64 / 1.6).exp() / (3.2 * PI),
+        ),
+        (
+            "locscale(joint(Normal(0.0,1.0),Normal(0.0,1.0)),[0.0,0.0],rowstack([[1.0,2.0],[3.0,4.0]]))",
+            "[1.0,2.0]",
+            phi(0.) * phi(0.5) / 2.,
+        ),
+    ] {
+        score(&format!("{m},{x}"), v);
+    }
+    score(
+        "pushfwd(fn(2.0 .* _),joint(Dirac(0.5),Normal(0.0,1.0))),[1.0,0.4]",
+        phi(0.2) / 2.,
+    );
+    for law in ["Wishart", "InverseWishart"] {
+        for map in ["fn(2.0 .* _)", "fn(2.0 * _)"] {
+            score(
+                &format!("pushfwd({map},{law}(3.0,eye(2))),2.0 .* eye(2)"),
+                (-1.0_f64).exp() / (32. * PI),
+            );
+        }
+    }
+    for law in ["LKJ", "LKJCholesky"] {
+        score(
+            &format!("pushfwd(fn(2.0 .* _),{law}(3,1.0)),2.0 .* eye(3)"),
+            1. / (4. * PI * PI),
+        );
+        score(
+            &format!("pushfwd(fn(2.0 .* _),iid({law}(2,1.0),2)),[2.0 .* eye(2),2.0 .* eye(2)]"),
+            1. / 16.,
+        );
+        score(&format!("pushfwd(fn(2.0 .* _),{law}(2,1.0)),eye(2)"), 0.);
+    }
+    for c in [3, 7] {
+        score(
+            &format!(
+                "pushfwd(fn([1.0,2.0,{c}.0] .* _ .+ 1.0),Dirichlet([2.0,3.0,4.0])),[1.2,1.6,{}]",
+                1. + 0.5 * f64::from(c)
+            ),
+            40320. / (2. * 6.) * 0.2 * 0.3_f64.powi(2) * 0.5_f64.powi(3) / 2.,
+        );
+    }
+    for (x, n) in [("0.25", 1.), ("0.75", 2.)] {
+        score(
+            &format!("superpose(joint(mu=S),joint(mu=U)),record(mu={x})"),
+            n,
+        );
+        score(
+            &format!(
+                "superpose(relabel(joint(S),[\"mu\"]),relabel(joint(U),[\"mu\"])),record(mu={x})"
+            ),
+            n,
+        );
+        score(
+            &format!(
+                "superpose(joint(a=S,b=Normal(0.0,1.0)),joint(a=U,b=Normal(0.0,1.0))),record(a={x},b=0.0)"
+            ),
+            n * phi(0.),
+        );
+        score(&format!("superpose(iid(S,2),iid(U,2)),[{x},0.75]"), n);
+        for (y, k) in [("0.25", 0.), ("0.75", 1.)] {
+            score(
+                &format!("superpose(joint(a=S,b=U),joint(a=U,b=S)),record(a={x},b={y})"),
+                n - 1. + k,
+            );
+        }
+    }
+    let mix = "superpose(weighted(0.5,Normal(0.0,1.0)),weighted(0.5,Dirac(1.2)))";
+    for base in [
+        mix.into(),
+        format!("weighted(1.0,{mix})"),
+        format!("normalize({mix})"),
+    ] {
+        for (y, w) in [("0.1+0.3*1.2", 0.5), ("0.46", phi(1.2) / 0.6)] {
+            score(&format!("locscale({base},0.1,0.3),{y}"), w);
+        }
+    }
+    for (flag, x) in [("true", "0.75"), ("false", "0.25")] {
+        add(
+            format!(
+                "{MIX}flag={flag}\nalias=flag\ns=densityof(superpose(Dirac(ifelse(alias,0.25,0.75)),U),{x})"
+            ),
+            1.,
+        );
+        add(
+            format!(
+                "{MIX}z=elementof(booleans)\nK=functionof(superpose(Dirac(ifelse(z,0.25,0.75)),U),z)\ns=densityof(K({flag}),{x})"
+            ),
+            0.,
+        );
+    }
+    for (x, w) in [(0.25, 0.), (0.75, 1.)] {
+        add(
+            format!(
+                "{MIX}mu=elementof(reals)\nL=likelihoodof(functionof(Normal(mu,1.0),mu),0.5)\npost=bayesupdate(L,joint(mu=S))\ns=densityof(superpose(post,joint(mu=U)),record(mu={x}))"
+            ),
+            phi(0.25) + w,
+        );
+    }
+    let prior = "p ~ Dirichlet([1.0,1.0])\ny ~ Normal(p[1],1.0)\nprior=lawof(record(p=p))\nK=kernelof(record(y=y),p=p)\nL=likelihoodof(K,record(y=0.5))\npost=bayesupdate(L,prior)";
+    add(
+        format!(
+            "{prior}\ns=densityof(pushfwd(r -> record(p=exp.(r.p)),post),record(p=exp.({POINT})))"
+        ),
+        phi(0.25) * (-0.25_f64).exp(),
+    );
+
+    // Only the emitted expression crosses this boundary. The oracles above
+    // use the base laws and the number of independent coordinates.
+    let mut child = Command::new("node")
+        .current_dir(std::path::Path::new(&root).join("packages/engine"))
+        .args([
+            "-e",
+            r#"
+const { makeMatCtx } = require('./test/_materialise-helpers.ts');
+(async () => {
+  for (const source of require('fs').readFileSync(0,'utf8').split('\0').filter(Boolean)) {
+    const { ctx } = makeMatCtx(source, {sampleCount: 2});
+    const result = ctx.fixedValues.get('s') ?? await ctx.getMeasure('s');
+    console.log(result.value?.data?.[0] ?? result.data?.[0] ?? result.samples?.[0] ?? result);
+  }
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (_, src, _) in &cases {
+        write!(stdin, "{src}\0").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let readings = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(readings.lines().count(), cases.len());
+    for ((src, _, want), text) in cases.iter().zip(readings.lines()) {
+        let value: f64 = text.parse().unwrap();
+        assert!((value - want).abs() < 2e-12, "{src}\n{value} vs {want}");
     }
 }

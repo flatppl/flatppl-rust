@@ -704,15 +704,27 @@ impl<'m> Emitter<'m> {
         let [(_, x)] = entries[..] else {
             return Ok(false);
         };
-        Ok(flatppl_infer::uniform_affine_steps(
+        let steps = flatppl_infer::uniform_affine_steps(
             self.m,
             body,
             &|n| self.resolve(n),
             &|n| matches!(self.m.node(n), Node::Ref(r) if *r == x),
             &|n| self.reads(n, x),
             &|n| self.shape(n).is_some_and(|s| s.rank == 0),
-        )
-        .is_some())
+        );
+        if let Some(steps) = steps.as_ref()
+            && steps
+                .iter()
+                .any(|s| matches!(s,flatppl_infer::AffineStep::Mul(n) if self.fold(*n)==Some(0.)))
+        {
+            return Err(Refusal::new(
+                RefusalKind::NonBijectivePushfwd,
+                Some(f),
+                "pushfwd",
+                "a zero scale is not a bijection",
+            ));
+        }
+        Ok(steps.is_some())
     }
 
     /// The bijection of `pushfwd(f, M)` and M.

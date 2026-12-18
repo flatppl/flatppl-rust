@@ -3294,3 +3294,13 @@ fn a_refusal_in_an_optimised_value_is_located_in_the_written_binding() {
     assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
     assert_eq!(located.as_deref(), Some("z"), "{r}");
 }
+
+#[test]
+fn a_zero_broadcast_scale_is_not_an_invertible_map() {
+    let r = refuse_with(
+        "mu ~ Normal(0,1)\nv ~ pushfwd(fn(0.0 .* _),Dirichlet([2.0,3.0,4.0]))\ny ~ Normal(mu,1)\nprior=lawof(record(mu=mu))\nL=likelihoodof(kernelof(record(v=v,y=y),mu=mu),record(v=[0.0,0.0,0.0],y=0.5))\npost=bayesupdate(L,prior)",
+        None,
+    );
+    assert_eq!(r.kind, RefusalKind::NonBijectivePushfwd, "{r}");
+    assert!(r.reason.contains("zero scale"), "{r}");
+}

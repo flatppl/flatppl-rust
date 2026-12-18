@@ -3323,18 +3323,346 @@ fn weight_function_body(
     Some((body, coordinate))
 }
 
-// A simplex and a box with disjoint ranges of the coordinate sum do
-// not need a common dimension.
-fn disjoint_supports(m: &Module, measures: &[NodeId]) -> bool {
-    let [a, b] = measures else { return false };
-    let set = |n| m.valueset_of(resolve_ref(m, n).0);
-    match (set(*a), set(*b)) {
-        (Some(ValueSet::StdSimplex(_)), Some(ValueSet::CartPow(elem, Dim::Static(n))))
-        | (Some(ValueSet::CartPow(elem, Dim::Static(n))), Some(ValueSet::StdSimplex(_))) => {
-            matches!(elem.as_ref(),ValueSet::Interval(lo,hi) if *lo*f64::from(*n)>1.0 || *hi*f64::from(*n)<1.0)
+// These operations keep the reference and all declared locations,
+// even if the resulting density is zero there.
+fn reference_base(call: &Call) -> Option<NodeId> {
+    let i = match call.head.builtin()? {
+        BuiltinId::Weighted | BuiltinId::Logweighted | BuiltinId::Tilt | BuiltinId::Bayesupdate => {
+            1
         }
-        _ => false,
+        BuiltinId::Normalize | BuiltinId::Truncate | BuiltinId::Draw | BuiltinId::Lawof => 0,
+        _ => return None,
+    };
+    call.args.get(i).copied()
+}
+
+// The overlap test is a proof about both references. A dimension
+// difference alone says nothing about a corner or a gap.
+#[derive(Clone)]
+enum Region {
+    Box(Vec<(f64, f64)>),
+    Sum {
+        n: usize,
+        total: f64,
+        range: (f64, f64),
+    },
+    Matrix(DistId, usize),
+    Product(Vec<(Option<Symbol>, Self)>),
+    Counting,
+    Unknown,
+}
+
+// Compare a sum of bounds to the constraint without rounding a thin slice
+// to one point. FastTwoSum keeps each residual below the leading part.
+fn bound_difference(terms: impl Iterator<Item = f64>, total: f64) -> Option<f64> {
+    if !total.is_finite() {
+        return None;
     }
+    let mut parts = vec![-total];
+    for mut x in terms {
+        if x.is_infinite() {
+            return Some(x);
+        }
+        let mut n = 0;
+        for i in 0..parts.len() {
+            let mut y = parts[i];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let sum = x + y;
+            if !sum.is_finite() {
+                return None;
+            }
+            let residual = y - (sum - x);
+            if residual != 0. {
+                parts[n] = residual;
+                n += 1;
+            }
+            x = sum;
+        }
+        parts.truncate(n);
+        if x != 0. {
+            parts.push(x);
+        }
+    }
+    Some(parts.last().copied().unwrap_or(0.))
+}
+
+impl Region {
+    fn from_set(set: &ValueSet) -> Self {
+        use ValueSet as V;
+        match set {
+            V::Reals => Self::Box(vec![(f64::NEG_INFINITY, f64::INFINITY)]),
+            V::UnitInterval => Self::Box(vec![(0., 1.)]),
+            V::Interval(lo, hi) if lo < hi => Self::Box(vec![(*lo, *hi)]),
+            V::StdSimplex(Dim::Static(n)) => Self::Sum {
+                n: *n as usize,
+                total: 1.,
+                range: (0., 1.),
+            },
+            V::ZeroSum(Dim::Static(n)) => Self::Sum {
+                n: *n as usize,
+                total: 0.,
+                range: (f64::NEG_INFINITY, f64::INFINITY),
+            },
+            V::CartPow(elem, Dim::Static(n)) => {
+                let part = Self::from_set(elem);
+                Self::Product(vec![(None, part); *n as usize])
+            }
+            V::CartProd(parts) => {
+                Self::Product(parts.iter().map(|p| (None, Self::from_set(p))).collect())
+            }
+            V::RecordSet(parts) => Self::Product(
+                parts
+                    .iter()
+                    .map(|(k, p)| (Some(*k), Self::from_set(p)))
+                    .collect(),
+            ),
+            _ => Self::Unknown,
+        }
+    }
+
+    fn bounds(&self) -> Option<Vec<(f64, f64)>> {
+        match self {
+            Self::Box(v) => Some(v.clone()),
+            Self::Product(parts) => {
+                let mut out = Vec::new();
+                for (_, p) in parts {
+                    out.extend(p.bounds()?);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn of(m: &mut Module, id: NodeId) -> Self {
+        let id = resolve_ref(m, id).0;
+        let Node::Call(call) = m.node(id).clone() else {
+            return Self::Unknown;
+        };
+        let args = &call.args;
+        let Some(op) = call.head.builtin() else {
+            return Self::Unknown;
+        };
+        if let Some(base) = reference_base(&call) {
+            return Self::of(m, base);
+        }
+        match op {
+            BuiltinId::Relabel => {
+                let base = Self::of(m, args[0]);
+                if let Self::Product(mut parts) = base {
+                    let Some(names) = string_literal_vector(m, resolve_ref(m, args[1]).0) else {
+                        return Self::Unknown;
+                    };
+                    if names.len() != parts.len() {
+                        return Self::Unknown;
+                    }
+                    for ((key, _), name) in parts.iter_mut().zip(names) {
+                        *key = m.symbol(&name);
+                    }
+                    return Self::Product(parts);
+                }
+                return base;
+            }
+            BuiltinId::Joint | BuiltinId::Record => {
+                let mut parts = Vec::new();
+                for &p in args.iter() {
+                    parts.push((None, Self::of(m, p)));
+                }
+                for a in &call.named {
+                    parts.push((Some(a.name), Self::of(m, a.value)));
+                }
+                return Self::Product(parts);
+            }
+            BuiltinId::Iid => {
+                if let Some(n) = iid_static_size(m, id) {
+                    return Self::Product(vec![(None, Self::of(m, args[0])); n]);
+                }
+            }
+            BuiltinId::Dist(
+                d @ (DistId::LKJ | DistId::LKJCholesky | DistId::Wishart | DistId::InverseWishart),
+            ) => {
+                if let (Type::Array { shape, .. }, _) = measure_domain_and_support(m, id)
+                    && let [Dim::Static(n), Dim::Static(k)] = shape.as_ref()
+                    && n == k
+                {
+                    return Self::Matrix(d, *n as usize);
+                }
+            }
+            BuiltinId::Pushfwd => {
+                if let Some(p) = recognize_get_projection(m, args[0]) {
+                    let Some(parts) = flatppl_infer::projection::retained(m, args[1], &p) else {
+                        return Self::Unknown;
+                    };
+                    return Self::Product(
+                        parts
+                            .into_iter()
+                            .map(|(k, f)| (k, Self::of(m, f)))
+                            .collect(),
+                    );
+                }
+                let base = Self::of(m, args[1]);
+                let Some(f) = crate::invert::component_map(m, args[0]) else {
+                    return Self::Unknown;
+                };
+                if let Some(mut bounds) = base.bounds() {
+                    for (a, b) in &mut bounds {
+                        let mut ends = [*a, *b];
+                        if crate::invert::map_locations(m, f, &mut ends).is_none() {
+                            return Self::Unknown;
+                        }
+                        *a = ends[0].min(ends[1]);
+                        *b = ends[0].max(ends[1]);
+                    }
+                    return Self::Box(bounds);
+                }
+                if let Self::Sum {
+                    n,
+                    total,
+                    range: (a, b),
+                } = base
+                {
+                    if m.const_ref(f) == Some(ConstRef::Builtin(BuiltinId::Neg)) {
+                        return Self::Sum {
+                            n,
+                            total: -total,
+                            range: (-b, -a),
+                        };
+                    }
+                    if let Some((scale, shift)) = crate::invert::fixed_affine(m, args[0]) {
+                        let (lo, hi) = (scale * a + shift, scale * b + shift);
+                        return Self::Sum {
+                            n,
+                            total: scale * total + n as f64 * shift,
+                            range: (lo.min(hi), lo.max(hi)),
+                        };
+                    }
+                }
+                return Self::Unknown;
+            }
+            BuiltinId::Locscale => return Self::Unknown,
+            _ => {}
+        }
+        let (domain, support) = measure_domain_and_support(m, id);
+        if reference_measure(&domain) == Some(Reference::Counting) {
+            return Self::Counting;
+        }
+        Self::from_set(&support)
+    }
+
+    // Some(true) proves disagreement, Some(false) proves a null overlap.
+    // Unknown bounds or an unrecognised chart supply neither proof.
+    fn meets_box(&self, bounds: &[(f64, f64)]) -> Option<bool> {
+        match self {
+            Self::Sum { n, total, range } if *n == bounds.len() && *n > 0 => {
+                for &(a, b) in bounds {
+                    let l = a.max(range.0);
+                    let h = b.min(range.1);
+                    if l > h || (l == h && *n > 1) {
+                        return Some(false);
+                    }
+                }
+                let lo = bound_difference(bounds.iter().map(|(a, _)| a.max(range.0)), *total)?;
+                let hi = bound_difference(bounds.iter().map(|(_, b)| b.min(range.1)), *total)?;
+                Some(if *n == 1 {
+                    lo <= 0. && 0. <= hi
+                } else {
+                    lo < 0. && 0. < hi
+                })
+            }
+            Self::Counting => Some(bounds.iter().all(|(a, b)| a.ceil() <= *b)),
+            Self::Matrix(d, n) if bounds.len() == n * n && *n > 1 => bounds
+                .iter()
+                .enumerate()
+                .all(|(i, &(l, h))| {
+                    if i % (n + 1) != 0 {
+                        l < 0. && 0. < h
+                    } else {
+                        match d {
+                            DistId::LKJ => l <= 1. && 1. <= h,
+                            DistId::LKJCholesky => l < 1. && 1. <= h,
+                            _ => l < 1. && 1. < h,
+                        }
+                    }
+                })
+                .then_some(true),
+            Self::Product(parts) if parts.len() == 1 => parts[0].1.meets_box(bounds),
+            _ => None,
+        }
+    }
+
+    fn conflict(&self, other: &Self) -> Option<bool> {
+        if let (Self::Product(a), Self::Product(b)) = (self, other)
+            && a.len() == b.len()
+        {
+            let mut answer = None;
+            for (i, (key, left)) in a.iter().enumerate() {
+                let right = if key.is_some() {
+                    &b.iter().find(|p| p.0 == *key)?.1
+                } else {
+                    &b[i].1
+                };
+                match left.conflict(right) {
+                    Some(true) => return Some(true),
+                    Some(false) => answer = Some(false),
+                    None => {}
+                }
+            }
+            if answer.is_some() {
+                return answer;
+            }
+        }
+        if let Some(b) = other.bounds() {
+            self.meets_box(&b)
+        } else if let Some(a) = self.bounds() {
+            other.meets_box(&a)
+        } else {
+            None
+        }
+    }
+}
+
+fn check_overlaps(
+    m: &mut Module,
+    node: NodeId,
+    measures: &[NodeId],
+    refs: &[SuperpositionReference],
+) -> Result<(), RefuseError> {
+    use flatppl_infer::{MeasureChart as Chart, measure_chart};
+    for (i, &a) in measures.iter().enumerate() {
+        let left = measure_chart(m, a);
+        if left == Chart::NoReference {
+            return Err(refuse(
+                node,
+                m,
+                "unsupported reference: unknown coordinate set",
+            ));
+        }
+        for (j, &b) in measures[..i].iter().enumerate() {
+            let right = measure_chart(m, b);
+            let mismatch = matches!((left,right),(Chart::Deficit(x),Chart::Deficit(y)) if x!=y);
+            if !mismatch
+                && SuperpositionReference::common(&[refs[i].clone(), refs[j].clone()]).is_some()
+            {
+                continue;
+            }
+            let x = Region::of(m, a);
+            let y = Region::of(m, b);
+            match x.conflict(&y) {
+                Some(true) => return Err(crate::invert::refuse_mixed_dimension(node, m)),
+                Some(false) => {}
+                None => {
+                    return Err(refuse(
+                        node,
+                        m,
+                        "unsupported reference comparison: overlap is unresolved",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // Restrict a term to the strata it charges. A zero factor suppresses the
@@ -3368,7 +3696,7 @@ fn convert_product_density(
                 term = convert_product_density(m, component, reference, field, term);
             }
         }
-        (R::Lebesgue, R::VectorAtoms(points)) => {
+        (R::Lebesgue | R::Product(_), R::VectorAtoms(points)) if from.whole_point().is_none() => {
             for point in points {
                 let mut same = m.alloc(Node::Lit(Scalar::Bool(true)));
                 for (i, &x) in point.iter().enumerate() {
@@ -3399,6 +3727,62 @@ fn convert_product_density(
     term
 }
 
+fn checked_references(
+    m: &mut Module,
+    node: NodeId,
+    inner_measures: &[NodeId],
+) -> Result<Vec<SuperpositionReference>, RefuseError> {
+    let references: Option<Vec<_>> = inner_measures
+        .iter()
+        .map(|&measure| superposition_reference(m, measure, &mut Vec::new()))
+        .collect();
+    let references = references.ok_or_else(|| {
+        if inner_measures.iter().any(|&a| moving_real_location(m, a)) {
+            refuse(
+                node,
+                m,
+                "no density exists for a kernel with uncountably many point locations",
+            )
+        } else {
+            refuse(
+                node,
+                m,
+                "unsupported reference: cannot resolve the factors or point locations",
+            )
+        }
+    })?;
+    check_overlaps(m, node, inner_measures, &references)?;
+
+    Ok(references)
+}
+
+fn image_carrier(
+    m: &mut Module,
+    base: NodeId,
+    support: &ValueSet,
+) -> Result<crate::invert::Carrier, RefuseError> {
+    let carrier = crate::invert::carrier(m, base, support);
+    if matches!(carrier, crate::invert::Carrier::MixedDimension) {
+        let mut inner = resolve_ref(m, base).0;
+        while let Node::Call(call) = m.node(inner)
+            && let Some(n) = reference_base(call)
+        {
+            inner = resolve_ref(m, n).0;
+        }
+        let mut parts = Vec::new();
+        collect_superposition_components(m, inner, &mut parts);
+        if parts.len() > 1 {
+            checked_references(m, inner, &parts)?;
+        }
+        return Err(refuse(
+            base,
+            m,
+            "unsupported image of a sum with different chart dimensions",
+        ));
+    }
+    Ok(carrier)
+}
+
 /// Express all summands against the common reference before adding densities.
 fn lower_superpose(
     m: &mut Module,
@@ -3412,29 +3796,14 @@ fn lower_superpose(
     if inner_measures.len() < 2 {
         return Err(refuse(node, m, "superpose needs at least 2 components"));
     }
-    let references: Option<Vec<_>> = inner_measures
-        .iter()
-        .map(|&measure| superposition_reference(m, measure, &mut Vec::new()))
-        .collect();
-    let references = references.ok_or_else(|| refuse(
-        node, m, "no density exists without a fixed common reference; continuous components may mix only with proven fixed locations"
-    ))?;
-    let chart = flatppl_infer::measure_chart(m, node);
-    if chart == flatppl_infer::MeasureChart::NoReference {
-        return Err(refuse(
+    let references = checked_references(m, node, &inner_measures)?;
+    let common = SuperpositionReference::common(&references).ok_or_else(|| {
+        refuse(
             node,
             m,
-            "unsupported reference: cannot prove agreement on the overlap",
-        ));
-    }
-    let common = SuperpositionReference::common(&references)
-        .ok_or_else(|| crate::invert::refuse_mixed_dimension(node, m))?;
-    if chart == flatppl_infer::MeasureChart::MixedDimension
-        && !matches!(common, SuperpositionReference::VectorAtoms(_))
-        && !disjoint_supports(m, &inner_measures)
-    {
-        return Err(crate::invert::refuse_mixed_dimension(node, m));
-    }
+            "unsupported conversion between different factor layouts",
+        )
+    })?;
     if matches!(
         common,
         SuperpositionReference::Product(_) | SuperpositionReference::VectorAtoms(_)
@@ -3686,6 +4055,26 @@ impl SuperpositionReference {
             let first = references.first()?;
             return references.iter().all(|r| r == first).then(|| first.clone());
         }
+        if references.iter().any(|r| matches!(r, Self::VectorAtoms(_))) {
+            let mut points = Vec::new();
+            for r in references {
+                match r {
+                    Self::VectorAtoms(locations) => points.extend_from_slice(locations),
+                    Self::Lebesgue => {}
+                    Self::Product(parts) if parts.iter().all(|(key, _)| key.is_none()) => {
+                        if let Some(p) = r.whole_point() {
+                            points.push(p);
+                        } else if !parts.iter().any(|(_, factor)| {
+                            matches!(factor, Self::Lebesgue | Self::Coordinates(_))
+                        }) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            return Some(Self::VectorAtoms(points));
+        }
         if let Some(Self::Product(first)) =
             references.iter().find(|r| matches!(r, Self::Product(_)))
         {
@@ -3723,27 +4112,22 @@ impl SuperpositionReference {
                 .iter()
                 .all(|r| matches!(r, Self::Product(_) | Self::Lebesgue))
             {
-                let products: Vec<_> = references
+                let mut products: Vec<_> = references
                     .iter()
                     .filter(|r| matches!(r, Self::Product(_)))
                     .cloned()
                     .collect();
                 if products.len() != references.len() {
+                    products.push(Self::Product(
+                        first
+                            .iter()
+                            .map(|(key, _)| (*key, Self::Lebesgue))
+                            .collect(),
+                    ));
                     return Self::common(&products);
                 }
             }
             return None;
-        }
-        if references.iter().any(|r| matches!(r, Self::VectorAtoms(_))) {
-            let mut points = Vec::new();
-            for r in references {
-                match r {
-                    Self::VectorAtoms(locations) => points.extend_from_slice(locations),
-                    Self::Lebesgue => {}
-                    _ => return None,
-                }
-            }
-            return Some(Self::VectorAtoms(points));
         }
         let continuous = references
             .iter()
@@ -3777,6 +4161,9 @@ fn factor_reference(
     node: NodeId,
     path: &mut Vec<NodeId>,
 ) -> Option<SuperpositionReference> {
+    if flatppl_infer::measure_chart(m, node) == flatppl_infer::MeasureChart::NoReference {
+        return None;
+    }
     let reference = superposition_reference(m, node, path)?;
     if matches!(reference, SuperpositionReference::Lebesgue)
         && let flatppl_infer::MeasureChart::Deficit(d) = flatppl_infer::measure_chart(m, node)
@@ -3785,6 +4172,99 @@ fn factor_reference(
         return Some(SuperpositionReference::Coordinates(d));
     }
     Some(reference)
+}
+
+fn input_domain(m: &Module, id: NodeId) -> Option<BuiltinId> {
+    let decl = graph::expect_call(m, resolve_ref(m, id).0, BuiltinId::Elementof)?;
+    let ConstRef::Builtin(b) = m.const_ref(*decl.args.first()?)? else {
+        return None;
+    };
+    Some(b)
+}
+
+// A promoted input ranges over its type, even if its initial value is a literal.
+fn promoted_input(m: &Module, id: NodeId) -> bool {
+    matches!(m.node(id), Node::Ref(r)
+        if r.ns == RefNs::SelfMod && crate::canon::promoted_input_names(m).contains(&r.name))
+}
+
+// Each accepted step preserves a nonconstant affine dependence on one real input.
+fn spans_reals(m: &Module, mut id: NodeId) -> bool {
+    for _ in 0..=m.node_count() {
+        if input_domain(m, id) == Some(BuiltinId::Reals) {
+            return true;
+        }
+        let node = resolve_ref(m, id).0;
+        if promoted_input(m, id) {
+            return matches!(m.node(node), Node::Lit(Scalar::Real(_)));
+        }
+        let Node::Call(call) = m.node(node) else {
+            return false;
+        };
+        let Some(op) = call.head.builtin() else {
+            return false;
+        };
+        match (op, call.args.as_ref()) {
+            (BuiltinId::Neg, [x]) => id = *x,
+            (BuiltinId::Add | BuiltinId::Sub | BuiltinId::Mul | BuiltinId::Divide, [x, y]) => {
+                let (next, c) = if let Some(c) = static_real(m, *y) {
+                    (*x, c)
+                } else if op != BuiltinId::Divide
+                    && let Some(c) = static_real(m, *x)
+                {
+                    (*y, c)
+                } else {
+                    return false;
+                };
+                if !c.is_finite() || (c == 0.0 && matches!(op, BuiltinId::Mul | BuiltinId::Divide))
+                {
+                    return false;
+                }
+                id = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn moving_real_location(m: &Module, id: NodeId) -> bool {
+    let Node::Call(call) = m.node(resolve_ref(m, id).0) else {
+        return false;
+    };
+    if let Some(base) = reference_base(call) {
+        return moving_real_location(m, base);
+    }
+    match call.head.builtin() {
+        Some(BuiltinId::Dirac) => {
+            named_or_positional(m, call, "value").is_some_and(|v| spans_reals(m, v))
+        }
+        _ => false,
+    }
+}
+
+fn fixed_condition(m: &Module, condition: NodeId) -> Option<bool> {
+    if promoted_input(m, condition) {
+        return None;
+    }
+    let condition = resolve_ref(m, condition).0;
+    match m.node(condition) {
+        Node::Lit(Scalar::Bool(b)) => Some(*b),
+        Node::Call(c) => {
+            let [x, y] = *c.args else {
+                return None;
+            };
+            let (x, y) = (static_real(m, x)?, static_real(m, y)?);
+            match c.head.builtin()? {
+                BuiltinId::Lt => Some(x < y),
+                BuiltinId::Le => Some(x <= y),
+                BuiltinId::Gt => Some(x > y),
+                BuiltinId::Ge => Some(x >= y),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Follow output measures only. A Dirac among a Normal's parameters does not
@@ -3829,6 +4309,9 @@ fn superposition_reference(
             CatalogueId::Base(op) => Some(op),
             CatalogueId::Member(_) => None,
         };
+        if let Some(base) = reference_base(&call) {
+            return superposition_reference(m, base, path);
+        }
         match op {
             Some(BuiltinId::Dirac) => {
                 let value = named_or_positional(m, &call, "value")?;
@@ -3847,11 +4330,15 @@ fn superposition_reference(
                 } else if let Some(choice) =
                     graph::expect_call(m, resolve_ref(m, value).0, BuiltinId::Ifelse)
                 {
-                    let yes = static_real(m, *choice.args.get(1)?)?;
-                    let no = static_real(m, *choice.args.get(2)?)?;
-                    let locations = match m.node(*choice.args.first()?) {
-                        Node::Lit(Scalar::Bool(b)) => vec![if *b { yes } else { no }],
-                        _ => vec![yes, no],
+                    let [cond, yes, no] = *choice.args else {
+                        return None;
+                    };
+                    let locations = match fixed_condition(m, cond) {
+                        Some(b) => vec![static_real(m, if b { yes } else { no })?],
+                        None if input_domain(m, cond) == Some(BuiltinId::Booleans) => {
+                            vec![static_real(m, yes)?, static_real(m, no)?]
+                        }
+                        None => return None,
                     };
                     Some(SuperpositionReference::Atoms(locations))
                 } else {
@@ -3872,15 +4359,6 @@ fn superposition_reference(
                 (reference_measure(&domain) == Some(Reference::Counting))
                     .then_some(SuperpositionReference::Counting)
             }
-            Some(
-                BuiltinId::Weighted
-                | BuiltinId::Logweighted
-                | BuiltinId::Tilt
-                | BuiltinId::Bayesupdate,
-            ) => superposition_reference(m, *call.args.get(1)?, path),
-            Some(
-                BuiltinId::Normalize | BuiltinId::Truncate | BuiltinId::Lawof | BuiltinId::Draw,
-            ) => superposition_reference(m, *call.args.first()?, path),
             Some(BuiltinId::Iid) => {
                 let base = factor_reference(m, *call.args.first()?, path)?;
                 match base {
@@ -4080,6 +4558,16 @@ fn lower_normalize(
     v: NodeId,
     atoms: &[f64],
 ) -> Result<NodeId, RefuseError> {
+    if let Some(c) = graph::expect_call(m, node, BuiltinId::Normalize)
+        && let Some(base) = c.args.first()
+        && let Some(weighted) = graph::expect_call(m, resolve_ref(m, *base).0, BuiltinId::Weighted)
+        && weighted
+            .args
+            .first()
+            .is_some_and(|&w| static_real(m, w) == Some(0.))
+    {
+        return Err(refuse(node, m, "normalize requires nonzero total mass"));
+    }
     if let Some(posterior) =
         flatppl_model_analysis::posterior::normalized_conjugate_product(m, node)
     {
@@ -5504,7 +5992,7 @@ fn record_image(
         .unwrap_or(&ValueSet::Unknown);
         let field_map = crate::invert::wrap_functionof(m, label, ph.name, body);
         let carrier = if fields.len() == 1 {
-            crate::invert::carrier(m, base, set)
+            image_carrier(m, base, set)?
         } else {
             match set.chart_deficit() {
                 Some(0) if *set != ValueSet::Unknown => crate::invert::Carrier::Full,
@@ -5518,7 +6006,14 @@ fn record_image(
         ) {
             return Ok(None);
         }
-        let Some(bij) = crate::invert::derive_bijection(m, field_map, domain, set, carrier)? else {
+        let Some(bij) = crate::invert::derive_bijection(m, field_map, domain, set, carrier)
+            .map_err(|mut e| {
+                if e.node == field_map {
+                    e.node = forward;
+                }
+                e
+            })?
+        else {
             return Ok(None);
         };
         let inv = apply_change_of_variables(m, field_map, bij.f_inv, val, &[], "f_inv")?;
@@ -5589,8 +6084,51 @@ fn image_score(
         return lower_measure_density_at(m, base, point, origin);
     };
     let resolved = resolve_ref_chain(m, base).0;
-    if builtin_op(m, resolved) != Some(BuiltinId::Superpose) {
-        return lower_measure_density_at(m, base, point, origin);
+    // Preserve the image comparison through wrappers. A round trip to
+    // the preimage cannot distinguish neighbouring output floats.
+    let Node::Call(call) = m.node(resolved).clone() else {
+        return Err(crate::invert::refuse_point_mass_mix(base, m));
+    };
+    match call.head.builtin() {
+        Some(op @ (BuiltinId::Weighted | BuiltinId::Logweighted)) => {
+            let value = image_score(m, call.args[1], point, origin, Some(hit))?;
+            let weight = call.args[0];
+            let params = crate::extras::bind_extras(m, resolved, weight, 2, 1)?;
+            let w = if !params.is_empty() || weight_is_variate_dependent(m, weight) {
+                build_callback_call(m, weight, point, &params)?
+            } else {
+                weight
+            };
+            let log_w = if op == BuiltinId::Weighted {
+                graph::call(m, BuiltinId::Log, &[w])
+            } else {
+                w
+            };
+            return Ok(graph::call(m, BuiltinId::Add, &[log_w, value]));
+        }
+        Some(BuiltinId::Normalize) => {
+            let inner = call.args[0];
+            let value = image_score(m, inner, point, origin, Some(hit))?;
+            let mass = closed_form_totalmass(m, inner)
+                .ok_or_else(|| refuse(resolved, m, "unsupported total mass of a mapped mixture"))?;
+            let log_mass = graph::call(m, BuiltinId::Log, &[mass]);
+            return Ok(normalized_logdensity(m, value, log_mass));
+        }
+        Some(BuiltinId::Truncate) => {
+            let inner = call.args[0];
+            refuse_truncation_set_kind_mismatch(m, resolved, inner, call.args[1])?;
+            let cond = graph::call(m, BuiltinId::In, &[point, call.args[1]]);
+            let value = image_score(m, inner, point, origin, Some(hit))?;
+            return Ok(gate_density(m, cond, value));
+        }
+        Some(BuiltinId::Superpose) => {}
+        _ => {
+            return Err(refuse(
+                base,
+                m,
+                "unsupported image of nested mixed references",
+            ));
+        }
     }
     let mut parts = Vec::new();
     collect_superposition_components(m, resolved, &mut parts);
@@ -5608,7 +6146,16 @@ fn image_score(
                 let density = lower_measure_density_at(m, part, point, origin)?;
                 gate_density(m, hit, density)
             }
-            _ => return lower_measure_density_at(m, base, point, origin),
+            Some(SuperpositionReference::Mixed(_)) => {
+                image_score(m, part, point, origin, Some(hit))?
+            }
+            _ => {
+                return Err(refuse(
+                    base,
+                    m,
+                    "unsupported image of nested mixed references",
+                ));
+            }
         };
         terms.push(term)
     }
@@ -5755,6 +6302,21 @@ fn lower_pushfwd(
     // depend on which spelling supplied the inverse.
     let (domain, support) = measure_domain_and_support(m, m_inner);
 
+    if parameter.is_empty()
+        && matches!(domain, Type::Array { .. })
+        && flatppl_infer::measure_chart(m, m_inner) == flatppl_infer::MeasureChart::PointMassMix
+        && let Some(map) = crate::invert::component_map(m, bij_resolved)
+        && let Ok(parts) = independent_product_components(m, m_inner)
+    {
+        let mut terms = Vec::new();
+        for (i, base) in parts.into_iter().enumerate() {
+            let index = m.alloc(Node::Lit(Scalar::Int(i as i64)));
+            let cell = graph::call(m, BuiltinId::Get0, &[v, index]);
+            let law = graph::call(m, BuiltinId::Pushfwd, &[map, base]);
+            terms.push(lower_pushfwd(m, law, cell, VariateOrigin::Other)?);
+        }
+        return Ok(fold_add(m, &terms));
+    }
     if matches!(domain, Type::Record(_))
         && parameter.is_empty()
         && let Some(score) = record_image(m, m_inner, bij_resolved, v, origin)?
@@ -5799,7 +6361,7 @@ fn lower_pushfwd(
         } else {
             refuse_variate_kind_mismatch(m, &domain, v)?;
             // Not an explicit bijection: try analytic synthesis (§06 case 1).
-            let carrier = crate::invert::carrier(m, m_inner, &support);
+            let carrier = image_carrier(m, m_inner, &support)?;
             if reference_measure(&domain) == Some(Reference::Lebesgue) {
                 match carrier {
                     crate::invert::Carrier::PointMass if point_mass_atom(m, m_inner).is_none() => {
@@ -6245,7 +6807,7 @@ fn lower_locscale(
     let (domain, support) = measure_domain_and_support(m, m_inner);
     // Over a lower-dimensional support only a scalar scale has a density (see
     // `crate::invert::Carrier`); `derive_locscale` refuses a matrix one there.
-    let deficit = match crate::invert::carrier(m, m_inner, &support) {
+    let deficit = match image_carrier(m, m_inner, &support)? {
         crate::invert::Carrier::Full => 0,
         crate::invert::Carrier::PointMass
             if point_mass_atom(m, m_inner).is_some()
@@ -6258,6 +6820,16 @@ fn lower_locscale(
             if matches!(domain, Type::Array { .. })
                 && reference_measure(&domain) == Some(Reference::Lebesgue)
             {
+                if let Some(what) = crate::invert::shift_confirmed_shape_mismatch(m, shift, &domain)
+                {
+                    return Err(refuse(
+                        shift,
+                        m,
+                        &format!(
+                            "locscale requires a shift of the same shape as the vector variate, got {what}"
+                        ),
+                    ));
+                }
                 let factor = if scalar_value(m, scale) {
                     scale
                 } else {
@@ -6278,7 +6850,11 @@ fn lower_locscale(
             0
         }
         crate::invert::Carrier::MixedDimension => {
-            return Err(crate::invert::refuse_mixed_dimension(node, m));
+            return Err(refuse(
+                node,
+                m,
+                "unsupported matrix image of a sum with different chart dimensions",
+            ));
         }
         crate::invert::Carrier::Chart { deficit } => deficit,
         crate::invert::Carrier::Unreferenced => {
@@ -9599,9 +10175,7 @@ pub(crate) fn lookup_field(_m: &Module, named: &[NamedArg], name: Symbol) -> Opt
 /// Keep the field types: density rules use them before the next inference pass.
 pub(crate) fn materialize_record_value(m: &mut Module, v: NodeId) -> NodeId {
     let (resolved, _) = resolve_ref(m, v);
-    let promoted = matches!(m.node(v), Node::Ref(r)
-        if r.ns == RefNs::SelfMod && crate::canon::promoted_input_names(m).contains(&r.name));
-    if !promoted && graph::expect_call(m, resolved, BuiltinId::Record).is_some() {
+    if !promoted_input(m, v) && graph::expect_call(m, resolved, BuiltinId::Record).is_some() {
         return resolved;
     }
     let Some(Type::Record(fields)) = m.type_of(v).or_else(|| m.type_of(resolved)).cloned() else {
