@@ -1821,7 +1821,11 @@ fn lower_measure_density_in_reference(
         crate::kernel::annotate_rebuilt(m, app.body);
         refuse_boundary_named_query_point(m, v, &app.bound)?;
         // A kernel application retains the reference over its input domain.
-        if let Some(reason) = kernel_location_error(m, app.body) {
+        if let Some(reason) = kernel_location_error(
+            m,
+            app.body,
+            &app.bound.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+        ) {
             return Err(refuse(measure_node, m, reason));
         }
         // The reference keeps all kernel locations. Density lowering
@@ -4034,7 +4038,7 @@ fn checked_references(
     let references = references.ok_or_else(|| {
         let reason = inner_measures
             .iter()
-            .find_map(|&a| kernel_location_error(m, a))
+            .find_map(|&a| kernel_location_error(m, a, &[]))
             .unwrap_or("unsupported reference: cannot resolve the factors or point locations");
         refuse(node, m, reason)
     })?;
@@ -4441,14 +4445,13 @@ impl SuperpositionReference {
         if let Some(Self::Product(first)) =
             references.iter().find(|r| matches!(r, Self::Product(_)))
         {
-            // A full vector reference has one Lebesgue factor per coordinate,
-            // even when the law itself has correlated components.
+            // A flat product supplies the same reference on every axis.
             let mut out = Vec::new();
             for (i, (key, _)) in first.iter().enumerate() {
                 let mut group = Vec::new();
                 for r in references {
                     match r {
-                        Self::Lebesgue => group.push(Self::Lebesgue),
+                        Self::Lebesgue | Self::Counting => group.push(r.clone()),
                         Self::Product(parts) if parts.len() == first.len() => {
                             let j = if key.is_some() {
                                 parts.iter().position(|(name, _)| name == key)?
@@ -4488,14 +4491,15 @@ impl SuperpositionReference {
                 }
             }
         }
+        if counting && !lattices.contains(&(1., 0.)) {
+            lattices.push((1., 0.));
+        }
         Some(if !lattices.is_empty() {
             Self::IntegerLocations(atoms, lattices)
         } else if continuous && !atoms.is_empty() {
             Self::Mixed(atoms)
         } else if continuous {
             Self::Lebesgue
-        } else if counting {
-            Self::Counting
         } else {
             Self::Atoms(atoms)
         })
@@ -4586,9 +4590,99 @@ fn promoted_input(m: &Module, id: NodeId) -> bool {
         if r.ns == RefNs::SelfMod && crate::canon::promoted_input_names(m).contains(&r.name))
 }
 
+fn location_terms(m: &Module, id: NodeId) -> Option<Vec<(NodeId, f64)>> {
+    // Collect coefficients of equal terms. Fold a scale only
+    // when the arithmetic is exact, so rounding cannot erase
+    // a dependence on a continuous input.
+    let mut pending = vec![(id, 1_f64)];
+    let mut terms: Vec<(NodeId, f64)> = vec![];
+    while let Some((x, weight)) = pending.pop() {
+        if let Node::Call(c) = m.node(resolve_ref(m, x).0) {
+            match (c.head.builtin(), c.args.as_ref()) {
+                (Some(op @ (BuiltinId::Add | BuiltinId::Sub)), [a, b]) => {
+                    let sign = if op == BuiltinId::Sub {
+                        -weight
+                    } else {
+                        weight
+                    };
+                    pending.extend([(*a, weight), (*b, sign)]);
+                    continue;
+                }
+                (Some(BuiltinId::Neg), [a]) => {
+                    pending.push((*a, -weight));
+                    continue;
+                }
+                (Some(BuiltinId::Mul), [a, b]) => {
+                    let factor = static_real(m, *a)
+                        .map(|k| (*b, k))
+                        .or_else(|| static_real(m, *b).map(|k| (*a, k)));
+                    if let Some((term, k)) = factor {
+                        let w = weight * k;
+                        if w.is_normal() && weight.mul_add(k, -w) == 0. {
+                            pending.push((term, w));
+                            continue;
+                        }
+                    }
+                }
+                (Some(BuiltinId::Divide), [a, b]) => {
+                    if let Some(k) = static_real(m, *b) {
+                        let w = weight / k;
+                        if w.is_normal() && w.mul_add(k, -weight) == 0. {
+                            pending.push((*a, w));
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((_, old)) = terms.iter_mut().find(|(y, _)| m.structural_eq(x, *y)) {
+            let sum = *old + weight;
+            if sum - *old != weight || sum - weight != *old {
+                return None;
+            }
+            *old = sum;
+        } else {
+            terms.push((x, weight));
+        }
+    }
+    Some(terms)
+}
+
+// A nonconstant polynomial has finite fibres. Require the same argument
+// in each monomial and distinct degrees after exact cancellation.
+fn polynomial_argument(m: &Module, id: NodeId) -> Option<NodeId> {
+    let mut argument = None;
+    let mut degrees = Vec::new();
+    for (term, coefficient) in location_terms(m, id)? {
+        if coefficient == 0. || static_real(m, term).is_some() {
+            continue;
+        }
+        let mut factors = vec![term];
+        let mut degree = 0;
+        while let Some(x) = factors.pop() {
+            if let Some(product) = graph::expect_call(m, resolve_ref(m, x).0, BuiltinId::Mul)
+                && product.args.len() == 2
+            {
+                factors.extend_from_slice(&product.args);
+            } else {
+                if !m.structural_eq(*argument.get_or_insert(x), x) {
+                    return None;
+                }
+                degree += 1;
+            }
+        }
+        if degrees.contains(&degree) {
+            return None;
+        }
+        degrees.push(degree);
+    }
+    argument
+}
+
 // A map with countable fibres cannot take an uncountable set of
 // locations to a countable one. Follow it back to a real input.
-fn spans_reals(m: &Module, mut id: NodeId) -> bool {
+fn spans_reals(m: &Module, mut id: NodeId, inputs: &[Ref]) -> bool {
     for _ in 0..=m.node_count() {
         if matches!(
             input_domain(m, id),
@@ -4602,6 +4696,14 @@ fn spans_reals(m: &Module, mut id: NodeId) -> bool {
             return true;
         }
         let node = resolve_ref(m, id).0;
+        if matches!(m.node(id), Node::Ref(r) if inputs.contains(r))
+            && graph::draw_argument(m, node).is_some()
+        {
+            return matches!(
+                m.type_of(id).or_else(|| m.type_of(node)),
+                Some(Type::Scalar(ScalarType::Real))
+            );
+        }
         if promoted_input(m, id) {
             return matches!(m.node(node), Node::Lit(Scalar::Real(_)));
         }
@@ -4619,7 +4721,19 @@ fn spans_reals(m: &Module, mut id: NodeId) -> bool {
                 };
                 return matches!(c.args.as_ref(),[a,b] if matches!((static_real(m,*a),static_real(m,*b)),(Some(x),Some(y)) if x<y));
             }
-            (op, [x]) if crate::invert::is_scalar_bijection(op) || op == BuiltinId::Abs => id = *x,
+            (op, [x])
+                if crate::invert::is_scalar_bijection(op)
+                    || matches!(
+                        op,
+                        BuiltinId::Abs
+                            | BuiltinId::Sin
+                            | BuiltinId::Cos
+                            | BuiltinId::Tan
+                            | BuiltinId::Cosh
+                    ) =>
+            {
+                id = *x
+            }
             (BuiltinId::Mul | BuiltinId::Add, [x, y]) if m.structural_eq(*x, *y) => id = *x,
             (BuiltinId::Pow, [x, c])
                 if static_real(m, *c).is_some_and(|p| p != 0. && p.is_finite()) =>
@@ -4632,7 +4746,7 @@ fn spans_reals(m: &Module, mut id: NodeId) -> bool {
                     .iter()
                     .copied()
                     .chain(call.named.iter().map(|a| a.value))
-                    .any(|x| spans_reals(m, x));
+                    .any(|x| spans_reals(m, x, inputs));
             }
             (BuiltinId::Add | BuiltinId::Sub | BuiltinId::Mul | BuiltinId::Divide, [x, y]) => {
                 // Fix an independent integer input at a nonzero image.
@@ -4648,6 +4762,10 @@ fn spans_reals(m: &Module, mut id: NodeId) -> bool {
                     && let Some(c) = static_real(m, *x)
                 {
                     (*y, c)
+                } else if matches!(op, BuiltinId::Add | BuiltinId::Sub)
+                    && let Some(arg) = polynomial_argument(m, id)
+                {
+                    (arg, 1.)
                 } else {
                     return false;
                 };
@@ -4667,7 +4785,7 @@ fn spans_reals(m: &Module, mut id: NodeId) -> bool {
 // A finite choice between countable sets is countable for any selector.
 fn unresolved_location(m: &Module, id: NodeId) -> bool {
     if promoted_input(m, id) {
-        return spans_reals(m, id);
+        return spans_reals(m, id, &[]);
     }
     let Node::Call(call) = m.node(resolve_ref(m, id).0) else {
         return false;
@@ -4700,66 +4818,12 @@ fn unresolved_location(m: &Module, id: NodeId) -> bool {
         {
             false
         }
-        (Some(BuiltinId::Add | BuiltinId::Sub | BuiltinId::Neg), _) => {
-            // Collect coefficients of equal terms. Fold a scale only
-            // when the arithmetic is exact, so rounding cannot erase
-            // a dependence on a continuous input.
-            let mut pending = vec![(id, 1_f64)];
-            let mut terms: Vec<(NodeId, f64)> = vec![];
-            while let Some((x, weight)) = pending.pop() {
-                if let Node::Call(c) = m.node(resolve_ref(m, x).0) {
-                    match (c.head.builtin(), c.args.as_ref()) {
-                        (Some(op @ (BuiltinId::Add | BuiltinId::Sub)), [a, b]) => {
-                            let sign = if op == BuiltinId::Sub {
-                                -weight
-                            } else {
-                                weight
-                            };
-                            pending.extend([(*a, weight), (*b, sign)]);
-                            continue;
-                        }
-                        (Some(BuiltinId::Neg), [a]) => {
-                            pending.push((*a, -weight));
-                            continue;
-                        }
-                        (Some(BuiltinId::Mul), [a, b]) => {
-                            let factor = static_real(m, *a)
-                                .map(|k| (*b, k))
-                                .or_else(|| static_real(m, *b).map(|k| (*a, k)));
-                            if let Some((term, k)) = factor {
-                                let w = weight * k;
-                                if w.is_normal() && weight.mul_add(k, -w) == 0. {
-                                    pending.push((term, w));
-                                    continue;
-                                }
-                            }
-                        }
-                        (Some(BuiltinId::Divide), [a, b]) => {
-                            if let Some(k) = static_real(m, *b) {
-                                let w = weight / k;
-                                if w.is_normal() && w.mul_add(k, -weight) == 0. {
-                                    pending.push((*a, w));
-                                    continue;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some((_, old)) = terms.iter_mut().find(|(y, _)| m.structural_eq(x, *y)) {
-                    let sum = *old + weight;
-                    if sum - *old != weight || sum - weight != *old {
-                        return true;
-                    }
-                    *old = sum;
-                } else {
-                    terms.push((x, weight));
-                }
-            }
-            terms
-                .iter()
-                .any(|&(x, weight)| weight != 0. && unresolved_location(m, x))
-        }
+        (Some(BuiltinId::Add | BuiltinId::Sub | BuiltinId::Neg), _) => location_terms(m, id)
+            .is_none_or(|terms| {
+                terms
+                    .iter()
+                    .any(|&(x, weight)| weight != 0. && unresolved_location(m, x))
+            }),
         (Some(BuiltinId::Pow), [_, c]) if static_real(m, *c) == Some(0.) => false,
         (Some(BuiltinId::Integer | BuiltinId::Floor | BuiltinId::Ceil), _) => false,
         _ => call
@@ -4771,17 +4835,19 @@ fn unresolved_location(m: &Module, id: NodeId) -> bool {
     }
 }
 
-fn kernel_location_error(m: &Module, id: NodeId) -> Option<&'static str> {
+fn kernel_location_error(m: &Module, id: NodeId, inputs: &[Ref]) -> Option<&'static str> {
     let Node::Call(call) = m.node(resolve_ref(m, id).0) else {
         return None;
     };
     if let CallHead::User(head) = call.head
         && let Some(kernel) = crate::kernel::resolve_reified(m, head)
     {
-        return kernel_location_error(m, kernel.body);
+        let mut bound = inputs.to_vec();
+        bound.extend(kernel.inputs.iter().map(|(_, r)| *r));
+        return kernel_location_error(m, kernel.body, &bound);
     }
     if let Some(base) = reference_base(call) {
-        return kernel_location_error(m, base);
+        return kernel_location_error(m, base, inputs);
     }
     match call.head.builtin() {
         Some(BuiltinId::Superpose | BuiltinId::Joint | BuiltinId::Record) => call
@@ -4789,14 +4855,18 @@ fn kernel_location_error(m: &Module, id: NodeId) -> Option<&'static str> {
             .iter()
             .copied()
             .chain(call.named.iter().map(|a| a.value))
-            .find_map(|a| kernel_location_error(m, a)),
-        Some(BuiltinId::Iid | BuiltinId::Relabel | BuiltinId::Locscale) => {
-            call.args.first().and_then(|&a| kernel_location_error(m, a))
-        }
-        Some(BuiltinId::Pushfwd) => call.args.get(1).and_then(|&a| kernel_location_error(m, a)),
+            .find_map(|a| kernel_location_error(m, a, inputs)),
+        Some(BuiltinId::Iid | BuiltinId::Relabel | BuiltinId::Locscale) => call
+            .args
+            .first()
+            .and_then(|&a| kernel_location_error(m, a, inputs)),
+        Some(BuiltinId::Pushfwd) => call
+            .args
+            .get(1)
+            .and_then(|&a| kernel_location_error(m, a, inputs)),
         Some(BuiltinId::Dirac) => {
             let value = named_or_positional(m, call, "value")?;
-            if spans_reals(m, value) {
+            if spans_reals(m, value, inputs) {
                 Some("no density exists for a kernel with uncountably many point locations")
             } else if unresolved_location(m, value) {
                 Some("unsupported reference: cannot determine the kernel's point locations")
@@ -5058,6 +5128,23 @@ fn superposition_reference(
     result
 }
 
+// Total masses are nonnegative. Decide exact zeros without multiplying
+// small positive weights or treating a promoted input as a constant.
+fn zero_mass(m: &Module, id: NodeId) -> bool {
+    if promoted_input(m, id) {
+        return false;
+    }
+    match m.node(resolve_ref(m, id).0) {
+        Node::Call(c) if c.head.builtin() == Some(BuiltinId::Add) => {
+            c.args.iter().all(|&x| zero_mass(m, x))
+        }
+        Node::Call(c) if c.head.builtin() == Some(BuiltinId::Mul) => {
+            c.args.iter().any(|&x| zero_mass(m, x))
+        }
+        _ => static_real(m, id) == Some(0.),
+    }
+}
+
 /// `logdensityof(normalize(M), v)` = `logdensityof(M, v) - logZ`, where
 /// `Z = totalmass(M)` must be a **closed-form** deterministic expression — never
 /// the `totalmass` query op, which is OUT of FlatPDL (measures are not values).
@@ -5130,10 +5217,7 @@ fn lower_normalize(
     if let Some(c) = graph::expect_call(m, node, BuiltinId::Normalize)
         && let Some(base) = c.args.first()
         && let Some(weighted) = graph::expect_call(m, resolve_ref(m, *base).0, BuiltinId::Weighted)
-        && weighted
-            .args
-            .first()
-            .is_some_and(|&w| static_real(m, w) == Some(0.))
+        && weighted.args.first().is_some_and(|&w| zero_mass(m, w))
     {
         return Err(refuse(node, m, "normalize requires nonzero total mass"));
     }
@@ -5422,9 +5506,12 @@ fn lower_normalize(
     // For scalar weights the mass of the sum is Σ wᵢ Mᵢ(Ω).
     // Only unit-mass terms contribute their weight alone.
     if let Some(weights) = weighted_component_masses(m, m_inner_resolved) {
+        let z = fold_add(m, &weights);
+        if zero_mass(m, z) {
+            return Err(refuse(node, m, "normalize requires nonzero total mass"));
+        }
         let sup_density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
-        let z = fold_add(m, &weights);
         let log_z = graph::call(m, BuiltinId::Log, &[z]);
         return Ok(graph::call(m, BuiltinId::Sub, &[sup_density, log_z]));
     }

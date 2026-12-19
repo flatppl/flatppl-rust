@@ -929,8 +929,31 @@ lp=logdensityof(K(1,0.25),0.5)"
 }
 
 #[test]
+fn normalization_requires_positive_total_mass_across_all_levels() {
+    for law in [
+        "weighted(0.0,Normal(0.0,1.0))",
+        "superpose(weighted(0.0,Normal(0.0,1.0)),weighted(0.5,superpose(weighted(0.0,Normal(1.0,1.0)),weighted(0.0,Normal(2.0,1.0)))))",
+    ] {
+        let why = refusal(&format!("s=densityof(normalize({law}),0.0)"));
+        assert!(
+            why.contains("normalize requires nonzero total mass"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
 fn applications_and_images_require_a_proven_reference() {
-    for location in ["mu", "1.0-2.0*mu", "mu*mu", "exp(mu)"] {
+    for location in [
+        "mu",
+        "1.0-2.0*mu",
+        "mu*mu",
+        "exp(mu)",
+        "mu*mu+mu",
+        "sin(mu)",
+        "0.25+mu-0.5*mu",
+        "cos(mu)*cos(mu)-cos(mu)",
+    ] {
         let why = refusal(&format!(
             "mu=elementof(reals)
 K=functionof(Dirac({location}),mu)
@@ -941,7 +964,14 @@ lp=logdensityof(K(0.25),0.25)"
             "{why}"
         );
     }
-    for location in ["mu*mu+mu", "sin(mu)", "ifelse(mu>0.0,mu,0.0)"] {
+    let why = refusal(
+        "m ~ Normal(0.0,1.0)\nK=functionof(superpose(Dirac(m),Uniform(interval(0.0,4.0))),m)\ns=densityof(K(0.75),0.75)",
+    );
+    assert!(
+        why.contains("no density exists") && why.contains("uncountably"),
+        "{why}"
+    );
+    for location in ["sin(mu)^2+cos(mu)^2", "ifelse(mu>0.0,mu,0.0)"] {
         let why = refusal(&format!(
             "mu=elementof(reals)\nK=functionof(Dirac({location}),mu)\nlp=logdensityof(K(0.5),0.75)"
         ));
@@ -1388,6 +1418,21 @@ s=densityof(superpose(weighted(0.3,{law}),weighted(0.7,Dirac({atom}))),{point})"
             }
         }
     }
+    for law in [
+        "joint(Poisson(1.5),Poisson(1.5))",
+        "iid(Poisson(1.5),2)",
+        "Poisson.([1.5,1.5])",
+        "Poisson.(fill(1.5,2))",
+    ] {
+        let a = format!("weighted(0.3,{law})");
+        let b = "weighted(0.7,joint(Dirac(0.5),Dirac(0)))";
+        for terms in [format!("{a},{b}"), format!("{b},{a}")] {
+            for (point, mass) in [("[0.5,0.0]", 0.7), ("[0,0]", 0.3 * p00), ("[0.5,1.0]", 0.)] {
+                add(format!("s=densityof(superpose({terms}),{point})"), mass);
+            }
+        }
+    }
+    add("s=densityof(normalize(superpose(weighted(0.5,Normal(0.0,1.0)),weighted(0.5,superpose(weighted(0.0,Normal(1.0,1.0)),weighted(0.0,Normal(2.0,1.0)))))),0.0)".into(),phi(0.));
     add("s=densityof(normalize(superpose(weighted(0.3,iid(Poisson(1.5),2)),weighted(0.7,superpose(Dirac([0,0]),Dirac([1,1]))))),[0,0])".into(),
         (0.3*p00+0.7)/1.7);
     add("s=densityof(superpose(weighted(0.3,joint(a=Poisson(1.5),b=Bernoulli(0.4))),weighted(0.7,Dirac(record(a=0,b=1)))),record(a=0,b=1))".into(),
