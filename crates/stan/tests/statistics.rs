@@ -9,6 +9,10 @@ fn emit(source: &str, enabled: bool) -> StanProgram {
             .all(|d| d.severity != flatppl_infer::Severity::Error),
         "{diagnostics:?}"
     );
+    emit_inferred(&m, enabled)
+}
+
+fn emit_inferred(m: &flatppl_core::Module, enabled: bool) -> StanProgram {
     let options = EmitOptions {
         target: Some("lik".into()),
         reduce: Reduce {
@@ -16,7 +20,7 @@ fn emit(source: &str, enabled: bool) -> StanProgram {
         },
         ..Default::default()
     };
-    flatppl_stan::emit(&m, &options).unwrap()
+    flatppl_stan::emit(m, &options).unwrap()
 }
 
 const MODEL: &str = r#"flatppl_compat = "0.1"
@@ -92,10 +96,19 @@ fn skips_scoring_inputs_and_unsupported_laws() {
         "mu = mu, sigma = sigma), record",
         "mu = mu, sigma = sigma, obs = samples), record",
     );
+    // The source boundary is invalid. The reduction must also stay off
+    // when given the annotated graph directly.
+    let mut m = flatppl_syntax::parse(&promoted).unwrap();
+    let diagnostics = flatppl_infer::infer(&mut m);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("boundary input `samples` has fixed phase")
+    );
+    assert_eq!(emit_inferred(&m, true).code, emit_inferred(&m, false).code);
     let other_law = MODEL.replace("Normal(sigma = sigma, mu = mu)", "Cauchy(mu, sigma)");
-    for source in [promoted, other_law] {
-        assert_eq!(emit(&source, true).code, emit(&source, false).code);
-    }
+    assert_eq!(emit(&other_law, true).code, emit(&other_law, false).code);
 }
 
 /// A `logdensityof` target scores its free inputs as a likelihood does: the

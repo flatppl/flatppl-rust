@@ -195,9 +195,21 @@ fn reified_coefficient_aliases_remain_inside_the_integral() {
 
 #[test]
 fn extra_argument_keeps_the_ambient_value_of_the_boundary_name() {
-    let pir = determinize_pir(
+    // The source is now a static error, but lowering an annotated graph
+    // must still preserve the ambient coefficient when substituting x.
+    let mut m = flatppl_syntax::parse(
         "x = 1.0\na = elementof(reals)\nf = functionof(polynomial([a, 1.0], x), x=x, a=a)\nI = weighted(f, Lebesgue(interval(0, 1)), x)\nlp = logdensityof(normalize(I), 0.25)",
+    ).unwrap();
+    let diagnostics = flatppl_infer::infer(&mut m);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("boundary input `x` has fixed phase")
     );
+    let out = determinize(&m).expect("must lower");
+    assert!(is_flatpdl(&out).is_ok());
+    let pir = flatppl_flatpir::write(&out);
     // The supplied coefficient is x = 1, independently of f's first argument.
     assert_eq!(normalizer_mass(&pir), 1.5);
 }

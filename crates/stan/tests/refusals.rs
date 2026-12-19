@@ -1669,9 +1669,9 @@ fn normalize_weighted_unbounded_parameter_is_not_yet() {
 
 #[test]
 fn keyword_call_of_a_valued_input_is_not_yet() {
-    // `b = 3.0` has its own value: the body would read it, not `point.b`.
+    // `b` has its own draw: the body would read it, not `point.b`.
     let r = refuse_with(
-        "x = [0.5, -1.0, 2.0]\ny_data = [1.1, -0.4, 2.7]\nw_data = [1.0, 0.5, 2.0]\nb = 3.0\n\
+        "x = [0.5, -1.0, 2.0]\ny_data = [1.1, -0.4, 2.7]\nw_data = [1.0, 0.5, 2.0]\nb ~ Normal(3.0, 1.0)\n\
          prior = joint(b = Normal(0, 1))\n\
          log_lik = functionof(((m, v) -> logdensityof(Normal(m, 1), v)).(b .+ x, y_data), b = b)\n\
          post = logweighted(point -> sum(w_data .* log_lik(b = point.b)), prior)\n",
