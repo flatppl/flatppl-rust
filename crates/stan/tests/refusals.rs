@@ -3112,10 +3112,8 @@ fn a_fill_of_a_row_vector_is_not_yet() {
 }
 
 #[test]
-fn a_dirac_row_atom_of_vectors_is_not_yet() {
-    // `row_fill` reads the size form `[1, T]`; the row test compares each
-    // element with the atom value, so the value must be a scalar.
-    let r = refuse_with(
+fn a_dirac_row_atom_of_vectors_has_a_different_variate_space() {
+    let mut module = flatppl_syntax::parse(
         "M = 4\nT = 3\ny_obs = rowstack([[0, 1, 1], [0, 0, 0], [1, 1, 0], [0, 0, 0]])\n\
          omega ~ Uniform(unitinterval)\nmean_p ~ iid(Uniform(unitinterval), T)\n\
          sigma ~ Uniform(interval(0, 5))\neps_raw ~ iid(Normal(0, 1), M)\n\
@@ -3126,13 +3124,15 @@ fn a_dirac_row_atom_of_vectors_is_not_yet() {
          prior = lawof(record(omega = omega, mean_p = mean_p, sigma = sigma, eps_raw = eps_raw))\n\
          L = likelihoodof(kernelof(record(y = y), omega = omega, mean_p = mean_p, sigma = sigma, \
          eps_raw = eps_raw), record(y = splitblocks(y_obs, [1, T])))\npost = bayesupdate(L, prior)\n",
-        Some("post"),
-    );
-    assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
+    ).unwrap();
+    let errors = flatppl_infer::infer(&mut module);
     assert!(
-        r.reason
-            .contains("a `Dirac` row atom whose value is not a scalar"),
-        "{r}"
+        errors
+            .iter()
+            .any(|d| d.severity == flatppl_infer::Severity::Error
+                && d.message.contains("common variate space")
+                && d.message.contains("array of array of boolean")),
+        "{errors:?}"
     );
 }
 

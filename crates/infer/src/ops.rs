@@ -918,6 +918,8 @@ fn op_rule(
             }
             if bad {
                 Type::Failed("superpose argument is not a measure".into())
+            } else if let Some(failed) = crate::boundary::refuse_mismatched_summands(inf, args) {
+                failed
             } else {
                 fresh_measure(arg_ty(args, 0))
             }

@@ -242,6 +242,33 @@ pub(crate) fn refuse_bad_likelihood_point(
     check_point_types(inf, name, what, at, &interface, &declared, &point_ty)
 }
 
+/// Summands can have different supports within a common variate space.
+/// A deferred dimension in the first summand may hide a later mismatch.
+pub(crate) fn refuse_mismatched_summands(
+    inf: &mut Inferencer<'_, '_>,
+    args: &[ArgInfo],
+) -> Option<Type> {
+    for (i, (at, ty, _)) in args.iter().enumerate() {
+        let Type::Measure { domain, .. } = ty else {
+            continue;
+        };
+        for (_, other, _) in &args[..i] {
+            if let Type::Measure { domain: prior, .. } = other
+                && mismatched(prior, domain, false)
+            {
+                let message = format!(
+                    "`superpose` requires a common variate space (spec §06), got {} and {}",
+                    show(inf, prior),
+                    show(inf, domain),
+                );
+                inf.diags.push(crate::Diagnostic::error_at(*at, message));
+                return Some(Type::Failed("incompatible variate spaces".into()));
+            }
+        }
+    }
+    None
+}
+
 /// `densityof(M, x)` and `logdensityof(M, x)` evaluate the density of `M` at a
 /// point of its variate space (spec §06), and `logdensityof.(M, grid)` does so at
 /// each grid element. A point whose shape or structure no variate of `M` has is a
