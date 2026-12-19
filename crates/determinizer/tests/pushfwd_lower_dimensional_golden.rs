@@ -932,6 +932,10 @@ lp=logdensityof(K(1,0.25),0.5)"
 fn normalization_requires_positive_total_mass_across_all_levels() {
     for law in [
         "weighted(0.0,Normal(0.0,1.0))",
+        "weighted(0.5,weighted(0.0,Normal(0.0,1.0)))",
+        "weighted(3.0,superpose(weighted(0.0,Normal(0.0,1.0)),weighted(0.0,Normal(1.0,1.0))))",
+        "weighted(1.0-1.0,Normal(0.0,1.0))",
+        "weighted(1.0/2.0-0.5,Normal(0.0,1.0))",
         "superpose(weighted(0.0,Normal(0.0,1.0)),weighted(0.5,superpose(weighted(0.0,Normal(1.0,1.0)),weighted(0.0,Normal(2.0,1.0)))))",
     ] {
         let why = refusal(&format!("s=densityof(normalize({law}),0.0)"));
@@ -945,6 +949,7 @@ fn normalization_requires_positive_total_mass_across_all_levels() {
 #[test]
 fn a_null_boundary_of_one_summand_can_carry_an_atom() {
     for law in [
+        "superpose(weighted(0.0,Dirac(0.0)),Dirac(0.0),Exponential(1.0))",
         "superpose(Dirac(0.0),Exponential(1.0))",
         "superpose(Exponential(1.0),Dirac(0.0))",
     ] {
@@ -1066,6 +1071,51 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         cases.push((src, flatppl_syntax::print(&out), want));
     };
     let mut score = |query: &str, value| add(format!("{SIMPLEX}{MIX}s=densityof({query})"), value);
+    // The box cut either removes the simplex or leaves it disjoint
+    // from the far box. Exactly one unit density remains at each point.
+    let mix = "superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(2.0,4.0),2)))";
+    let unit = "Uniform(cartpow(unitinterval,2))";
+    let far = "Uniform(cartpow(interval(5.0,6.0),2))";
+    for (cut, other, point) in [
+        ("cartpow(interval(0.0,0.4),2)", unit, "[0.2,0.2]"),
+        ("cartpow(interval(0.6,1.0),2)", unit, "[0.7,0.7]"),
+        (
+            "cartprod(interval(0.0,0.4),interval(0.0,0.4))",
+            unit,
+            "[0.2,0.2]",
+        ),
+        (
+            "cartprod(interval(1.5,4.5),interval(0.0,4.5))",
+            unit,
+            "[0.5,0.5]",
+        ),
+        ("cartpow(interval(0.0,1.0),2)", far, "[0.25,0.75]"),
+        ("cartpow(interval(0.3,0.7),2)", far, "[0.5,0.5]"),
+    ] {
+        let part = format!("truncate({mix},{cut})");
+        for pair in [format!("{part},{other}"), format!("{other},{part}")] {
+            score(&format!("superpose({pair}),{point}"), 1.);
+        }
+    }
+    score(
+        &format!(
+            "superpose(truncate(truncate({mix},cartpow(interval(0.0,3.5),2)),cartpow(unitinterval,2)),{far}),[0.25,0.75]"
+        ),
+        1.,
+    );
+    let dir = mix.replace("Uniform(stdsimplex(2))", "Dirichlet([2.0,3.0])");
+    score(
+        &format!("superpose(truncate({dir},cartpow(interval(0.0,0.4),2)),{unit}),[0.2,0.2]"),
+        1.,
+    );
+    for w in ["0.0", "1.0-1.0"] {
+        score(
+            &format!(
+                "pushfwd(fn(log(_)),superpose(weighted({w},Dirac(0.0)),Exponential(1.0))),log(0.5)"
+            ),
+            0.5 * (-0.5_f64).exp(),
+        );
+    }
     for (m, x, v) in [
         ("pushfwd(fn(get(_,[1])),iid(D,2))", "[[0.25,0.75]]", 1.),
         (
@@ -1570,6 +1620,19 @@ s=densityof(K(2),{x})"
         ),
         phi(0.25) * (-0.25_f64).exp(),
     );
+
+    // At x=1.5 the promoted input u=x*x is 2.25. Both callbacks
+    // capture the same y, so the two terms sum to 0.1 - 0.4 + 2y.
+    let z = (0.7_f64 - 2.25) / 3.;
+    let native = -0.5 * (z * z + (2. * PI).ln()) - 3_f64.ln() + 1.1;
+    for boundary in ["", "inputs=(y,u,r,z,x)\n"] {
+        add(
+            format!(
+                "x=1.5\nu=x*x\ny=0.7\nz=elementof(reals)\nr=[0.1,-0.4]\nf=functionof(z+y,t=z)\n{boundary}s=logdensityof(Normal(u,3.0),y)+sum(f.(r))"
+            ),
+            native,
+        );
+    }
 
     // Only the emitted expression crosses this boundary. The oracles above
     // use the base laws and the number of independent coordinates.

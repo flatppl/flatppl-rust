@@ -107,6 +107,36 @@ fn scoring_inputs_cannot_bind_fixed_samples() {
 }
 
 #[test]
+fn scoring_inputs_are_not_reduced_to_data_summaries() {
+    let source = MODEL
+        .replace(
+            "samples = [999999.75, 1000000.0, 1000000.25]",
+            "samples = elementof(cartpow(reals,3))",
+        )
+        .replace(
+            "mu = mu, sigma = sigma), record",
+            "mu = mu, sigma = sigma, obs = samples), record",
+        );
+    let mut m = flatppl_syntax::parse(&source).unwrap();
+    let diagnostics = flatppl_infer::infer(&mut m);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for sufficient in [false, true] {
+        let options = EmitOptions {
+            target: Some("lik".into()),
+            reduce: Reduce { sufficient },
+            ..Default::default()
+        };
+        let error = flatppl_stan::emit(&m, &options).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("reads `samples`, a parameter of the target"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_laws_retain_the_original_score() {
     let other_law = MODEL.replace("Normal(sigma = sigma, mu = mu)", "Cauchy(mu, sigma)");
     assert_eq!(emit(&other_law, true).code, emit(&other_law, false).code);

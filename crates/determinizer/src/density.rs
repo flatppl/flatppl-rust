@@ -3348,6 +3348,7 @@ fn reference_base(call: &Call) -> Option<NodeId> {
 // difference alone says nothing about a corner or a gap.
 #[derive(Clone)]
 enum Region {
+    Empty,
     Point,
     Union(Vec<Self>),
     Box(Vec<(f64, f64)>),
@@ -3510,6 +3511,11 @@ impl Region {
 
     // A cut on a sum intersects each region, never the hull of their union.
     fn restrict(self, cut: &[(f64, f64)]) -> Self {
+        if matches!(self, Self::Empty)
+            || matches!(self, Self::Sum { .. }) && self.meets_box(cut) == Some(false)
+        {
+            return Self::Empty;
+        }
         if let Self::Union(parts) = self {
             return Self::Union(parts.into_iter().map(|p| p.restrict(cut)).collect());
         }
@@ -3540,7 +3546,7 @@ impl Region {
             *l = l.max(a);
             *h = h.min(b);
             if *l >= *h {
-                return Self::Unknown;
+                return Self::Empty;
             }
         }
         Self::Box(bounds)
@@ -3781,6 +3787,9 @@ impl Region {
     }
 
     fn conflict(&self, other: &Self) -> Option<bool> {
+        if matches!(self, Self::Empty) || matches!(other, Self::Empty) {
+            return Some(false);
+        }
         if let Self::Union(parts) = self {
             let mut answer = Some(false);
             for part in parts {
@@ -5149,18 +5158,47 @@ fn superposition_reference(
 
 // Total masses are nonnegative. Decide exact zeros without multiplying
 // small positive weights or treating a promoted input as a constant.
-fn zero_mass(m: &Module, id: NodeId) -> bool {
-    if promoted_input(m, id) {
-        return false;
+fn zero_mass(m: &mut Module, id: NodeId) -> bool {
+    if let Some(value) = static_real(m, id) {
+        return value == 0.;
     }
-    match m.node(resolve_ref(m, id).0) {
-        Node::Call(c) if c.head.builtin() == Some(BuiltinId::Add) => {
-            c.args.iter().all(|&x| zero_mass(m, x))
+    if let Some(c) = graph::expect_call(m, id, BuiltinId::Mul) {
+        return c.args.clone().iter().any(|&x| zero_mass(m, x));
+    }
+    matches!(
+        crate::canon::folded_scalar(m, id),
+        Some(Scalar::Int(0) | Scalar::Real(0.))
+    )
+}
+
+// Prove zero mass on the whole space or at one location. A zero weight
+// keeps its reference, but cannot charge an excluded point of a map.
+fn zero_measure(m: &mut Module, law: NodeId, at: Option<f64>) -> bool {
+    let node = resolve_ref_chain(m, law).0;
+    let Node::Call(c) = m.node(node).clone() else {
+        return false;
+    };
+    match (c.head.builtin(), c.args.as_ref()) {
+        (Some(BuiltinId::Weighted), [w, inner]) => zero_mass(m, *w) || zero_measure(m, *inner, at),
+        (Some(BuiltinId::Logweighted), [w, inner]) => {
+            static_real(m, *w) == Some(f64::NEG_INFINITY) || zero_measure(m, *inner, at)
         }
-        Node::Call(c) if c.head.builtin() == Some(BuiltinId::Mul) => {
-            c.args.iter().any(|&x| zero_mass(m, x))
+        (Some(BuiltinId::Superpose), parts) if !parts.is_empty() => {
+            parts.iter().all(|&part| zero_measure(m, part, at))
         }
-        _ => static_real(m, id) == Some(0.),
+        (Some(BuiltinId::Truncate), [inner, _]) => zero_measure(m, *inner, at),
+        (Some(BuiltinId::Normalize), [inner]) if at.is_some() => zero_measure(m, *inner, at),
+        _ => at.is_some_and(
+            |x| match superposition_reference(m, node, &mut Vec::new()) {
+                Some(SuperpositionReference::Atoms(xs) | SuperpositionReference::Mixed(xs)) => {
+                    !xs.contains(&x)
+                }
+                Some(SuperpositionReference::Lebesgue) => {
+                    flatppl_infer::measure_chart(m, node) == flatppl_infer::MeasureChart::Deficit(0)
+                }
+                _ => false,
+            },
+        ),
     }
 }
 
@@ -5233,10 +5271,9 @@ fn lower_normalize(
     v: NodeId,
     atoms: &[f64],
 ) -> Result<NodeId, RefuseError> {
-    if let Some(c) = graph::expect_call(m, node, BuiltinId::Normalize)
-        && let Some(base) = c.args.first()
-        && let Some(weighted) = graph::expect_call(m, resolve_ref(m, *base).0, BuiltinId::Weighted)
-        && weighted.args.first().is_some_and(|&w| zero_mass(m, w))
+    if let Some(base) =
+        graph::expect_call(m, node, BuiltinId::Normalize).and_then(|c| c.args.first().copied())
+        && zero_measure(m, base, None)
     {
         return Err(refuse(node, m, "normalize requires nonzero total mass"));
     }
@@ -6704,7 +6741,11 @@ fn mixed_preimage(
     let mut at = None;
     for location in atoms {
         let c = m.alloc(Node::Lit(Scalar::Real(location)));
-        let back = image(m, c)?;
+        let back = match image(m, c) {
+            Ok(back) => back,
+            Err(_) if zero_measure(m, base, Some(location)) => continue,
+            Err(e) => return Err(e),
+        };
         let hit = lattice_test(m, v, back, domain);
         point = graph::call(m, BuiltinId::Ifelse, &[hit, c, point]);
         at = Some(match at {
