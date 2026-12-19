@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
+use flatppl_core::graph::standard_member_of_ref;
 use flatppl_core::{
     BindingId, Call, CallHead, Inputs, Module, NamedKind, Node, NodeId, Phase, Ref, RefNs, Scalar,
     Symbol, Type, ValueSet,
@@ -122,6 +123,9 @@ impl BodyMemo {
                         pending.push(module.binding(binding).rhs);
                     }
                 }
+                // A standard member has a fixed signature for this session.
+                // Its call arguments still contribute to the substitution key.
+                Node::Ref(_) if standard_member_of_ref(module, node).is_some() => continue,
                 Node::Ref(Ref {
                     ns: RefNs::Module(_),
                     ..
@@ -130,7 +134,7 @@ impl BodyMemo {
                     inputs: Some(Inputs::Auto),
                     ..
                 }) => {
-                    // Import resolution and inferred interfaces use enclosing state.
+                    // File imports and inferred interfaces can read enclosing state.
                     return Self {
                         reachable: None,
                         results: Vec::new(),
@@ -1838,4 +1842,27 @@ pub(crate) fn join_phase(a: Phase, b: Phase) -> Phase {
         (Parametric, _) | (_, Parametric) => Parametric,
         (Fixed, Fixed) => Fixed,
     }
+}
+
+#[test]
+fn nested_calls_can_reuse_standard_members_but_not_file_imports() {
+    let module = flatppl_syntax::parse(
+        r#"sf = standard_module("special-functions", "0.1")
+lib = load_module("functions.flatppl")
+f(x) = sf.digamma(x)
+g(x) = lib.digamma(x)
+known(x) = f(x) + f(x)
+loaded(x) = g(x) + g(x)
+"#,
+    )
+    .unwrap();
+    let reusable = |name| {
+        let (_, binding) = module
+            .bindings()
+            .find(|(_, b)| module.resolve(b.name) == name)
+            .unwrap();
+        BodyMemo::new(&module, binding.rhs).reachable.is_some()
+    };
+    assert!(reusable("known"));
+    assert!(!reusable("loaded"));
 }

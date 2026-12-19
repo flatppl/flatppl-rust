@@ -46,6 +46,27 @@ fn errors(diags: &[flatppl_infer::Diagnostic]) -> Vec<&flatppl_infer::Diagnostic
 }
 
 #[test]
+fn repeated_standard_calls_keep_the_argument_shape() {
+    let source = r#"sf = standard_module("special-functions", "0.1")
+f(x) = sf.erf.(x)
+g(x) = f(x) + f(x)
+pair = g([1.0, 2.0])
+triple = g([1.0, 2.0, 3.0])
+"#;
+    let (module, diagnostics) = infer_src(source, Level::Shape);
+    assert!(errors(&diagnostics).is_empty(), "{diagnostics:?}");
+    for (name, n) in [("pair", 2), ("triple", 3)] {
+        assert_eq!(
+            binding_ty(&module, name),
+            Some(&Type::Array {
+                shape: Box::new([Dim::Static(n)]),
+                elem: Box::new(Type::Scalar(ScalarType::Real)),
+            })
+        );
+    }
+}
+
+#[test]
 fn matrix_record_broadcasts_form_tables_with_complex_eigen_columns() {
     let source = "e=standard_module(\"ext-linear-algebra\",\"0.1\")\n\
         A=external(cartpow(cartpow(reals,[3,3]),2))\n\
