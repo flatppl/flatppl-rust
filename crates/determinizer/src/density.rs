@@ -5257,7 +5257,7 @@ fn active_sum(m: &mut Module, law: NodeId, map: Option<NodeId>) -> Result<NodeId
     let count = parts.len();
     let mut active = Vec::with_capacity(count);
     for part in parts {
-        check_weight(m, part)?;
+        check_weights(m, part)?;
         if zero_measure(m, part, MassCheck::Zero) {
             use SuperpositionReference::*;
             match superposition_reference(m, part, &mut Vec::new()) {
@@ -5300,6 +5300,34 @@ fn check_weight(m: &mut Module, law: NodeId) -> Result<(), RefuseError> {
         && scalar_weight(m, w).is_some_and(f64::is_nan)
     {
         return Err(refuse(node, m, "a measure weight cannot be NaN"));
+    }
+    Ok(())
+}
+
+// Check the selected measure before a zero outer weight, an inverse
+// or a mass calculation can discard any of its factors.
+fn check_weights(m: &mut Module, law: NodeId) -> Result<(), RefuseError> {
+    let mut pending = vec![law];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = pending.pop() {
+        let node = resolve_ref_chain(m, id).0;
+        if !seen.insert(node) {
+            continue;
+        }
+        check_weight(m, node)?;
+        let Node::Call(call) = m.node(node) else {
+            continue;
+        };
+        if let (Some(BuiltinId::Ifelse), [cond, left, right]) =
+            (call.head.builtin(), call.args.as_ref())
+            && let Some(take_left) = fixed_condition(m, *cond)
+        {
+            pending.push(if take_left { *left } else { *right });
+            continue;
+        }
+        pending.extend(m.node(node).children().into_iter().filter(|&child| {
+            is_measure_expr_type(m, child) || is_measure_expr_type(m, resolve_ref_chain(m, child).0)
+        }));
     }
     Ok(())
 }
@@ -5376,7 +5404,7 @@ fn lower_normalize(
     if let Some(base) =
         graph::expect_call(m, node, BuiltinId::Normalize).and_then(|c| c.args.first().copied())
     {
-        check_weight(m, base)?;
+        check_weights(m, base)?;
         if zero_measure(m, base, MassCheck::CannotNormalize) {
             return Err(refuse(node, m, "normalize requires nonzero total mass"));
         }
@@ -7062,7 +7090,7 @@ fn lower_pushfwd(
     };
 
     let m_inner = active_sum(m, m_inner, Some(bij_resolved))?;
-    check_weight(m, m_inner)?;
+    check_weights(m, m_inner)?;
     // Extract f_inv and logvol: from an explicit bijection node if present,
     // otherwise synthesise them for a known invertible forward builtin.
     // Structural projection (§06 case 2): `pushfwd(fn(get(_, [sel])), M)` is a

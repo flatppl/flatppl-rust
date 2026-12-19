@@ -970,11 +970,15 @@ fn invalid_weights_are_not_empty_summands() {
     for w in ["0.0*inf", "inf*0.0", "x*0.0", "inf-inf", "0.0/0.0"] {
         let atom = format!("weighted({w},Dirac(0.0))");
         let sum = format!("superpose({atom},Exponential(1.0))");
+        let nested = format!("weighted(0.0,weighted({w},Normal(0.0,1.0)))");
         for law in [
             atom.clone(),
             sum.clone(),
             format!("pushfwd(fn(log(_)),{sum})"),
             format!("normalize({atom})"),
+            format!("superpose({nested},Exponential(1.0))"),
+            format!("normalize(superpose({nested},Exponential(1.0)))"),
+            format!("pushfwd(fn(log(_)),superpose(weighted(0.0,{atom}),Exponential(1.0)))"),
         ] {
             let why = refusal(&format!("x=inf\ns=densityof({law},0.5)"));
             assert!(why.contains("weight cannot be NaN"), "{law} {why}");
