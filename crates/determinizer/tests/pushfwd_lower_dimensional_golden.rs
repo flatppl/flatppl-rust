@@ -1356,7 +1356,58 @@ s=densityof(superpose(weighted(0.3,{law}),weighted(0.7,Dirac({atom}))),{point})"
             );
         }
     }
-    for location in ["0.25+mu+(-mu)", "mu-(mu-0.25)"] {
+    let p00 = (-3_f64).exp();
+    for (points, x, pmf, mass) in [
+        ("superpose(Dirac([0,0]),Dirac([1,1]))", "[0,0]", p00, 1.),
+        (
+            "superpose(Dirac([0,0]),Dirac([1,1]))",
+            "[1,1]",
+            2.25 * p00,
+            1.,
+        ),
+        (
+            "superpose(Dirac([0,0]),Dirac([1,1]))",
+            "[2,0]",
+            1.125 * p00,
+            0.,
+        ),
+        ("iid(Dirac(0),2)", "[0,0]", p00, 1.),
+        ("joint(Dirac(0),Dirac(1))", "[0,1]", 1.5 * p00, 1.),
+        ("Dirac.([0,0])", "[0,0]", p00, 1.),
+        ("Dirac(fill(0,2))", "[0,0]", p00, 1.),
+        ("Dirac([0.0,0.0])", "[0,0]", p00, 1.),
+    ] {
+        for law in ["iid(Poisson(1.5),2)", "joint(Poisson(1.5),Poisson(1.5))"] {
+            let a = format!("weighted(0.3,{law})");
+            let b = format!("weighted(0.7,{points})");
+            for terms in [format!("{a},{b}"), format!("{b},{a}")] {
+                add(
+                    format!("s=densityof(superpose({terms}),{x})"),
+                    0.3 * pmf + 0.7 * mass,
+                );
+            }
+        }
+    }
+    add("s=densityof(normalize(superpose(weighted(0.3,iid(Poisson(1.5),2)),weighted(0.7,superpose(Dirac([0,0]),Dirac([1,1]))))),[0,0])".into(),
+        (0.3*p00+0.7)/1.7);
+    add("s=densityof(superpose(weighted(0.3,joint(a=Poisson(1.5),b=Bernoulli(0.4))),weighted(0.7,Dirac(record(a=0,b=1)))),record(a=0,b=1))".into(),
+        0.3*(-1.5_f64).exp()*0.4+0.7);
+    for point in ["[0,0]", "fill(0,2)"] {
+        add(
+            format!("s=densityof(superpose(Dirac({point}),iid(Normal(0.0,1.0),2)),[0.0,0.0])"),
+            1.,
+        );
+    }
+    for location in [
+        "0.25+mu+(-mu)",
+        "mu-(mu-0.25)",
+        "0.25+mu*1.0-mu",
+        "0.25+2.0*mu-mu-mu",
+        "0.25+0.5*mu+0.5*mu-mu",
+        "0.25+exp(mu)-exp(mu)",
+        "0.25+(mu-mu)*mu",
+        "0.25+mu/2.0-0.5*mu",
+    ] {
         add(
             format!(
                 "mu=elementof(reals)

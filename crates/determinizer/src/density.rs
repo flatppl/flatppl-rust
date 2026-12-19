@@ -4014,48 +4014,15 @@ fn convert_product_density(
     term
 }
 
-// Counting on an array already charges every integral point. Only a
-// counting summand establishes that reference: an integer Dirac beside
-// a real law must still contribute just its own location.
 fn summand_references(
     m: &mut Module,
     measures: &[NodeId],
     path: &mut Vec<NodeId>,
 ) -> Option<Vec<SuperpositionReference>> {
-    use SuperpositionReference as R;
-    fn counting(r: &R) -> bool {
-        match r {
-            R::Counting => true,
-            R::Product(parts) => !parts.is_empty() && parts.iter().all(|(_, p)| counting(p)),
-            _ => false,
-        }
-    }
-    let refs: Vec<_> = measures
+    measures
         .iter()
         .map(|&id| superposition_reference(m, id, path))
-        .collect();
-    if refs.iter().flatten().any(counting)
-        && measures.iter().zip(&refs).all(|(&id, r)| {
-            if r.as_ref().is_some_and(counting) {
-                return true;
-            }
-            let mut base = resolve_ref(m, id).0;
-            while let Node::Call(call) = m.node(base)
-                && let Some(n) = reference_base(call)
-            {
-                base = resolve_ref(m, n).0;
-            }
-            point_mass_atom(m, base)
-                .and_then(|v| known_type(m, v))
-                .is_some_and(|ty| {
-                    matches!(ty, Type::Array { .. } | Type::TVector { .. })
-                        && reference_measure(&ty) == Some(Reference::Counting)
-                })
-        })
-    {
-        return Some(vec![R::Counting; measures.len()]);
-    }
-    refs.into_iter().collect()
+        .collect()
 }
 
 fn checked_references(
@@ -4317,6 +4284,9 @@ enum SuperpositionReference {
     Product(Vec<(Option<Symbol>, Self)>),
     // A whole-vector location never splits into marginal locations.
     VectorAtoms(Vec<Vec<f64>>, Option<Box<Self>>),
+    // A whole point with integral cells but no static flat coordinates.
+    // Its type proves lattice membership, never a counting reference.
+    IntegralPoint,
     // Fixed atoms and affine images (step, offset) of integer inputs.
     IntegerLocations(Vec<f64>, Vec<(f64, f64)>),
 }
@@ -4391,6 +4361,7 @@ impl SuperpositionReference {
 
     fn charges_point(&self, xs: &[f64]) -> bool {
         match self {
+            Self::Counting => xs.iter().all(|x| self.charges(*x)),
             Self::Product(parts) => {
                 parts.len() == xs.len() && parts.iter().zip(xs).all(|((_, r), &x)| r.charges(x))
             }
@@ -4402,7 +4373,39 @@ impl SuperpositionReference {
         }
     }
 
+    fn is_counting(&self) -> bool {
+        match self {
+            Self::Counting => true,
+            Self::Product(parts) => !parts.is_empty() && parts.iter().all(|(_, r)| r.is_counting()),
+            _ => false,
+        }
+    }
+
+    fn on_lattice(&self) -> bool {
+        match self {
+            Self::Counting | Self::IntegralPoint => true,
+            Self::Atoms(xs) => xs.iter().all(|x| x.fract() == 0.),
+            Self::Product(parts) => parts.iter().all(|(_, r)| r.on_lattice()),
+            Self::VectorAtoms(points, base) => {
+                points.iter().all(|p| Self::Counting.charges_point(p))
+                    && base.as_deref().is_none_or(Self::on_lattice)
+            }
+            _ => false,
+        }
+    }
+
     fn common(references: &[Self]) -> Option<Self> {
+        // Counting already charges each point of its lattice, regardless
+        // of how the point or the product was constructed.
+        if references.iter().any(Self::is_counting) && references.iter().all(Self::on_lattice) {
+            return Some(Self::Counting);
+        }
+        if references.contains(&Self::IntegralPoint) {
+            return references
+                .iter()
+                .all(Self::on_lattice)
+                .then_some(Self::IntegralPoint);
+        }
         if references.iter().any(|r| matches!(r, Self::Coordinates(_))) {
             let first = references.first()?;
             return references.iter().all(|r| r == first).then(|| first.clone());
@@ -4426,7 +4429,7 @@ impl SuperpositionReference {
                 None
             } else {
                 let r = Self::common(&bases)?;
-                if !matches!(&r, Self::Lebesgue)
+                if !matches!(&r, Self::Lebesgue | Self::Counting)
                     && !matches!(&r,Self::Product(parts) if parts.iter().all(|(k,_)| k.is_none()) && points.iter().all(|p| p.len()==parts.len()))
                 {
                     return None;
@@ -4532,6 +4535,31 @@ fn boolean_domain(t: &Type) -> bool {
         Type::Array { elem, .. } | Type::TVector { elem, .. } => boolean_domain(elem),
         _ => matches!(t, Type::Scalar(ScalarType::Boolean)),
     }
+}
+
+fn integral_point(m: &Module, value: NodeId) -> bool {
+    let v = resolve_ref(m, value).0;
+    if let Some(record) = graph::expect_call(m, v, BuiltinId::Record) {
+        return record
+            .named
+            .iter()
+            .all(|field| integral_point(m, field.value));
+    }
+    static_real(m, value).is_some_and(|x| x.fract() == 0.)
+        || m.type_of(v).and_then(reference_measure) == Some(Reference::Counting)
+}
+
+fn static_point(m: &Module, value: NodeId) -> Option<Vec<f64>> {
+    let v = resolve_ref(m, value).0;
+    if let Some(vector) = graph::expect_call(m, v, BuiltinId::Vector) {
+        return vector.args.iter().map(|&x| static_real(m, x)).collect();
+    }
+    let fill = graph::expect_call(m, v, BuiltinId::Fill)?;
+    let [cell, _] = *fill.args else { return None };
+    Some(vec![
+        static_real(m, cell)?;
+        static_array_variate_len(m, v)? as usize
+    ])
 }
 
 fn integer_affine(m: &Module, value: NodeId) -> Option<(f64, f64)> {
@@ -4662,36 +4690,75 @@ fn unresolved_location(m: &Module, id: NodeId) -> bool {
             Some(b) => unresolved_location(m, if b { *left } else { *right }),
             None => unresolved_location(m, *left) || unresolved_location(m, *right),
         },
-        (Some(BuiltinId::Mul), xs) if xs.iter().any(|&x| static_real(m, x) == Some(0.)) => false,
+        (Some(BuiltinId::Mul), xs)
+            if xs.iter().any(|&x| {
+                static_real(m, x) == Some(0.)
+                    || graph::expect_call(m, resolve_ref(m, x).0, BuiltinId::Sub).is_some_and(
+                        |c| matches!(c.args.as_ref(), [a, b] if m.structural_eq(*a, *b)),
+                    )
+            }) =>
+        {
+            false
+        }
         (Some(BuiltinId::Add | BuiltinId::Sub | BuiltinId::Neg), _) => {
-            // Cancel equal terms with opposite signs before deciding
-            // whether a location still depends on a continuous input.
-            let mut pending = vec![(id, false)];
-            let mut terms: Vec<(NodeId, bool)> = vec![];
-            while let Some((x, neg)) = pending.pop() {
+            // Collect coefficients of equal terms. Fold a scale only
+            // when the arithmetic is exact, so rounding cannot erase
+            // a dependence on a continuous input.
+            let mut pending = vec![(id, 1_f64)];
+            let mut terms: Vec<(NodeId, f64)> = vec![];
+            while let Some((x, weight)) = pending.pop() {
                 if let Node::Call(c) = m.node(resolve_ref(m, x).0) {
                     match (c.head.builtin(), c.args.as_ref()) {
                         (Some(op @ (BuiltinId::Add | BuiltinId::Sub)), [a, b]) => {
-                            pending.extend([(*a, neg), (*b, neg ^ (op == BuiltinId::Sub))]);
+                            let sign = if op == BuiltinId::Sub {
+                                -weight
+                            } else {
+                                weight
+                            };
+                            pending.extend([(*a, weight), (*b, sign)]);
                             continue;
                         }
                         (Some(BuiltinId::Neg), [a]) => {
-                            pending.push((*a, !neg));
+                            pending.push((*a, -weight));
                             continue;
+                        }
+                        (Some(BuiltinId::Mul), [a, b]) => {
+                            let factor = static_real(m, *a)
+                                .map(|k| (*b, k))
+                                .or_else(|| static_real(m, *b).map(|k| (*a, k)));
+                            if let Some((term, k)) = factor {
+                                let w = weight * k;
+                                if w.is_normal() && weight.mul_add(k, -w) == 0. {
+                                    pending.push((term, w));
+                                    continue;
+                                }
+                            }
+                        }
+                        (Some(BuiltinId::Divide), [a, b]) => {
+                            if let Some(k) = static_real(m, *b) {
+                                let w = weight / k;
+                                if w.is_normal() && w.mul_add(k, -weight) == 0. {
+                                    pending.push((*a, w));
+                                    continue;
+                                }
+                            }
                         }
                         _ => {}
                     }
                 }
-                if let Some(i) = terms
-                    .iter()
-                    .position(|&(y, sign)| sign != neg && m.structural_eq(x, y))
-                {
-                    terms.swap_remove(i);
+                if let Some((_, old)) = terms.iter_mut().find(|(y, _)| m.structural_eq(x, *y)) {
+                    let sum = *old + weight;
+                    if sum - *old != weight || sum - weight != *old {
+                        return true;
+                    }
+                    *old = sum;
                 } else {
-                    terms.push((x, neg));
+                    terms.push((x, weight));
                 }
             }
-            terms.iter().any(|&(x, _)| unresolved_location(m, x))
+            terms
+                .iter()
+                .any(|&(x, weight)| weight != 0. && unresolved_location(m, x))
         }
         (Some(BuiltinId::Pow), [_, c]) if static_real(m, *c) == Some(0.) => false,
         (Some(BuiltinId::Integer | BuiltinId::Floor | BuiltinId::Ceil), _) => false,
@@ -4830,12 +4897,8 @@ fn superposition_reference(
                     ))
                 } else if known_type(m, value).as_ref().is_some_and(boolean_domain) {
                     Some(SuperpositionReference::Counting)
-                } else if let Some(vector) =
-                    graph::expect_call(m, resolve_ref(m, value).0, BuiltinId::Vector)
-                {
-                    let values: Option<Vec<_>> =
-                        vector.args.iter().map(|&x| static_real(m, x)).collect();
-                    Some(SuperpositionReference::VectorAtoms(vec![values?], None))
+                } else if let Some(values) = static_point(m, value) {
+                    Some(SuperpositionReference::VectorAtoms(vec![values], None))
                 } else if let Some(choice) =
                     graph::expect_call(m, resolve_ref(m, value).0, BuiltinId::Ifelse)
                 {
@@ -4851,7 +4914,7 @@ fn superposition_reference(
                     };
                     Some(SuperpositionReference::Atoms(locations))
                 } else {
-                    None
+                    integral_point(m, value).then_some(SuperpositionReference::IntegralPoint)
                 }
             }
             Some(BuiltinId::Counting) => Some(SuperpositionReference::Counting),
@@ -4956,19 +5019,11 @@ fn superposition_reference(
             Some(BuiltinId::Broadcast) => {
                 let ctor = CatalogueId::of_const(m.const_ref(*call.args.first()?)?)?;
                 if ctor == CatalogueId::Base(BuiltinId::Dirac) {
-                    let v = resolve_ref(m, *call.args.get(1)?).0;
-                    let values = graph::expect_call(m, v, BuiltinId::Vector)?;
-                    let parts: Option<Vec<_>> = values
-                        .args
-                        .iter()
-                        .map(|&x| {
-                            Some((
-                                None,
-                                SuperpositionReference::Atoms(vec![static_real(m, x)?]),
-                            ))
-                        })
+                    let parts = static_point(m, *call.args.get(1)?)?
+                        .into_iter()
+                        .map(|x| (None, SuperpositionReference::Atoms(vec![x])))
                         .collect();
-                    return Some(SuperpositionReference::Product(parts?));
+                    return Some(SuperpositionReference::Product(parts));
                 }
                 flatppl_infer::distribution_param_names_of(ctor)?;
                 let ty = known_type(m, node)?;
@@ -5364,30 +5419,9 @@ fn lower_normalize(
         return Ok(graph::call(m, BuiltinId::Sub, &[sum, log_z]));
     }
 
-    // Closed-form Z for a CONVEX SUPERPOSITION OF NORMALIZED MIXANDS:
-    // `normalize(superpose(weighted(w₁, A₁), …, weighted(wₖ, Aₖ)))` where every
-    // mixand Aᵢ is a probability measure and every weight wᵢ is a
-    // variate-independent scalar. Total mass is additive over the superposition
-    // and multiplicative under `weighted` (§06 "Additive superposition",
-    // "Density reweighting"):
-    //   Z = totalmass(superpose(weighted(wᵢ, Aᵢ)))
-    //     = Σ wᵢ · totalmass(Aᵢ) = Σ wᵢ           (Aᵢ normalized ⇒ totalmass = 1).
-    // So Z = Σ wᵢ is a closed-form deterministic scalar, and (reusing the
-    // existing `superpose`/`weighted` density lowering for the numerator)
-    //   logdensityof(normalize(sup), v)
-    //     = logdensityof(sup, v) − log(Σ wᵢ)
-    //     = logsumexp([log wᵢ + logdensityof(Aᵢ, v)]) − log(Σ wᵢ).
-    // The weights-sum-to-one mixture idiom the spec names as canonical (§06
-    // "Additive superposition": `normalize(superpose(weighted(w1, M1),
-    // weighted(w2, M2)))`) is the Z = 1 special case — `log(Σ wᵢ) = log 1 = 0` —
-    // handled by the SAME rule, with no symbolic sum-to-one proof. A
-    // variate-DEPENDENT weight makes `totalmass(weighted(w, A)) = ∫ w(x) dA(x)` a
-    // v-dependent integral with no scalar closed form, so such a superposition
-    // falls through to the refuse below (refuse-don't-mislower). A degenerate
-    // Z (all weights zero → `log(0) = −∞`; an infinite weight → `log(inf) = ∞`)
-    // violates §06's Z finite & nonzero precondition and is the backend's runtime
-    // concern, consistent with the truncate and Gaussian-product arms above.
-    if let Some(weights) = recognize_convex_superposition(m, m_inner_resolved) {
+    // For scalar weights the mass of the sum is Σ wᵢ Mᵢ(Ω).
+    // Only unit-mass terms contribute their weight alone.
+    if let Some(weights) = weighted_component_masses(m, m_inner_resolved) {
         let sup_density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
         let z = fold_add(m, &weights);
@@ -5648,21 +5682,9 @@ pub(crate) fn ksuperpose_expanded_weights(
     ))
 }
 
-/// Recognize `superpose(weighted(w₁, A₁), …, weighted(wₖ, Aₖ))` (k ≥ 2) as a
-/// convex superposition of normalized mixands: every component is a `weighted`
-/// whose base measure Aᵢ is a probability measure (`Mass::Normalized`) and whose
-/// weight wᵢ is a variate-INDEPENDENT scalar. Returns the weight nodes
-/// (w₁ … wₖ) in order — their sum is the closed-form normalizer Z = Σ wᵢ (see
-/// [`lower_normalize`]) — or `None` if any component does not match, in which
-/// case `normalize` keeps its refuse (refuse-don't-mislower).
-///
-/// Each mixand's normalized-ness is read from its INFERRED type: a leaf §08
-/// distribution, a `lawof`, a `Dirac`, or a normalized combinator all carry
-/// `Mass::Normalized` (`fill_mass`). A bare (unweighted) component, a mixand that
-/// is not statically normalized, or a variate-dependent weight all yield `None` —
-/// the recognizer never assumes a mass it cannot read off the type. Structural,
-/// with local re-inference when substitution rebuilt a component.
-fn recognize_convex_superposition(m: &mut Module, node: NodeId) -> Option<Vec<NodeId>> {
+/// Return the weighted masses in summand order. A weight depending on
+/// the variate requires an integral, so the scalar product rule cannot apply.
+fn weighted_component_masses(m: &mut Module, node: NodeId) -> Option<Vec<NodeId>> {
     let components: Vec<NodeId> = {
         let sup = graph::expect_call(m, node, BuiltinId::Superpose)?;
         if sup.args.len() < 2 {
@@ -5680,10 +5702,7 @@ fn recognize_convex_superposition(m: &mut Module, node: NodeId) -> Option<Vec<No
             }
             (w.args[0], w.args[1])
         };
-        // The mixand must be a probability measure — its Z contribution is then
-        // wᵢ · totalmass(Aᵢ) = wᵢ. Read the mass off the inferred type; anything
-        // not statically `Mass::Normalized` (Finite/LocallyFinite/Unknown) has no
-        // closed-form unit mass, so bail.
+        // A probability measure contributes just its weight.
         let (base_resolved, _) = resolve_ref(m, base);
         let base_ty = m.type_of(base_resolved).cloned().or_else(|| {
             flatppl_infer::infer_expression(m, base_resolved, &[])
@@ -5697,16 +5716,21 @@ fn recognize_convex_superposition(m: &mut Module, node: NodeId) -> Option<Vec<No
                 ..
             })
         ) || is_constructor_broadcast(m, base_resolved);
-        if !base_normalized {
-            return None;
-        }
         // The weight must be variate-independent: a v-dependent weight makes
         // `totalmass(weighted(w, A)) = ∫ w(x) dA(x)` a v-dependent integral, not
         // the scalar Σ wᵢ closed form.
         if weight_is_variate_dependent(m, weight) {
             return None;
         }
-        weights.push(weight);
+        let contribution = if base_normalized {
+            weight
+        } else {
+            // A nested sum need not be a probability measure. Its weight
+            // multiplies the sum of its components' masses.
+            let mass = closed_form_totalmass(m, base_resolved)?;
+            graph::call(m, BuiltinId::Mul, &[weight, mass])
+        };
+        weights.push(contribution);
     }
     Some(weights)
 }
@@ -9747,7 +9771,7 @@ fn closed_form_polynomial_interval_mass(m: &mut Module, node: NodeId) -> Option<
 /// * `weighted(w, M)` with a variate-INDEPENDENT `w` — `Λ = w · totalmass(M)`,
 ///   from §06 `weighted`'s $\mathrm{d}\nu = \text{weight}\cdot\mathrm{d}M$. A
 ///   variate-dependent weight makes `Λ = ∫ w(x)\,\mathrm{d}M(x)` an integral with
-///   no closed form, the same guard [`recognize_convex_superposition`] applies;
+///   no closed form, the same guard [`weighted_component_masses`] applies;
 /// * `Lebesgue` over `interval(lo, hi)` with mass proved FINITE —
 ///   `Λ = hi − lo`, the support's length. The `Mass::Finite` check is what rules
 ///   out an unbounded interval, whose mass is infinite.
