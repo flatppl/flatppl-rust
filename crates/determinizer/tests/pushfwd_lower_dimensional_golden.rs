@@ -1309,6 +1309,53 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             score(&format!("locscale({base},0.1,0.3),{y}"), w);
         }
     }
+    // A whole zero history is already charged by the counting product.
+    let zero = 0.6 * 0.75_f64.powi(4) + 0.4;
+    for (law, point, want) in [
+        (
+            "iid(Bernoulli(0.4),3)",
+            "[0,0,0]",
+            0.7 + 0.3 * 0.6_f64.powi(3),
+        ),
+        ("iid(Bernoulli(0.4),3)", "[0,1,0]", 0.3 * 0.6 * 0.4 * 0.6),
+        (
+            "markovchain(step,0,3,(p=0.4,c=0.2))",
+            "[0,0,0]",
+            0.7 + 0.3 * 0.6_f64.powi(3),
+        ),
+        (
+            "markovchain(step,0,3,(p=0.4,c=0.2))",
+            "[0,1,1]",
+            0.3 * 0.6 * 0.4 * 0.2,
+        ),
+        ("iid(site,2)", "[0,0]", 0.7 + 0.3 * zero * zero),
+        (
+            "iid(site,2)",
+            "[0,2]",
+            0.3 * zero * 0.6 * 6. * 0.25 * 0.25 * 0.75 * 0.75,
+        ),
+        ("iid(Poisson(1.5),2)", "[0,0]", 0.7 + 0.3 * (-3_f64).exp()),
+        (
+            "joint(Poisson(1.5),Poisson(1.5))",
+            "[0,1]",
+            0.3 * 1.5 * (-3_f64).exp(),
+        ),
+    ] {
+        let n = point.matches(',').count() + 1;
+        for atom in [
+            format!("fill(0,{n})"),
+            format!("[{}]", vec!["0"; n].join(",")),
+        ] {
+            add(
+                format!(
+                    "step(previous,q)=Bernoulli(ifelse(previous==1,q.c,q.p))
+site=superpose(weighted(0.6,Binomial(4,0.25)),weighted(0.4,Dirac(0)))
+s=densityof(superpose(weighted(0.3,{law}),weighted(0.7,Dirac({atom}))),{point})"
+                ),
+                want,
+            );
+        }
+    }
     for location in ["0.25+mu+(-mu)", "mu-(mu-0.25)"] {
         add(
             format!(

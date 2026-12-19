@@ -4014,15 +4014,56 @@ fn convert_product_density(
     term
 }
 
+// Counting on an array already charges every integral point. Only a
+// counting summand establishes that reference: an integer Dirac beside
+// a real law must still contribute just its own location.
+fn summand_references(
+    m: &mut Module,
+    measures: &[NodeId],
+    path: &mut Vec<NodeId>,
+) -> Option<Vec<SuperpositionReference>> {
+    use SuperpositionReference as R;
+    fn counting(r: &R) -> bool {
+        match r {
+            R::Counting => true,
+            R::Product(parts) => !parts.is_empty() && parts.iter().all(|(_, p)| counting(p)),
+            _ => false,
+        }
+    }
+    let refs: Vec<_> = measures
+        .iter()
+        .map(|&id| superposition_reference(m, id, path))
+        .collect();
+    if refs.iter().flatten().any(counting)
+        && measures.iter().zip(&refs).all(|(&id, r)| {
+            if r.as_ref().is_some_and(counting) {
+                return true;
+            }
+            let mut base = resolve_ref(m, id).0;
+            while let Node::Call(call) = m.node(base)
+                && let Some(n) = reference_base(call)
+            {
+                base = resolve_ref(m, n).0;
+            }
+            point_mass_atom(m, base)
+                .and_then(|v| known_type(m, v))
+                .is_some_and(|ty| {
+                    matches!(ty, Type::Array { .. } | Type::TVector { .. })
+                        && reference_measure(&ty) == Some(Reference::Counting)
+                })
+        })
+    {
+        return Some(vec![R::Counting; measures.len()]);
+    }
+    refs.into_iter().collect()
+}
+
 fn checked_references(
     m: &mut Module,
     node: NodeId,
     inner_measures: &[NodeId],
 ) -> Result<Vec<SuperpositionReference>, RefuseError> {
-    let references: Option<Vec<_>> = inner_measures
-        .iter()
-        .map(|&measure| superposition_reference(m, measure, &mut Vec::new()))
-        .collect();
+    let references = summand_references(m, inner_measures, &mut Vec::new());
     let references = references.ok_or_else(|| {
         let reason = inner_measures
             .iter()
@@ -4897,12 +4938,7 @@ fn superposition_reference(
                 Some(reference)
             }
             Some(BuiltinId::Superpose) => {
-                let references: Option<Vec<_>> = call
-                    .args
-                    .iter()
-                    .map(|&arg| superposition_reference(m, arg, path))
-                    .collect();
-                SuperpositionReference::common(&references?)
+                SuperpositionReference::common(&summand_references(m, &call.args, path)?)
             }
             Some(BuiltinId::Joint | BuiltinId::Record) => {
                 let factors = call
