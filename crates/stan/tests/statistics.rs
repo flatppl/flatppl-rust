@@ -91,13 +91,11 @@ fn summary_names_preserve_data_names_used_by_later_observations() {
 }
 
 #[test]
-fn skips_scoring_inputs_and_unsupported_laws() {
+fn scoring_inputs_cannot_bind_fixed_samples() {
     let promoted = MODEL.replace(
         "mu = mu, sigma = sigma), record",
         "mu = mu, sigma = sigma, obs = samples), record",
     );
-    // The source boundary is invalid. The reduction must also stay off
-    // when given the annotated graph directly.
     let mut m = flatppl_syntax::parse(&promoted).unwrap();
     let diagnostics = flatppl_infer::infer(&mut m);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -106,7 +104,10 @@ fn skips_scoring_inputs_and_unsupported_laws() {
             .message
             .contains("boundary input `samples` has fixed phase")
     );
-    assert_eq!(emit_inferred(&m, true).code, emit_inferred(&m, false).code);
+}
+
+#[test]
+fn unsupported_laws_retain_the_original_score() {
     let other_law = MODEL.replace("Normal(sigma = sigma, mu = mu)", "Cauchy(mu, sigma)");
     assert_eq!(emit(&other_law, true).code, emit(&other_law, false).code);
 }

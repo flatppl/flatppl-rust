@@ -120,3 +120,27 @@ fn generated_captures_refuse_crossed_graph_cuts_without_freezing_authored_inputs
         })
         .unwrap();
 }
+
+#[test]
+fn a_fixed_derived_query_input_remains_a_separate_argument() {
+    let mut context = Context::default();
+    let module=context.parse("x=external(reals)\nu=x*x\ny=external(reals)\nz=elementof(reals)\nr=external(cartpow(reals,2))\nf=functionof(z+y,t=z)\ninputs=(y,u,r,z,x)\noutputs=logdensityof(Normal(u,3.),y)+sum(f.(r))",None,None).unwrap();
+    let plan = context
+        .prepare_normal_coordinates_queries(&module, &[], &[path("y", &[])], true, Dtype::F64)
+        .unwrap();
+    let score = plan
+        .score
+        .compile(&EmitOptions {
+            dtype: Dtype::F64,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        score
+            .inputs
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
+        ["y", "u", "r", "z", "x"]
+    );
+}
