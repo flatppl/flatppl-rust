@@ -1512,6 +1512,10 @@ fn superpose_requires_a_common_variate_space_in_either_order() {
         ),
         ("N", "iid(N,2)"),
         ("joint(a=N)", "joint(b=N)"),
+        ("joint(a=N,b=N)", "joint(b=N,a=N)"),
+        ("joint(a=joint(x=N,y=N))", "joint(a=joint(y=N,x=N))"),
+        ("iid(joint(a=N,b=N),3)", "iid(joint(b=N,a=N),3)"),
+        ("Dirac(transpose([0.0,0.0]))", "iid(N,2)"),
         ("joint(a=iid(N,2))", "joint(a=iid(N,3))"),
         ("iid(joint(a=N),2)", "iid(joint(a=N),3)"),
         ("iid(N,4)", "iid(iid(N,2),2)"),
@@ -1528,7 +1532,7 @@ fn superpose_requires_a_common_variate_space_in_either_order() {
     for args in [
         "N,Dirac(0)",
         "iid(Poisson(1.5),2),Dirac([0.5,0.0])",
-        "joint(a=N,b=N),joint(b=N,a=N)",
+        "joint(a=N,b=N),joint(a=Dirac(1),b=N)",
         "Uniform(stdsimplex(2)),Uniform(cartpow(unitinterval,2))",
     ] {
         let src = format!("N=Normal(0.0,1.0)\ns=superpose({args})");
