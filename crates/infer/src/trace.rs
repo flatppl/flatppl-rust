@@ -537,6 +537,32 @@ impl<'m, 's> Inferencer<'m, 's> {
     }
 
     fn finish_module(&mut self) -> Vec<Diagnostic> {
+        // Check the declared boundary after tracing the whole module. A
+        // substitution at a call site can temporarily make a valid input fixed.
+        for index in 0..self.module.node_count() {
+            let id = flatppl_core::Idx::from_usize(index);
+            if let Node::Call(call) = self.module.node(id)
+                && call.is_reification()
+                && let Some((ty, _)) = self.inferred.get(&id)
+                && !matches!(ty, Type::Failed(_))
+                && let Some(Inputs::Spec(entries)) = &call.inputs
+            {
+                for (_, target) in entries.iter() {
+                    if target.ns == RefNs::SelfMod
+                        && let Some(binding) = self.module.binding_by_name(target.name)
+                        && self.lookup_phase(self.module.binding(binding).rhs) == Some(Phase::Fixed)
+                    {
+                        self.diags.push(Diagnostic::error_at(
+                            id,
+                            format!(
+                                "boundary input `{}` has fixed phase; use a parametric or stochastic node (spec §04)",
+                                self.module.resolve(target.name)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         // Level-aware flush into the module's annotation side-tables.
         for (&node, catalogue) in &self.module_catalogue_refs {
             let member = match catalogue.id {
