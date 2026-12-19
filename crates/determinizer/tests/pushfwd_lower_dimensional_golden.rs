@@ -943,6 +943,40 @@ fn normalization_requires_positive_total_mass_across_all_levels() {
 }
 
 #[test]
+fn a_null_boundary_of_one_summand_can_carry_an_atom() {
+    for law in [
+        "superpose(Dirac(0.0),Exponential(1.0))",
+        "superpose(Exponential(1.0),Dirac(0.0))",
+    ] {
+        let why = refusal(&format!(
+            "lp=logdensityof(pushfwd(fn(log(_)),{law}),log(0.5))"
+        ));
+        assert!(why.contains("undefined at a point mass"), "{why}");
+    }
+}
+
+#[test]
+fn mixed_dimensions_survive_products_and_restrictions() {
+    let base = "M=superpose(Uniform(cartpow(interval(2.0,4.0),2)),Uniform(stdsimplex(2)))\nB=Uniform(cartpow(unitinterval,2))";
+    for (a, b, point) in [
+        ("iid(M,2)", "iid(B,2)", "[[0.25,0.75],[0.5,0.5]]"),
+        (
+            "joint(a=M,b=Uniform(unitinterval))",
+            "joint(a=B,b=Uniform(unitinterval))",
+            "record(a=[0.25,0.75],b=0.5)",
+        ),
+        ("truncate(M,cartpow(interval(0.0,4.5),2))", "B", "[0.5,0.5]"),
+    ] {
+        for (x, y) in [(a, b), (b, a)] {
+            let why = refusal(&format!(
+                "{base}\nlp=logdensityof(superpose({x},{y}),{point})"
+            ));
+            assert!(why.contains("no common reference"), "{why}");
+        }
+    }
+}
+
+#[test]
 fn applications_and_images_require_a_proven_reference() {
     for location in [
         "mu",

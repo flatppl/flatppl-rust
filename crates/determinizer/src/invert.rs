@@ -1038,17 +1038,32 @@ pub(crate) fn map_locations(m: &mut Module, f: NodeId, locations: &mut [f64]) ->
     let f = resolve_ref(m, f).0;
     let ops = image_ops(m, f)?;
     for x in locations {
-        for op in ops.iter().rev() {
-            if op.domain.is_some_and(|d| !d.contains(*x)) {
-                return None;
-            }
-            *x = op.map.at(*x);
-            if !x.is_finite() {
-                return None;
-            }
-        }
+        *x = map_point(&ops, *x).ok()?;
     }
     Some(())
+}
+
+fn map_point(ops: &[ImageOp], mut x: f64) -> Result<f64, &'static str> {
+    for op in ops.iter().rev() {
+        if op.domain.is_some_and(|d| !d.contains(x)) {
+            return Err("pushfwd: the map is undefined at a point mass");
+        }
+        x = op.map.at(x);
+        if !x.is_finite() {
+            return Err("unsupported pushfwd: the image of a point mass is not finite");
+        }
+    }
+    Ok(x)
+}
+
+// A boundary may be null for the continuous part and charged by the same law.
+pub(crate) fn check_atom(m: &mut Module, f: NodeId, atom: NodeId) -> Result<(), RefuseError> {
+    if let Some(x) = crate::density::static_real(m, atom)
+        && let Some(ops) = image_ops(m, resolve_ref(m, f).0)
+    {
+        map_point(&ops, x).map_err(|why| crate::density::refuse(f, m, why))?;
+    }
+    Ok(())
 }
 
 /// The image of a base whose support is `support` under `ops`: the support's extent

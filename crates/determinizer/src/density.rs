@@ -3513,6 +3513,23 @@ impl Region {
         if let Self::Union(parts) = self {
             return Self::Union(parts.into_iter().map(|p| p.restrict(cut)).collect());
         }
+        if let Self::Sum {
+            n,
+            total,
+            offset,
+            range,
+        } = self
+            && n == cut.len()
+            && let Some(&(lo, hi)) = cut.first()
+            && cut.iter().all(|&b| b == (lo, hi))
+        {
+            return Self::Sum {
+                n,
+                total,
+                offset,
+                range: (range.0.max(lo), range.1.min(hi)),
+            };
+        }
         let Some(mut bounds) = self.bounds() else {
             return Self::Unknown;
         };
@@ -3865,7 +3882,9 @@ fn check_overlaps(
             {
                 return Err(crate::invert::refuse_mixed_dimension(node, m));
             }
+            // A single coordinate count cannot describe all strata of a sum.
             if !mismatch
+                && ![left, right].contains(&Chart::MixedDimension)
                 && SuperpositionReference::common(&[refs[i].clone(), refs[j].clone()]).is_some()
             {
                 continue;
@@ -7011,6 +7030,7 @@ fn lower_pushfwd(
     let preimage = apply_change_of_variables(m, bij_resolved, f_inv_node, v, &parameter, "f_inv")?;
     // Applying f_inv rebuilt the point without a type, and a multi-axis base reads it.
     let (preimage, hit) = mixed_preimage(m, m_inner, v, preimage, &domain, |m, c| {
+        crate::invert::check_atom(m, forward, c)?;
         apply_change_of_variables(m, bij_resolved, forward, c, &parameter, "f")
     })?;
     crate::kernel::annotate_rebuilt(m, preimage);
@@ -7035,6 +7055,7 @@ fn lower_pushfwd(
         // on the forward round trip `f(c) = v`, as the counting reference below
         // snaps to the lattice.
         (Reference::Lebesgue, Some(atom)) => {
+            crate::invert::check_atom(m, forward, atom)?;
             let at_atom = on_lattice(m, bij_resolved, forward, v, atom, &domain, &parameter)?;
             let density = crate::driver::substitute_in_tree(m, inner_density, preimage, atom);
             (density, Some(at_atom))
