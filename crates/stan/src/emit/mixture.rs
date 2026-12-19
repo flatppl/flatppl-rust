@@ -779,9 +779,7 @@ impl<'m> Emitter<'m> {
                 RefusalKind::MixedReference,
                 Some(mix),
                 "superpose",
-                "the components of this superposition have reference measures of different \
-                 dimension (§03: a stdsimplex(n) or zerosum(n) support has n − 1 free \
-                 coordinates), so the superposition has no density",
+                "no common reference: the references have different dimensions and disagree on the overlap",
             ));
         }
         let parts = self.parts(mix)?;

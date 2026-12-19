@@ -3344,6 +3344,8 @@ fn reference_base(call: &Call) -> Option<NodeId> {
 // difference alone says nothing about a corner or a gap.
 #[derive(Clone)]
 enum Region {
+    Point,
+    Union(Vec<Self>),
     Box(Vec<(f64, f64)>),
     Sum {
         n: usize,
@@ -3432,6 +3434,13 @@ impl Region {
     fn bounds(&self) -> Option<Vec<(f64, f64)>> {
         match self {
             Self::Box(v) => Some(v.clone()),
+            Self::Union(parts) => {
+                let mut diffuse = parts.iter().filter(|p| !matches!(p, Self::Point));
+                let b = diffuse.next()?.bounds()?;
+                diffuse
+                    .all(|p| p.bounds().as_ref() == Some(&b))
+                    .then_some(b)
+            }
             Self::Product(parts) => {
                 let mut out = Vec::new();
                 for (_, p) in parts {
@@ -3495,6 +3504,27 @@ impl Region {
         }
     }
 
+    // A cut on a sum intersects each region, never the hull of their union.
+    fn restrict(self, cut: &[(f64, f64)]) -> Self {
+        if let Self::Union(parts) = self {
+            return Self::Union(parts.into_iter().map(|p| p.restrict(cut)).collect());
+        }
+        let Some(mut bounds) = self.bounds() else {
+            return Self::Unknown;
+        };
+        if bounds.len() != cut.len() {
+            return Self::Unknown;
+        }
+        for ((l, h), &(a, b)) in bounds.iter_mut().zip(cut) {
+            *l = l.max(a);
+            *h = h.min(b);
+            if *l >= *h {
+                return Self::Unknown;
+            }
+        }
+        Self::Box(bounds)
+    }
+
     fn of(m: &mut Module, id: NodeId) -> Self {
         let id = resolve_ref(m, id).0;
         let Node::Call(call) = m.node(id).clone() else {
@@ -3505,23 +3535,16 @@ impl Region {
             return Self::Unknown;
         };
         if op == BuiltinId::Truncate && args.len() == 2 {
-            let Some(mut bounds) = Self::of(m, args[0]).bounds() else {
-                return Self::Unknown;
-            };
             let Some(cut) = Self::written_box(m, args[1]) else {
                 return Self::Unknown;
             };
-            if cut.len() != bounds.len() {
-                return Self::Unknown;
-            }
-            for ((l, h), (a, b)) in bounds.iter_mut().zip(cut) {
-                *l = l.max(a);
-                *h = h.min(b);
-                if *l >= *h {
-                    return Self::Unknown;
-                }
-            }
-            return Self::Box(bounds);
+            return Self::of(m, args[0]).restrict(&cut);
+        }
+        if op == BuiltinId::Superpose {
+            return Self::Union(args.iter().map(|&a| Self::of(m, a)).collect());
+        }
+        if op == BuiltinId::Dirac {
+            return Self::Point;
         }
         if matches!(op, BuiltinId::Lebesgue | BuiltinId::Dist(DistId::Uniform))
             && let Some(&set) = args.first()
@@ -3696,7 +3719,68 @@ impl Region {
         }
     }
 
+    fn disjoint_boxes(&self, other: &Self) -> bool {
+        matches!((self.bounds(),other.bounds()),(Some(a),Some(b)) if a.len()==b.len() && a.iter().zip(&b).any(|(&(l,h),&(x,y))| l>=y || x>=h))
+    }
+
+    // Only product references with matching factors can supply each other's
+    // missing diffuse coordinates. A whole point supplies no factors.
+    fn combined_box(&self, others: &[Self]) -> Option<Vec<(f64, f64)>> {
+        let Self::Product(parts) = self else {
+            return None;
+        };
+        if parts.iter().any(|(key, p)| {
+            key.is_some()
+                || !matches!(p, Self::Point) && !matches!(p.bounds(),Some(b) if b.len()==1)
+        }) {
+            return None;
+        }
+        let mut bounds = Vec::new();
+        for (i, (_, p)) in parts.iter().enumerate() {
+            if let Some(b) = p.bounds() {
+                bounds.extend(b);
+                continue;
+            }
+            let b = others.iter().find_map(|r| {
+                let Self::Product(ps) = r else { return None };
+                if ps.len() != parts.len()
+                    || ps.iter().any(|(key, x)| {
+                        key.is_some()
+                            || !matches!(x, Self::Point)
+                                && !matches!(x.bounds(),Some(b) if b.len()==1)
+                    })
+                {
+                    return None;
+                }
+                ps[i].1.bounds()
+            })?;
+            bounds.extend(b);
+        }
+        Some(bounds)
+    }
+
     fn conflict(&self, other: &Self) -> Option<bool> {
+        if let Self::Union(parts) = self {
+            let mut answer = Some(false);
+            for part in parts {
+                match part.conflict(other) {
+                    Some(true) => return Some(true),
+                    None => answer = None,
+                    Some(false) => {}
+                }
+            }
+            return answer;
+        }
+        if matches!(other, Self::Union(_)) {
+            return other.conflict(self);
+        }
+        if matches!(self, Self::Point) || matches!(other, Self::Point) {
+            // Adding a point changes the charge, not the diffuse overlap.
+            return None;
+        }
+        if self.disjoint_boxes(other) {
+            return Some(false);
+        }
         if let (Self::Product(a), Self::Product(b)) = (self, other)
             && a.len() == b.len()
         {
@@ -3708,8 +3792,10 @@ impl Region {
                     &b[i].1
                 };
                 match left.conflict(right) {
-                    Some(true) => return Some(true),
-                    Some(false) => answer = Some(false),
+                    // A disjoint block or a null slice makes the full
+                    // intersection null in either traversal order.
+                    Some(false) => return Some(false),
+                    Some(true) => answer = Some(true),
                     None => {}
                 }
             }
@@ -3752,6 +3838,7 @@ fn check_overlaps(
     refs: &[SuperpositionReference],
 ) -> Result<(), RefuseError> {
     use flatppl_infer::{MeasureChart as Chart, measure_chart};
+    let regions: Vec<_> = measures.iter().map(|&a| Region::of(m, a)).collect();
     for (i, &a) in measures.iter().enumerate() {
         let left = measure_chart(m, a);
         if left == Chart::NoReference {
@@ -3764,14 +3851,22 @@ fn check_overlaps(
         for (j, &b) in measures[..i].iter().enumerate() {
             let right = measure_chart(m, b);
             let mismatch = matches!((left,right),(Chart::Deficit(x),Chart::Deficit(y)) if x!=y);
+            let (x, y) = (&regions[i], &regions[j]);
+            if (matches!(x, Region::Sum { .. })
+                && y.combined_box(&regions)
+                    .is_some_and(|b| x.meets_box(&b) == Some(true)))
+                || (matches!(y, Region::Sum { .. })
+                    && x.combined_box(&regions)
+                        .is_some_and(|b| y.meets_box(&b) == Some(true)))
+            {
+                return Err(crate::invert::refuse_mixed_dimension(node, m));
+            }
             if !mismatch
                 && SuperpositionReference::common(&[refs[i].clone(), refs[j].clone()]).is_some()
             {
                 continue;
             }
-            let x = Region::of(m, a);
-            let y = Region::of(m, b);
-            match x.conflict(&y) {
+            match x.conflict(y) {
                 Some(true) => return Err(crate::invert::refuse_mixed_dimension(node, m)),
                 Some(false) => {}
                 None => {
@@ -3808,7 +3903,10 @@ fn convert_product_density(
 ) -> NodeId {
     use SuperpositionReference as R;
     match (from, to) {
-        (R::Coordinates(_), R::Product(target)) => {
+        (R::Coordinates(d), R::Product(target)) => {
+            if *d == target.len() as u64 {
+                return term;
+            }
             // A simplex is one block. It loses density only at a whole
             // point of the product, never on a single marginal line.
             let mut hit = m.alloc(Node::Lit(Scalar::Bool(true)));
@@ -4255,6 +4353,7 @@ impl SuperpositionReference {
             Self::Product(parts) => {
                 parts.len() == xs.len() && parts.iter().zip(xs).all(|((_, r), &x)| r.charges(x))
             }
+            Self::Coordinates(d) => *d == xs.len() as u64,
             Self::VectorAtoms(points, base) => {
                 points.iter().any(|p| p == xs) || base.as_ref().is_some_and(|r| r.charges_point(xs))
             }
@@ -4394,7 +4493,7 @@ fn boolean_domain(t: &Type) -> bool {
     }
 }
 
-fn integer_lattice(m: &Module, value: NodeId) -> Option<(f64, f64)> {
+fn integer_affine(m: &Module, value: NodeId) -> Option<(f64, f64)> {
     let literal = |n| static_real(m, n).is_some();
     let steps = flatppl_infer::uniform_affine_steps(
         m,
@@ -4404,7 +4503,11 @@ fn integer_lattice(m: &Module, value: NodeId) -> Option<(f64, f64)> {
         &|n| !literal(n),
         &literal,
     )?;
-    let (a, b) = crate::invert::affine_coefficients(m, &steps)?;
+    crate::invert::affine_coefficients(m, &steps)
+}
+
+fn integer_lattice(m: &Module, value: NodeId) -> Option<(f64, f64)> {
+    let (a, b) = integer_affine(m, value)?;
     (a.fract() == 0. && b.fract() == 0.).then_some((a.abs(), b.rem_euclid(a.abs())))
 }
 
@@ -4463,7 +4566,14 @@ fn spans_reals(m: &Module, mut id: NodeId) -> bool {
                     .any(|x| spans_reals(m, x));
             }
             (BuiltinId::Add | BuiltinId::Sub | BuiltinId::Mul | BuiltinId::Divide, [x, y]) => {
-                let (next, c) = if let Some(c) = static_real(m, *y) {
+                // Fix an independent integer input at a nonzero image.
+                // The remaining map still has countable fibres.
+                let nonconstant_integer = |n| integer_affine(m, n).is_some_and(|(a, _)| a != 0.);
+                let (next, c) = if nonconstant_integer(*y) {
+                    (*x, 1.)
+                } else if op != BuiltinId::Divide && nonconstant_integer(*x) {
+                    (*y, 1.)
+                } else if let Some(c) = static_real(m, *y) {
                     (*x, c)
                 } else if op != BuiltinId::Divide
                     && let Some(c) = static_real(m, *x)
@@ -4512,7 +4622,36 @@ fn unresolved_location(m: &Module, id: NodeId) -> bool {
             None => unresolved_location(m, *left) || unresolved_location(m, *right),
         },
         (Some(BuiltinId::Mul), xs) if xs.iter().any(|&x| static_real(m, x) == Some(0.)) => false,
-        (Some(BuiltinId::Sub), [x, y]) if m.structural_eq(*x, *y) => false,
+        (Some(BuiltinId::Add | BuiltinId::Sub | BuiltinId::Neg), _) => {
+            // Cancel equal terms with opposite signs before deciding
+            // whether a location still depends on a continuous input.
+            let mut pending = vec![(id, false)];
+            let mut terms: Vec<(NodeId, bool)> = vec![];
+            while let Some((x, neg)) = pending.pop() {
+                if let Node::Call(c) = m.node(resolve_ref(m, x).0) {
+                    match (c.head.builtin(), c.args.as_ref()) {
+                        (Some(op @ (BuiltinId::Add | BuiltinId::Sub)), [a, b]) => {
+                            pending.extend([(*a, neg), (*b, neg ^ (op == BuiltinId::Sub))]);
+                            continue;
+                        }
+                        (Some(BuiltinId::Neg), [a]) => {
+                            pending.push((*a, !neg));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(i) = terms
+                    .iter()
+                    .position(|&(y, sign)| sign != neg && m.structural_eq(x, y))
+                {
+                    terms.swap_remove(i);
+                } else {
+                    terms.push((x, neg));
+                }
+            }
+            terms.iter().any(|&(x, _)| unresolved_location(m, x))
+        }
         (Some(BuiltinId::Pow), [_, c]) if static_real(m, *c) == Some(0.) => false,
         (Some(BuiltinId::Integer | BuiltinId::Floor | BuiltinId::Ceil), _) => false,
         _ => call
@@ -10182,8 +10321,11 @@ fn lower_joint(
             return Err(refuse(
                 mi,
                 m,
-                "joint component variate kind is not confirmed scalar (unknown/deferred or \
-                 non-scalar); refuse rather than mislower a cat-slice",
+                if component_kind.is_some() {
+                    "unsupported positional joint: cannot split the point for a non-scalar component"
+                } else {
+                    "unsupported positional joint: cannot split the point into the required component shapes because one shape is unknown"
+                },
             ));
         }
     }

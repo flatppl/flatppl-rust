@@ -879,6 +879,56 @@ fn a_permutation_needs_the_reference_of_its_input() {
 }
 
 #[test]
+fn combine_diffuse_factors_before_testing_the_simplex() {
+    for parts in [
+        "iid(S,2)",
+        "joint(S,U)",
+        "joint(A,U),joint(U,Dirac(0.5))",
+        "joint(U,A),joint(A,U)",
+    ] {
+        for args in [format!("{parts},D"), format!("D,{parts}")] {
+            let why = refusal(&format!(
+                "{MIX}{SIMPLEX}lp=logdensityof(superpose({args}),[0.25,0.75])"
+            ));
+            assert!(
+                why.contains("no common reference: the references disagree on the overlap"),
+                "{args} {why}"
+            );
+        }
+    }
+    for query in [
+        "joint(Dirac([0.25,0.75]),iid(U,1)),joint(D,iid(U,1))",
+        "joint(D,iid(U,1)),joint(iid(U,2),iid(Uniform(interval(2.0,3.0)),1))",
+    ] {
+        let why = refusal(&format!(
+            "{MIX}{SIMPLEX}lp=logdensityof(superpose({query}),[0.25,0.75,0.5])"
+        ));
+        assert!(why.contains("unsupported"), "{query} {why}");
+    }
+    for rhs in [
+        "iid(U,2),Uniform(cartpow(interval(2.0,4.0),2))",
+        "Uniform(cartpow(interval(2.0,4.0),2)),iid(U,2)",
+    ] {
+        let why = refusal(&format!(
+            "{MIX}{SIMPLEX}lp=logdensityof(superpose(joint(D,D),joint({rhs})),[0.25,0.75,0.25,0.75])"
+        ));
+        assert!(why.contains("unsupported"), "{rhs} {why}");
+    }
+    for loc in ["0.25*n+m", "n+m", "m+n", "n*m"] {
+        let why = refusal(&format!(
+            "n=elementof(integers)
+m=elementof(reals)
+K=functionof(Dirac({loc}),n,m)
+lp=logdensityof(K(1,0.25),0.5)"
+        ));
+        assert!(
+            why.contains("no density exists") && why.contains("uncountably"),
+            "{loc} {why}"
+        );
+    }
+}
+
+#[test]
 fn applications_and_images_require_a_proven_reference() {
     for location in ["mu", "1.0-2.0*mu", "mu*mu", "exp(mu)"] {
         let why = refusal(&format!(
@@ -1157,6 +1207,14 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         "superpose(joint(U,Dirac(0.5),U),Uniform(stdsimplex(3))),[0.25,0.5,0.25]",
         3.,
     );
+    for (law, x) in [("Uniform(stdsimplex(1))", 1), ("Lebesgue(zerosum(1))", 0)] {
+        score(&format!("superpose({law},Dirac([{x}.0])),[{x}.0]"), 2.);
+        score(&format!("superpose(Dirac([{x}.0]),{law}),[{x}.0]"), 2.);
+    }
+    score(
+        "superpose(D,truncate(superpose(Uniform(cartpow(interval(2.0,4.0),2)),Uniform(cartpow(interval(-3.0,-2.0),2))),cartpow(interval(-4.0,5.0),2))),[3.0,3.0]",
+        0.25,
+    );
     // The same Gaussian product beside a product of point masses.
     for law in [
         "joint(Normal(0.0,1.0),Normal(0.0,1.0))",
@@ -1250,6 +1308,16 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         for (y, w) in [("0.1+0.3*1.2", 0.5), ("0.46", phi(1.2) / 0.6)] {
             score(&format!("locscale({base},0.1,0.3),{y}"), w);
         }
+    }
+    for location in ["0.25+mu+(-mu)", "mu-(mu-0.25)"] {
+        add(
+            format!(
+                "mu=elementof(reals)
+K=functionof(Dirac({location}),mu)
+s=densityof(K(0.4),0.25)"
+            ),
+            1.,
+        );
     }
     for parts in [
         "superpose(P,Q),H",

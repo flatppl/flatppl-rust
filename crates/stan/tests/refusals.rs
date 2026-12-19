@@ -1191,7 +1191,12 @@ fn a_mapped_simplex_still_needs_a_chart_volume() {
         "superpose(weighted(0.5, iid(Normal(0.0, 1.0), 2)), weighted(0.5, Dirichlet([1.0, 1.0])))";
     let r = refuse_with(&target("cartpow(reals, 2)", dims), Some("lp"));
     assert_eq!(r.kind, RefusalKind::MixedReference, "{r}");
-    assert!(r.reason.contains("different dimension"), "{r}");
+    assert!(
+        r.reason.contains("no common reference")
+            && r.reason
+                .contains("different dimensions and disagree on the overlap"),
+        "{r}"
+    );
     let disjoint =
         "normalize(superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(2.0,4.0),2))))";
     let r = refuse_with(&target("cartpow(reals, 2)", disjoint), Some("lp"));
