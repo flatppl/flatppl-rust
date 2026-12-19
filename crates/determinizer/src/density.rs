@@ -1803,6 +1803,8 @@ fn lower_measure_density_in_reference(
     // Resolve `(%ref self x)` indirection on the measure side. A CHAIN, not one
     // level: `M = g1` is a §04 bare-name alias of `g1`'s expression, so stopping
     // at `M`'s ref-node right-hand side would refuse it as a non-constructor.
+    check_weight(m, measure_expr)?;
+    let measure_expr = active_sum(m, measure_expr, None)?;
     let (measure_node, _binding_opt) = resolve_ref_chain(m, measure_expr);
     if let Some(expanded) = crate::canon::expand_composed_call(m, measure_node) {
         return lower_measure_density_in_reference(m, expanded, v, origin, atoms);
@@ -3172,6 +3174,14 @@ fn lower_weighted(
         let inf = m.alloc(Node::Const(inf));
         let neg_inf = graph::call(m, BuiltinId::Neg, &[inf]);
         let absent = graph::call(m, BuiltinId::Le, &[base_density, neg_inf]);
+        let absent = if weight_is_variate_dependent(m, w_node) {
+            absent
+        } else {
+            // A scalar NaN is invalid even away from the atom.
+            let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+            let valid = graph::call(m, BuiltinId::Ge, &[w_scored, zero]);
+            graph::call(m, BuiltinId::Land, &[absent, valid])
+        };
         let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
         graph::call(m, BuiltinId::Ifelse, &[absent, one, w_scored])
     };
@@ -5156,40 +5166,69 @@ fn superposition_reference(
     result
 }
 
-// Total masses are nonnegative. Decide exact zeros without multiplying
-// small positive weights or treating a promoted input as a constant.
-fn zero_mass(m: &mut Module, id: NodeId) -> bool {
-    if let Some(value) = static_real(m, id) {
-        return value == 0.;
-    }
-    if let Some(c) = graph::expect_call(m, id, BuiltinId::Mul) {
-        return c.args.clone().iter().any(|&x| zero_mass(m, x));
-    }
-    matches!(
-        crate::canon::folded_scalar(m, id),
-        Some(Scalar::Int(0) | Scalar::Real(0.))
-    )
+// A product 0*x cannot give a positive normalizer. It proves zero mass
+// only if x is finite. In particular 0*inf is an invalid weight.
+#[derive(Clone, Copy)]
+enum MassCheck {
+    Zero,
+    CannotNormalize,
+    At(f64),
 }
 
-// Prove zero mass on the whole space or at one location. A zero weight
-// keeps its reference, but cannot charge an excluded point of a map.
-fn zero_measure(m: &mut Module, law: NodeId, at: Option<f64>) -> bool {
+fn scalar_weight(m: &mut Module, id: NodeId) -> Option<f64> {
+    static_real(m, id).or_else(|| match crate::canon::folded_scalar(m, id)? {
+        Scalar::Int(x) => Some(x as f64),
+        Scalar::Real(x) => Some(x),
+        _ => None,
+    })
+}
+
+fn zero_mass(m: &mut Module, id: NodeId, check: MassCheck) -> bool {
+    if let Some(value) = scalar_weight(m, id) {
+        return value == 0.;
+    }
+    let id = resolve_ref_chain(m, id).0;
+    let Node::Call(call) = m.node(id).clone() else {
+        return false;
+    };
+    match call.head.builtin() {
+        Some(BuiltinId::Add) => call.args.iter().all(|&x| zero_mass(m, x, check)),
+        Some(BuiltinId::Mul) => {
+            call.args.iter().any(|&x| zero_mass(m, x, check))
+                && (matches!(check, MassCheck::CannotNormalize)
+                    || call.args.iter().all(|&x| {
+                        scalar_weight(m, x).is_some_and(f64::is_finite)
+                            || matches!(m.type_of(x), Some(Type::Scalar(ScalarType::Integer)))
+                    }))
+        }
+        _ => false,
+    }
+}
+
+fn zero_measure(m: &mut Module, law: NodeId, check: MassCheck) -> bool {
     let node = resolve_ref_chain(m, law).0;
     let Node::Call(c) = m.node(node).clone() else {
         return false;
     };
     match (c.head.builtin(), c.args.as_ref()) {
-        (Some(BuiltinId::Weighted), [w, inner]) => zero_mass(m, *w) || zero_measure(m, *inner, at),
+        (Some(BuiltinId::Weighted), [w, inner]) => {
+            zero_mass(m, *w, check) || zero_measure(m, *inner, check)
+        }
         (Some(BuiltinId::Logweighted), [w, inner]) => {
-            static_real(m, *w) == Some(f64::NEG_INFINITY) || zero_measure(m, *inner, at)
+            scalar_weight(m, *w) == Some(f64::NEG_INFINITY) || zero_measure(m, *inner, check)
         }
         (Some(BuiltinId::Superpose), parts) if !parts.is_empty() => {
-            parts.iter().all(|&part| zero_measure(m, part, at))
+            parts.iter().all(|&part| zero_measure(m, part, check))
         }
-        (Some(BuiltinId::Truncate), [inner, _]) => zero_measure(m, *inner, at),
-        (Some(BuiltinId::Normalize), [inner]) if at.is_some() => zero_measure(m, *inner, at),
-        _ => at.is_some_and(
-            |x| match superposition_reference(m, node, &mut Vec::new()) {
+        (Some(BuiltinId::Truncate), [inner, _]) => zero_measure(m, *inner, check),
+        (Some(BuiltinId::Normalize), [inner]) if matches!(check, MassCheck::At(_)) => {
+            zero_measure(m, *inner, check)
+        }
+        _ => {
+            let MassCheck::At(x) = check else {
+                return false;
+            };
+            match superposition_reference(m, node, &mut Vec::new()) {
                 Some(SuperpositionReference::Atoms(xs) | SuperpositionReference::Mixed(xs)) => {
                     !xs.contains(&x)
                 }
@@ -5197,9 +5236,72 @@ fn zero_measure(m: &mut Module, law: NodeId, at: Option<f64>) -> bool {
                     flatppl_infer::measure_chart(m, node) == flatppl_infer::MeasureChart::Deficit(0)
                 }
                 _ => false,
-            },
-        ),
+            }
+        }
     }
+}
+
+// Remove empty supports before deriving either the common reference or
+// the domain of a map. A zero-weight location still belongs to C when
+// the map has an image there.
+fn active_sum(m: &mut Module, law: NodeId, map: Option<NodeId>) -> Result<NodeId, RefuseError> {
+    let node = resolve_ref_chain(m, law).0;
+    let Some(c) = graph::expect_call(m, node, BuiltinId::Superpose) else {
+        return Ok(law);
+    };
+    if c.args.len() < 2 {
+        return Ok(law);
+    }
+    let mut parts = Vec::new();
+    collect_superposition_components(m, node, &mut parts);
+    let count = parts.len();
+    let mut active = Vec::with_capacity(count);
+    for part in parts {
+        check_weight(m, part)?;
+        if zero_measure(m, part, MassCheck::Zero) {
+            use SuperpositionReference::*;
+            match superposition_reference(m, part, &mut Vec::new()) {
+                Some(Atoms(xs) | Mixed(xs)) => {
+                    if let Some(f) = map
+                        && xs.iter().all(|&x| {
+                            let at = m.alloc(Node::Lit(Scalar::Real(x)));
+                            crate::invert::check_atom(m, f, at).is_err()
+                        })
+                    {
+                        continue;
+                    }
+                }
+                Some(VectorAtoms(..) | IntegralPoint | IntegerLocations(..)) => {}
+                _ => continue,
+            }
+        }
+        active.push(part);
+    }
+    match active.as_slice() {
+        [] => Ok(law),
+        [only] => Ok(*only),
+        _ if active.len() == count => Ok(law),
+        _ => {
+            let sum = graph::call(m, BuiltinId::Superpose, &active);
+            crate::kernel::annotate_rebuilt(m, sum);
+            Ok(sum)
+        }
+    }
+}
+
+fn check_weight(m: &mut Module, law: NodeId) -> Result<(), RefuseError> {
+    let node = resolve_ref_chain(m, law).0;
+    if let Node::Call(c) = m.node(node)
+        && matches!(
+            c.head.builtin(),
+            Some(BuiltinId::Weighted | BuiltinId::Logweighted)
+        )
+        && let [w, _] = *c.args
+        && scalar_weight(m, w).is_some_and(f64::is_nan)
+    {
+        return Err(refuse(node, m, "a measure weight cannot be NaN"));
+    }
+    Ok(())
 }
 
 /// `logdensityof(normalize(M), v)` = `logdensityof(M, v) - logZ`, where
@@ -5273,9 +5375,11 @@ fn lower_normalize(
 ) -> Result<NodeId, RefuseError> {
     if let Some(base) =
         graph::expect_call(m, node, BuiltinId::Normalize).and_then(|c| c.args.first().copied())
-        && zero_measure(m, base, None)
     {
-        return Err(refuse(node, m, "normalize requires nonzero total mass"));
+        check_weight(m, base)?;
+        if zero_measure(m, base, MassCheck::CannotNormalize) {
+            return Err(refuse(node, m, "normalize requires nonzero total mass"));
+        }
     }
     if let Some(posterior) =
         flatppl_model_analysis::posterior::normalized_conjugate_product(m, node)
@@ -5563,7 +5667,7 @@ fn lower_normalize(
     // Only unit-mass terms contribute their weight alone.
     if let Some(weights) = weighted_component_masses(m, m_inner_resolved) {
         let z = fold_add(m, &weights);
-        if zero_mass(m, z) {
+        if zero_mass(m, z, MassCheck::CannotNormalize) {
             return Err(refuse(node, m, "normalize requires nonzero total mass"));
         }
         let sup_density =
@@ -6743,7 +6847,7 @@ fn mixed_preimage(
         let c = m.alloc(Node::Lit(Scalar::Real(location)));
         let back = match image(m, c) {
             Ok(back) => back,
-            Err(_) if zero_measure(m, base, Some(location)) => continue,
+            Err(_) if zero_measure(m, base, MassCheck::At(location)) => continue,
             Err(e) => return Err(e),
         };
         let hit = lattice_test(m, v, back, domain);
@@ -6957,6 +7061,8 @@ fn lower_pushfwd(
         (bij_resolved, parameter)
     };
 
+    let m_inner = active_sum(m, m_inner, Some(bij_resolved))?;
+    check_weight(m, m_inner)?;
     // Extract f_inv and logvol: from an explicit bijection node if present,
     // otherwise synthesise them for a known invertible forward builtin.
     // Structural projection (§06 case 2): `pushfwd(fn(get(_, [sel])), M)` is a

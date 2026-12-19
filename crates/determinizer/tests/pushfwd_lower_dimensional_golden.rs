@@ -947,6 +947,42 @@ fn normalization_requires_positive_total_mass_across_all_levels() {
 }
 
 #[test]
+fn normalization_rejects_products_that_cannot_give_positive_mass() {
+    for w in ["0.0*x+0.0", "0.0*x+x*0.0", "x*0.0"] {
+        let term = format!("weighted({w},Normal(0.0,1.0))");
+        for law in [
+            term.clone(),
+            format!("superpose({term},weighted(0.0,Normal(1.0,1.0)))"),
+        ] {
+            let why = refusal(&format!(
+                "x=elementof(reals)\ns=densityof(normalize({law}),0.0)"
+            ));
+            assert!(
+                why.contains("normalize requires nonzero total mass"),
+                "{why}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_weights_are_not_empty_summands() {
+    for w in ["0.0*inf", "inf*0.0", "x*0.0", "inf-inf", "0.0/0.0"] {
+        let atom = format!("weighted({w},Dirac(0.0))");
+        let sum = format!("superpose({atom},Exponential(1.0))");
+        for law in [
+            atom.clone(),
+            sum.clone(),
+            format!("pushfwd(fn(log(_)),{sum})"),
+            format!("normalize({atom})"),
+        ] {
+            let why = refusal(&format!("x=inf\ns=densityof({law},0.5)"));
+            assert!(why.contains("weight cannot be NaN"), "{law} {why}");
+        }
+    }
+}
+
+#[test]
 fn a_null_boundary_of_one_summand_can_carry_an_atom() {
     for law in [
         "superpose(weighted(0.0,Dirac(0.0)),Dirac(0.0),Exponential(1.0))",
@@ -1075,6 +1111,39 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     // from the far box. Exactly one unit density remains at each point.
     let mix = "superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(2.0,4.0),2)))";
     let unit = "Uniform(cartpow(unitinterval,2))";
+    for w in [
+        "weighted(0.0, D)",
+        "logweighted(-inf, D)",
+        "weighted(1.0-1.0, D)",
+    ] {
+        for args in [format!("{w},{unit}"), format!("{unit},{w}")] {
+            score(&format!("superpose({args}),[0.25,0.75]"), 1.);
+        }
+    }
+    for (map, base, point, want) in [
+        ("sqrt(_)", "Uniform(unitinterval)", "0.5", 1.),
+        (
+            "log1p(_)",
+            "Exponential(1.0)",
+            "log1p(0.5)",
+            1.5 * (-0.5_f64).exp(),
+        ),
+        (
+            "log(_)",
+            "Exponential(1.0)",
+            "log(0.5)",
+            0.5 * (-0.5_f64).exp(),
+        ),
+        ("1.0/_", "Uniform(interval(1.0,2.0))", "1.0/1.5", 2.25),
+        ("-2.0/_", "Uniform(interval(1.0,2.0))", "-2.0/1.5", 1.125),
+    ] {
+        score(
+            &format!(
+                "pushfwd(fn({map}),superpose(weighted(0.0,Dirac(-1.0)),weighted(0.0,Dirac(0.0)),{base})),{point}"
+            ),
+            want,
+        );
+    }
     let far = "Uniform(cartpow(interval(5.0,6.0),2))";
     for (cut, other, point) in [
         ("cartpow(interval(0.0,0.4),2)", unit, "[0.2,0.2]"),

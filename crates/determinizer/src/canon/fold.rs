@@ -19,7 +19,7 @@ use crate::driver::{map_tree, rebuild_with_children, referenced_binding_names};
 pub(crate) fn const_fold(m: &mut Module) -> bool {
     let mut replacements: HashMap<NodeId, NodeId> = HashMap::new();
     let roots = m.bindings().map(|(_, b)| (b.rhs, false)).collect();
-    fold_roots(m, roots, &mut replacements);
+    fold_roots(m, roots, &mut replacements, false);
     if replacements.is_empty() {
         return false;
     }
@@ -41,13 +41,14 @@ pub(crate) fn const_fold(m: &mut Module) -> bool {
 
 /// Read a constant expression without rewriting the surrounding bindings.
 pub(crate) fn folded_scalar(m: &mut Module, root: NodeId) -> Option<Scalar> {
-    fold_roots(m, vec![(root, false)], &mut HashMap::new()).remove(&root)?
+    fold_roots(m, vec![(root, false)], &mut HashMap::new(), true).remove(&root)?
 }
 
 fn fold_roots(
     m: &mut Module,
     mut pending: Vec<(NodeId, bool)>,
     replacements: &mut HashMap<NodeId, NodeId>,
+    read_constants: bool,
 ) -> HashMap<NodeId, Option<Scalar>> {
     // This phase only allocates new nodes, so cached values stay valid until
     // replacements are applied below. Rewrites get a fresh cache next sweep.
@@ -69,6 +70,15 @@ fn fold_roots(
                 // fixpoint round. The reference itself stays for alias
                 // resolution.
                 Some(rhs) => scalars.get(&rhs).cloned().flatten(),
+                // A proof may read infinity. Do not rewrite it as a numeric literal.
+                None if read_constants
+                    && matches!(
+                        m.const_ref(id),
+                        Some(flatppl_core::ConstRef::Builtin(BuiltinId::Inf))
+                    ) =>
+                {
+                    Some(Scalar::Real(f64::INFINITY))
+                }
                 None => fold_scalar(m, id, &scalars, replacements),
             };
             scalars.insert(id, value);
