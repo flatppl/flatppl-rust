@@ -1140,6 +1140,48 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             );
         }
     }
+    // A coordinate restriction and the sum constraint cut one another
+    // on a null set. At a crossing both densities therefore contribute.
+    score(
+        "superpose(joint(Uniform(interval(-1.0,1.0)),Dirac(0.0)),Uniform(stdsimplex(2))),[1.0,0.0]",
+        1.5,
+    );
+    score("superpose(D,joint(A,U)),[0.25,0.75]", 2.);
+    score("superpose(D,joint(A,U)),[0.25,0.5]", 1.);
+    score("superpose(D,joint(A,U)),[0.5,0.5]", 1.);
+    score(
+        "superpose(joint(Normal(0.0,1.0),Dirac(0.0)),Lebesgue(zerosum(2))),[0.0,0.0]",
+        1. + phi(0.),
+    );
+    score(
+        "superpose(joint(U,Dirac(0.5),U),Uniform(stdsimplex(3))),[0.25,0.5,0.25]",
+        3.,
+    );
+    // The same Gaussian product beside a product of point masses.
+    for law in [
+        "joint(Normal(0.0,1.0),Normal(0.0,1.0))",
+        "iid(Normal(0.0,1.0),2)",
+        "Normal.([0.0,0.0],1.0)",
+        "Normal.([0.0,0.0],[1.0,1.0])",
+        "MvNormal([0.0,0.0],eye(2))",
+    ] {
+        let sum = format!("superpose(iid(A,2),{law})");
+        score(&format!("{sum},[0.25,0.25]"), 1.);
+        score(&format!("{sum},[0.25,0.5]"), 0.);
+        score(&format!("{sum},[0.0,0.5]"), phi(0.) * phi(0.5));
+    }
+    score(
+        "superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(2.0,4.0),2))),[3.0,3.0]",
+        0.25,
+    );
+    for (last, value) in [("-1.5", 0.), ("-0.25", 1. / 6.)] {
+        score(
+            &format!(
+                "pushfwd(x -> [2.0,3.0,5.0] .* x .+ 1.0,Lebesgue(zerosum(3))),[2.0,0.25,{last}]"
+            ),
+            value,
+        );
+    }
     // A product of points charges each marginal. A vector point only
     // charges its full location. Check both cases on and off the line.
     for (law, off) in [
