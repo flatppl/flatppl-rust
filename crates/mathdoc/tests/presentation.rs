@@ -18,11 +18,37 @@ fn row<'a>(r: &'a Value, name: &str) -> &'a Value {
 const MODEL: &str = "observations = table(group = [1,2,3,1,2,3], x = [-1.2,0.4,1.1,-0.3,0.8,2.0])\na ~ iid(Normal(0.0,1.0),3)\nb ~ Normal(0.0,1.0)\neta = a[observations.group] .+ b .* observations.x\np = invlogit.(eta)\ny ~ Bernoulli.(p)\nother ~ iid(Normal(0.0,1.0),6)";
 
 #[test]
+fn different_ranges_use_distinct_free_indices() {
+    let r = read(MODEL, json!({}));
+    assert_eq!(row(&r, "a")["annotation"], "j = 1, …, 3");
+    assert!(row(&r, "a")["tex"].as_str().unwrap().starts_with("a_{j}"));
+    for name in ["eta", "p", "y", "other"] {
+        assert_eq!(row(&r, name)["annotation"], "i = 1, …, 6");
+    }
+    let r = read(
+        "i = 2\nx = [1,2]\ny = [1,2,3]\na = x .+ i\nb = y .+ i",
+        json!({}),
+    );
+    assert_eq!(row(&r, "a")["tex"], "a_{k} = x_{k} + i");
+    assert_eq!(row(&r, "b")["tex"], "b_{j} = y_{j} + i");
+}
+
+#[test]
+fn following_a_free_index_keeps_authored_sums_bound() {
+    let source = "x = [1,2,3]\ny = [1,2,3,4,5,6]\nz = x .+ aggregate(sum, [], y[.j])";
+    let r = read(source, json!({}));
+    assert_eq!(row(&r, "z")["annotation"], "k = 1, …, 3");
+    let r = read(source, json!({"follow":{"name":"z","index":2}}));
+    let z = row(&r, "z")["tex"].as_str().unwrap();
+    assert_eq!(z, r"z_{2} = 2 + \sum_{j} y_{j}");
+}
+
+#[test]
 fn indexing_follows_the_gather_instead_of_matching_lengths() {
     let r = read(MODEL, json!({"follow":{"name":"y","index":5}}));
     let eta = row(&r, "eta")["tex"].as_str().unwrap();
     assert!(eta.contains("a_{2}") && eta.contains("0.8"), "{eta}");
-    assert_eq!(row(&r, "a")["annotation"], "i = 2 of 3");
+    assert_eq!(row(&r, "a")["annotation"], "j = 2 of 3");
     assert_eq!(row(&r, "other")["annotation"], "i = 1, …, 6");
     assert_eq!(row(&r, "y")["annotation"], "i = 5 of 6");
     assert_eq!(
