@@ -1892,3 +1892,51 @@ loaded(x) = g(x) + g(x)
     assert!(reusable("known"));
     assert!(!reusable("loaded"));
 }
+
+#[test]
+fn standard_member_reuse_distinguishes_ordered_and_named_callbacks() {
+    // Both callbacks have type function(u, v). Only the first admits
+    // positional arguments. The matrix shape alone cannot tell them apart.
+    let mut module = flatppl_syntax::parse(
+        r#"d = standard_module("distances", "0.1")
+u = elementof(cartpow(reals, 2))
+v = elementof(cartpow(reals, 2))
+ordered_distance(u, v) = d.euclidean(u, v)
+named_distance = functionof(d.euclidean(u, v))
+pd(f, x) = d.pairwise_distance(f, x)
+x = [[1.0,2.0], [3.0,4.0]]
+a = pd(ordered_distance, x)
+b = pd(named_distance, x)
+c = pd(ordered_distance, x)
+"#,
+    )
+    .unwrap();
+    let bundle = crate::ModuleBundle::new();
+    let session = InferSession::new(&bundle);
+    let mut inf = Inferencer::new(&mut module, Level::Shape, &session);
+    inf.initialize_module();
+    let mut work = Vec::new();
+    inf.schedule_bindings(&mut work);
+    inf.drain_work(&mut work);
+
+    let (_, binding) = inf
+        .module
+        .bindings()
+        .find(|(_, b)| inf.module.resolve(b.name) == "pd")
+        .unwrap();
+    let Node::Call(call) = inf.module.node(binding.rhs) else {
+        unreachable!()
+    };
+    let memo = &inf.body_memos[&call.args[0]];
+    let interfaces: Vec<_> = memo
+        .results
+        .iter()
+        .flat_map(|result| &result.seeds)
+        .filter_map(|seed| seed.interface.as_ref())
+        .collect();
+    assert_eq!(interfaces.len(), 2, "{interfaces:?}");
+    for interface in &interfaces {
+        assert_eq!(interface.names, ["u", "v"]);
+    }
+    assert_ne!(interfaces[0].ordered, interfaces[1].ordered);
+}
