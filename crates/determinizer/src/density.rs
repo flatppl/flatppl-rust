@@ -1807,7 +1807,7 @@ fn lower_measure_density_in_reference(
     let (measure_expr, empty) = active_sum(m, measure_expr, None)?;
     if !empty.is_empty() {
         let score = lower_measure_density_in_reference(m, measure_expr, v, origin, atoms)?;
-        return include_empty_terms(m, score, &empty, v);
+        return include_empty_terms(m, score, &empty, Some(v));
     }
     let (measure_node, _binding_opt) = resolve_ref_chain(m, measure_expr);
     if let Some(expanded) = crate::canon::expand_composed_call(m, measure_node) {
@@ -3156,6 +3156,9 @@ fn lower_weighted(
     let parameters = crate::extras::bind_extras(m, node, w_node, 2, 1)?;
     let base_density =
         lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
+    if scalar_weight(m, w_node) == Some(0.) {
+        return Ok(zero_log_density(m, base_density));
+    }
     let (gate, inner_density, point) = split_support_gate(m, m_inner, v, base_density);
     // log w + density; a variate-dependent (function) weight is applied at v: log w(v).
     let w_scored = if !parameters.is_empty() || weight_is_variate_dependent(m, w_node) {
@@ -3279,6 +3282,9 @@ fn lower_logweighted(
     let parameters = crate::extras::bind_extras(m, node, lw_node, 2, 1)?;
     let inner_density =
         lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
+    if scalar_weight(m, lw_node) == Some(f64::NEG_INFINITY) {
+        return Ok(zero_log_density(m, inner_density));
+    }
     let (gate, inner_density, point) = split_support_gate(m, m_inner, v, inner_density);
     let lw_scored = if !parameters.is_empty() || weight_is_variate_dependent(m, lw_node) {
         let applied = build_callback_call(m, lw_node, point, &parameters)?;
@@ -3372,10 +3378,41 @@ enum Region {
         offset: f64,
         range: (f64, f64),
     },
-    Matrix(DistId, usize),
+    Matrix(MatrixShape, usize),
     Product(Vec<(Option<Symbol>, Self)>),
     Counting,
     Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum MatrixShape {
+    Symmetric,
+    SymmetricUnitDiagonal,
+    LowerUnitRows,
+}
+
+// For these smooth charts, a drop in any projection's dimension
+// cuts out a null set. Counting varying axes detects a lost marginal
+// even when the two supports have the same dimension.
+#[derive(Default)]
+struct Dimensions {
+    whole: usize,
+    varying_axes: usize,
+    sum: bool,
+    // Ranks of the strict upper triangle and of X - transpose(X).
+    matrix: Option<[usize; 2]>,
+}
+
+impl Dimensions {
+    fn loses_dimension(&self, other: &Self) -> bool {
+        self.whole > other.whole
+            || self.varying_axes > other.varying_axes
+            || self.sum && !other.sum
+            || self
+                .matrix
+                .zip(other.matrix)
+                .is_some_and(|(a, b)| a.into_iter().zip(b).any(|(x, y)| x > y))
+    }
 }
 
 // Compare a sum of bounds to the constraint without rounding a thin slice
@@ -3635,7 +3672,12 @@ impl Region {
                     && let [Dim::Static(n), Dim::Static(k)] = shape.as_ref()
                     && n == k
                 {
-                    return Self::Matrix(d, *n as usize);
+                    let shape = match d {
+                        DistId::LKJ => MatrixShape::SymmetricUnitDiagonal,
+                        DistId::LKJCholesky => MatrixShape::LowerUnitRows,
+                        _ => MatrixShape::Symmetric,
+                    };
+                    return Self::Matrix(shape, *n as usize);
                 }
             }
             BuiltinId::Pushfwd => {
@@ -3752,9 +3794,9 @@ impl Region {
                         l < 0. && 0. < h
                     } else {
                         match d {
-                            DistId::LKJ => l <= 1. && 1. <= h,
-                            DistId::LKJCholesky => l < 1. && 1. <= h,
-                            _ => l < 1. && 1. < h,
+                            MatrixShape::SymmetricUnitDiagonal => l <= 1. && 1. <= h,
+                            MatrixShape::LowerUnitRows => l < 1. && 1. <= h,
+                            MatrixShape::Symmetric => l < 1. && 1. < h,
                         }
                     }
                 })
@@ -3804,43 +3846,83 @@ impl Region {
         Some(bounds)
     }
 
-    // Does the other support cut a null slice out of this one? The
-    // two directions can use different coordinates of a product.
-    fn null_in(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Union(parts), b) => parts.iter().all(|p| p.null_in(b)),
-            (a, Self::Union(parts)) => parts.iter().all(|p| a.null_in(p)),
-            (Self::Product(a), Self::Product(b)) if a.len() == b.len() => {
-                // Matching point and diffuse factors can share the
-                // product reference even beside a third, whole support.
-                if self.conflict(other).is_none() {
-                    return false;
+    fn dimensions(&self) -> Option<Dimensions> {
+        let (whole, varying_axes, sum, matrix) = match self {
+            Self::Point(_) | Self::Counting => (0, 0, false, None),
+            Self::Box(b) => (b.len(), b.len(), !b.is_empty(), None),
+            Self::Sum { n, .. } if *n > 0 => (n - 1, if *n > 1 { *n } else { 0 }, false, None),
+            Self::Matrix(shape, n) if *n > 0 => {
+                let strict = n * (n - 1) / 2;
+                match shape {
+                    MatrixShape::Symmetric => (strict + n, n * n, true, Some([strict, 0])),
+                    MatrixShape::SymmetricUnitDiagonal => {
+                        (strict, 2 * strict, strict > 0, Some([strict, 0]))
+                    }
+                    MatrixShape::LowerUnitRows => {
+                        (strict, strict + n - 1, strict > 0, Some([0, strict]))
+                    }
                 }
-                a.iter().enumerate().any(|(i, (key, p))| {
-                    let right = if key.is_some() {
-                        b.iter().find(|r| r.0 == *key)
-                    } else {
-                        b.get(i)
-                    };
-                    right.is_some_and(|(_, q)| p.null_in(q))
-                })
             }
-            // A fixed component cuts the sum plane. Conversely the
-            // sum fixes a diffuse component given the remaining ones.
-            (Self::Point(Some(a)), Self::Point(Some(b))) => a != b,
-            (Self::Sum { n: 2.., .. }, Self::Product(parts)) if other.bounds().is_none() => parts
-                .iter()
-                .any(|(_, p)| matches!(p, Self::Point(_) | Self::Counting)),
-            (Self::Product(parts), Self::Sum { n: 2.., .. } | Self::Point(_)) => {
-                parts.iter().any(|(_, p)| p.bounds().is_some())
+            Self::Product(parts) => {
+                let mut d = Dimensions::default();
+                for (_, part) in parts {
+                    let p = part.dimensions()?;
+                    d.whole += p.whole;
+                    d.varying_axes += p.varying_axes;
+                    d.sum |= p.sum;
+                }
+                return Some(d);
             }
-            (Self::Box(_), Self::Sum { n: 2.., .. } | Self::Point(_)) => true,
-            (Self::Matrix(a, n), Self::Matrix(b, k)) => {
-                n == k && *n > 1 && (*a == DistId::LKJCholesky) != (*b == DistId::LKJCholesky)
-            }
-            (Self::Box(_), Self::Counting | Self::Matrix(_, 2..)) => true,
-            _ => self.conflict(other) == Some(false),
+            _ => return None,
+        };
+        Some(Dimensions {
+            whole,
+            varying_axes,
+            sum,
+            matrix,
+        })
+    }
+
+    fn factors(&self) -> &[(Option<Symbol>, Self)] {
+        match self {
+            Self::Product(parts) => parts,
+            _ => &[],
         }
+    }
+
+    fn location(&self) -> Option<f64> {
+        match self {
+            Self::Point(x) => *x,
+            _ => None,
+        }
+    }
+
+    // Each direction can lose dimension on a different projection.
+    fn null_in(&self, other: &Self) -> bool {
+        if let Self::Union(parts) = self {
+            return parts.iter().all(|p| p.null_in(other));
+        }
+        if let Self::Union(parts) = other {
+            return parts.iter().all(|p| self.null_in(p));
+        }
+        if self.conflict(other) == Some(false)
+            || self
+                .dimensions()
+                .zip(other.dimensions())
+                .is_some_and(|(a, b)| a.loses_dimension(&b))
+        {
+            return true;
+        }
+        let (a, b) = (self.factors(), other.factors());
+        a.len() == b.len()
+            && a.iter().enumerate().any(|(i, (key, p))| {
+                let right = if key.is_some() {
+                    b.iter().find(|r| r.0 == *key)
+                } else {
+                    b.get(i)
+                };
+                right.is_some_and(|(_, q)| p.null_in(q))
+            })
     }
 
     fn mutual_null(&self, other: &Self) -> bool {
@@ -3881,7 +3963,7 @@ impl Region {
         }
         if matches!(self, Self::Point(_)) || matches!(other, Self::Point(_)) {
             // Adding a point changes the charge, not the diffuse overlap.
-            return None;
+            return (self.location()? != other.location()?).then_some(false);
         }
         if self.disjoint_boxes(other) {
             return Some(false);
@@ -3958,14 +4040,23 @@ fn check_overlaps(
             let right = measure_chart(m, b);
             let mismatch = matches!((left,right),(Chart::Deficit(x),Chart::Deficit(y)) if x!=y);
             let (x, y) = (&regions[i], &regions[j]);
-            if (matches!(x, Region::Sum { .. })
-                && y.combined_box(&regions)
-                    .is_some_and(|b| x.meets_box(&b) == Some(true)))
-                || (matches!(y, Region::Sum { .. })
-                    && x.combined_box(&regions)
-                        .is_some_and(|b| y.meets_box(&b) == Some(true)))
-            {
-                return Err(crate::invert::refuse_mixed_dimension(node, m));
+            for (whole, product) in [(x, y), (y, x)] {
+                if matches!(whole, Region::Sum { .. })
+                    && product
+                        .combined_box(&regions)
+                        .is_some_and(|b| whole.meets_box(&b) == Some(true))
+                {
+                    // A box assembled from separate summands need not
+                    // be charged by any one of them.
+                    if product.bounds().is_none() {
+                        return Err(refuse(
+                            node,
+                            m,
+                            "unsupported comparison of combined product factors with a whole set",
+                        ));
+                    }
+                    return Err(crate::invert::refuse_mixed_dimension(node, m));
+                }
             }
             // A single coordinate count cannot describe all strata of a sum.
             if !mismatch
@@ -4181,18 +4272,51 @@ fn image_carrier(
     Ok(carrier)
 }
 
+// The compact reference of an iid can be just Lebesgue or Counting.
+// Retain its factors when adding densities. A single measure over a
+// Cartesian set has no such factorization.
+fn product_width(m: &Module, measure: NodeId, reference: &SuperpositionReference) -> Option<usize> {
+    if let SuperpositionReference::Product(parts) = reference {
+        return Some(parts.len());
+    }
+    let measure = resolve_ref(m, measure).0;
+    let Node::Call(call) = m.node(measure) else {
+        return None;
+    };
+    if let Some(base) = reference_base(call) {
+        return product_width(m, base, reference);
+    }
+    if call.head.builtin() != Some(BuiltinId::Iid) {
+        return None;
+    }
+    iid_static_shape(m, measure)?
+        .into_iter()
+        .try_fold(1, usize::checked_mul)
+}
+
 // Add coincident terms first. On a mutual null intersection the
 // maximum of the incident limits selects their common value if it
 // exists. Off the intersection absent terms have log density -inf.
-fn sum_on_supports(m: &mut Module, regions: &[Region], terms: &[NodeId]) -> NodeId {
+fn sum_on_supports(
+    m: &mut Module,
+    regions: &[Region],
+    terms: &[NodeId],
+    combined: &[Option<usize>],
+) -> NodeId {
+    // Product terms already converted factor by factor add even at
+    // a crossing of atom lines beside another, whole support.
+    let crosses = |i: usize, j: usize| {
+        let by_factor = matches!(combined.get(i), Some(Some(n)) if combined[j] == Some(*n));
+        !by_factor && regions[i].crosses(&regions[j])
+    };
     let mut sides: Vec<Vec<usize>> = Vec::new();
     let mut shared = Vec::new();
-    for (i, a) in regions.iter().enumerate() {
-        if !regions.iter().any(|b| a.crosses(b)) {
-            shared.push(terms[i]);
+    for (i, &term) in terms.iter().enumerate() {
+        if !(0..regions.len()).any(|j| crosses(i, j)) {
+            shared.push(term);
         } else if let Some(side) = sides
             .iter_mut()
-            .find(|side| side.iter().all(|&j| !a.crosses(&regions[j])))
+            .find(|side| side.iter().all(|&j| !crosses(i, j)))
         {
             side.push(i);
         } else {
@@ -4254,8 +4378,13 @@ fn lower_superpose(
             .iter()
             .map(|&law| lower_measure_density(m, law, v))
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(sum_on_supports(m, &regions, &terms));
+        return Ok(sum_on_supports(m, &regions, &terms, &[]));
     };
+    let combined: Vec<_> = inner_measures
+        .iter()
+        .zip(&references)
+        .map(|(&law, r)| product_width(m, law, r))
+        .collect();
     if matches!(
         common,
         SuperpositionReference::Product(_)
@@ -4284,7 +4413,7 @@ fn lower_superpose(
         {
             return Ok(sum_terms(m, &terms));
         }
-        return Ok(sum_on_supports(m, &regions, &terms));
+        return Ok(sum_on_supports(m, &regions, &terms, &combined));
     }
     let atoms = if atoms.is_empty() {
         common.scalar_atoms()
@@ -4334,7 +4463,7 @@ fn lower_superpose(
         )?);
     }
     if coalesced && density_terms.len() > 1 {
-        density_terms = vec![sum_on_supports(m, &regions, &density_terms)];
+        density_terms = vec![sum_on_supports(m, &regions, &density_terms, &[])];
     }
     for CoincidentAtoms {
         base,
@@ -4362,7 +4491,7 @@ fn lower_superpose(
         }));
     }
 
-    Ok(sum_on_supports(m, &regions, &density_terms))
+    Ok(sum_on_supports(m, &regions, &density_terms, &combined))
 }
 
 struct CoincidentAtoms {
@@ -5449,14 +5578,24 @@ fn active_sum(
     }
 }
 
+// A zero weight annihilates even a pole. Retain the base score so its
+// parameter checks and any NaN still reach the caller.
+fn zero_log_density(m: &mut Module, score: NodeId) -> NodeId {
+    let invalid = graph::call(m, BuiltinId::Isnan, &[score]);
+    gate_density(m, invalid, score)
+}
+
 fn include_empty_terms(
     m: &mut Module,
     mut score: NodeId,
     empty: &[NodeId],
-    point: NodeId,
+    point: Option<NodeId>,
 ) -> Result<NodeId, RefuseError> {
     for &law in empty {
-        let term = lower_measure_density(m, law, point)?;
+        let term = match point {
+            Some(x) => lower_measure_density(m, law, x)?,
+            None => empty_image_density(m, law)?,
+        };
         let pair = graph::call(m, BuiltinId::Vector, &[score, term]);
         score = graph::call(m, BuiltinId::Logsumexp, &[pair]);
     }
@@ -6878,6 +7017,20 @@ fn gate_density(m: &mut Module, cond: NodeId, density: NodeId) -> NodeId {
     graph::call(m, BuiltinId::Ifelse, &[cond, density, neg_inf])
 }
 
+// The image of a zero measure is zero even for a projection. Validate
+// the input at its own variate type and size, independently of the output.
+fn empty_image_density(m: &mut Module, law: NodeId) -> Result<NodeId, RefuseError> {
+    let point = support_point(m, law, None).ok_or_else(|| {
+        refuse(
+            law,
+            m,
+            "unsupported validation of an empty image with unknown input shape",
+        )
+    })?;
+    crate::kernel::annotate_rebuilt(m, point);
+    lower_measure_density(m, law, point)
+}
+
 /// A point inside measure `measure`'s SUPPORT, shaped like its variate — a gate
 /// witness for a base density ([`gate_point`]). A vector variate takes the element
 /// point in every cell, sized off the query point `v` so a dynamic length is covered
@@ -6885,6 +7038,10 @@ fn gate_density(m: &mut Module, cond: NodeId, density: NodeId) -> NodeId {
 ///
 /// `None` when no such point can be derived from the support and variate.
 fn support_witness_point(m: &mut Module, measure: NodeId, v: NodeId) -> Option<NodeId> {
+    support_point(m, measure, Some(v))
+}
+
+fn support_point(m: &mut Module, measure: NodeId, like: Option<NodeId>) -> Option<NodeId> {
     if let Some(rectangle) = integral::rectangular_bounds(m, measure) {
         let [xlo, xhi, ylo, yhi] = rectangle.bounds;
         let half = m.alloc(Node::Lit(Scalar::Real(0.5)));
@@ -6924,7 +7081,9 @@ fn support_witness_point(m: &mut Module, measure: NodeId, v: NodeId) -> Option<N
         }
         return Some(build_record(m, &values));
     }
-    let w = crate::invert::support_witness(&support)?;
+    // Only a gate needs a proof of membership. To check a zero input
+    // law, any correctly typed query also checks invalid parameters.
+    let w = crate::invert::support_witness(&support).or_else(|| like.is_none().then_some(1.0))?;
     // An integer variate takes an integer witness: a kernel such as Categorical
     // accepts only integer observations.
     let integer = matches!(&ty, Type::Measure { domain, .. }
@@ -6938,7 +7097,13 @@ fn support_witness_point(m: &mut Module, measure: NodeId, v: NodeId) -> Option<N
         Type::Measure { domain, .. } => match &*domain {
             Type::Scalar(_) => Some(scalar),
             Type::Array { shape, .. } if shape.len() == 1 => {
-                let n = graph::call(m, BuiltinId::Lengthof, &[v]);
+                let n = match like {
+                    Some(v) => graph::call(m, BuiltinId::Lengthof, &[v]),
+                    None => match shape[0] {
+                        Dim::Static(n) => m.alloc(Node::Lit(Scalar::Int(n.into()))),
+                        Dim::Dynamic => return None,
+                    },
+                };
                 Some(graph::call(m, BuiltinId::Fill, &[scalar, n]))
             }
             _ => None,
@@ -7181,6 +7346,57 @@ fn image_score(
     Ok(graph::call(m, BuiltinId::Logsumexp, &[terms]))
 }
 
+// A map transports the lattice. Snap at the original integer coordinate,
+// then reconstruct the candidate in the input coordinates of the outer
+// map. Only an exact forward match at the observation admits the atom.
+fn counting_site(m: &mut Module, law: NodeId, x: NodeId) -> Option<NodeId> {
+    let law = resolve_ref_chain(m, law).0;
+    let (domain, _) = measure_domain_and_support(m, law);
+    if reference_measure(&domain) == Some(Reference::Counting) {
+        return Some(snap_to_lattice(m, x, &domain));
+    }
+    let Node::Call(call) = m.node(law).clone() else {
+        return None;
+    };
+    if let Some(base) = reference_base(&call) {
+        return counting_site(m, base, x);
+    }
+    match (call.head.builtin()?, call.args.as_ref()) {
+        (BuiltinId::Pushfwd, &[f, base]) => {
+            let f = resolve_ref(m, f).0;
+            let (domain, support) = measure_domain_and_support(m, base);
+            let (forward, inverse) = if let Some(c) = graph::expect_call(m, f, BuiltinId::Bijection)
+            {
+                (c.args[0], c.args[1])
+            } else {
+                let carrier = image_carrier(m, base, &support).ok()?;
+                let bij =
+                    crate::invert::derive_bijection(m, f, &domain, &support, carrier).ok()??;
+                (f, bij.f_inv)
+            };
+            let u = apply_change_of_variables(m, f, inverse, x, &[], "f_inv").ok()?;
+            let site = counting_site(m, base, u)?;
+            apply_change_of_variables(m, f, forward, site, &[], "f").ok()
+        }
+        (BuiltinId::Locscale, &[base, shift, scale]) => {
+            let (domain, _) = measure_domain_and_support(m, base);
+            let bij = crate::invert::derive_locscale(m, law, shift, scale, &domain, 0).ok()?;
+            let u = apply_change_of_variables(m, law, bij.f_inv, x, &[], "f_inv").ok()?;
+            let site = counting_site(m, base, u)?;
+            let scaled = graph::call(m, BuiltinId::Mul, &[scale, site]);
+            Some(graph::call(m, BuiltinId::Add, &[scaled, shift]))
+        }
+        _ => None,
+    }
+}
+
+// A real-valued image of a counting measure still uses counting volume.
+// A union of different grids has no single snap. Its terms test their
+// own sites independently.
+fn mapped_counting(m: &mut Module, base: NodeId) -> bool {
+    superposition_reference(m, base, &mut Vec::new()).is_some_and(|r| r.is_counting())
+}
+
 fn image_volume(m: &mut Module, at: Option<NodeId>, volume: NodeId) -> NodeId {
     let Some(at) = at else { return volume };
     let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
@@ -7298,12 +7514,12 @@ fn lower_pushfwd(
         image.args[1] = m_inner;
         let image = m.alloc(Node::Call(image));
         let score = lower_pushfwd(m, image, v, origin)?;
-        return include_empty_terms(m, score, &empty, v);
+        return include_empty_terms(m, score, &empty, None);
     }
     // A map of a zero measure has no domain to check. The input law must
     // still be defined, even when the map has no inverse on its support.
     if check_weights(m, m_inner)? && zero_measure(m, m_inner, MassCheck::Zero) {
-        return lower_measure_density(m, m_inner, v);
+        return empty_image_density(m, m_inner);
     }
     // Extract f_inv and logvol: from an explicit bijection node if present,
     // otherwise synthesise them for a known invertible forward builtin.
@@ -7457,6 +7673,15 @@ fn lower_pushfwd(
             let lattice = on_lattice(m, bij_resolved, forward, v, snapped, &domain, &parameter)?;
             let at_atom = crate::driver::substitute_in_tree(m, inner_density, preimage, snapped);
             (at_atom, Some(lattice))
+        }
+        (Reference::Lebesgue, None) if mapped_counting(m, m_inner) => {
+            if let Some(site) = counting_site(m, m_inner, preimage) {
+                let at_site = on_lattice(m, bij_resolved, forward, v, site, &domain, &parameter)?;
+                let score = crate::driver::substitute_in_tree(m, inner_density, preimage, site);
+                (score, Some(at_site))
+            } else {
+                (inner_density, None)
+            }
         }
         // logvol_val = logvol(v) for a synthesised change of variables, logvol(preimage)
         // for an annotated one (see `logvol_in_query_point`).
@@ -7933,6 +8158,16 @@ fn lower_locscale(
             let at_atom = crate::driver::substitute_in_tree(m, inner_density, preimage, snapped);
             // No image gate to share a witness with: `scale * x + shift` is onto.
             Ok(gate_density(m, cond, at_atom))
+        }
+        (Reference::Lebesgue, None) if mapped_counting(m, m_inner) => {
+            let Some(site) = counting_site(m, m_inner, preimage) else {
+                return Ok(inner_density);
+            };
+            let scaled = graph::call(m, BuiltinId::Mul, &[scale, site]);
+            let back = graph::call(m, BuiltinId::Add, &[scaled, shift]);
+            let cond = lattice_test(m, v, back, &domain);
+            let score = crate::driver::substitute_in_tree(m, inner_density, preimage, site);
+            Ok(gate_density(m, cond, score))
         }
         (Reference::Lebesgue, None) => {
             // Applied at `v`, the query point: `derive_locscale`'s logvol is the

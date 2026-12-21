@@ -875,12 +875,7 @@ fn a_permutation_needs_the_reference_of_its_input() {
 
 #[test]
 fn combine_diffuse_factors_before_testing_the_simplex() {
-    for parts in [
-        "iid(S,2)",
-        "joint(S,U)",
-        "joint(A,U),joint(U,Dirac(0.5))",
-        "joint(U,A),joint(A,U)",
-    ] {
+    for parts in ["iid(S,2)", "joint(S,U)"] {
         for args in [format!("{parts},D"), format!("D,{parts}")] {
             let why = refusal(&format!(
                 "{MIX}{SIMPLEX}lp=logdensityof(superpose({args}),[0.25,0.75])"
@@ -889,6 +884,22 @@ fn combine_diffuse_factors_before_testing_the_simplex() {
                 why.contains("no common reference: the references disagree on the overlap"),
                 "{args} {why}"
             );
+        }
+    }
+    // Each line meets the simplex in one point. Combining the
+    // factors supplies a square that neither line charges.
+    for parts in [
+        "joint(A,U),joint(U,Dirac(0.5))",
+        "joint(U,A),joint(A,U)",
+        "joint(Dirac(0.5),U),joint(U,Dirac(0.5))",
+    ] {
+        for args in [format!("{parts},D"), format!("D,{parts}")] {
+            for x in ["[0.25,0.75]", "[0.5,0.5]", "[0.5,0.25]"] {
+                let why = refusal(&format!(
+                    "{MIX}{SIMPLEX}lp=logdensityof(superpose({args}),{x})"
+                ));
+                assert!(why.contains("unsupported comparison"), "{args} {why}");
+            }
         }
     }
     for query in [
@@ -1042,10 +1053,12 @@ fn a_null_boundary_of_one_summand_can_carry_an_atom() {
         "superpose(Dirac(0.0),Exponential(1.0))",
         "superpose(Exponential(1.0),Dirac(0.0))",
     ] {
-        let why = refusal(&format!(
-            "lp=logdensityof(pushfwd(fn(log(_)),{law}),log(0.5))"
-        ));
-        assert!(why.contains("undefined at a point mass"), "{why}");
+        for (map, point) in [("log(_)", "log(0.5)"), ("1.0/_", "2.0")] {
+            let why = refusal(&format!(
+                "lp=logdensityof(pushfwd(fn({map}),{law}),{point})"
+            ));
+            assert!(why.contains("outside the supported domain"), "{why}");
+        }
     }
 }
 
@@ -1160,6 +1173,29 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         cases.push((src, flatppl_syntax::print(&out), want));
     };
     let mut score = |query: &str, value| add(format!("{SIMPLEX}{MIX}s=densityof({query})"), value);
+    // A pole at the output is irrelevant to a zero law on the input.
+    for query in [
+        "pushfwd(fn(2.0*_),superpose(weighted(0.0,Beta(0.5,0.5)),Uniform(unitinterval))),1.0",
+        "superpose(pushfwd(fn(2.0*_),weighted(0.0,Beta(0.5,0.5))),Uniform(interval(0.0,2.0))),1.0",
+        "superpose(weighted(0.0,Beta(0.5,0.5)),Uniform(interval(0.0,2.0))),1.0",
+        "superpose(logweighted(-inf,Beta(0.5,0.5)),Uniform(interval(0.0,2.0))),1.0",
+    ] {
+        score(query, 0.5);
+    }
+    for query in [
+        "pushfwd(fn(log(_)),superpose(weighted(0.0,Gamma(0.5,1.0)),Exponential(1.0))),0.0",
+        "superpose(pushfwd(fn(log(_)),weighted(0.0,Gamma(0.5,1.0))),pushfwd(fn(log(_)),Exponential(1.0))),0.0",
+    ] {
+        score(query, (-1.0f64).exp());
+    }
+    // A projection changes the input shape. The retained exponential has unit rate.
+    for query in [
+        "pushfwd(fn(get(_,[1])),superpose(weighted(0.0,iid(Normal(0.0,1.0),2)),iid(Exponential(1.0),2))),[0.5]",
+        "superpose(pushfwd(fn(get(_,[1])),weighted(0.0,iid(Normal(0.0,1.0),2))),iid(Exponential(1.0),1)),[0.5]",
+        r#"pushfwd(fn(get(_,["a"])),superpose(weighted(0.0,joint(a=Normal(0.0,1.0),b=Normal(0.0,1.0))),joint(a=Exponential(1.0),b=Normal(0.0,1.0)))),record(a=0.5)"#,
+    ] {
+        score(query, (-0.5f64).exp());
+    }
     // The box cut either removes the simplex or leaves it disjoint
     // from the far box. Exactly one unit density remains at each point.
     let mix = "superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(2.0,4.0),2)))";
@@ -1237,6 +1273,29 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             want,
         );
     }
+    // The shifted atom at k = 1 keeps its mass through another bijection (§06).
+    let mass = 2. * (-2_f64).exp();
+    let shifted = "truncate(pushfwd(fn(_ - 0.5),Poisson(2.0)),interval(0.0,3.0))";
+    score(&format!("pushfwd(fn(1.0/_),{shifted}),2.0"), mass);
+    score(&format!("pushfwd(fn(1.0/_),{shifted}),1.0"), 0.);
+    score(&format!("pushfwd(fn(log(_)),{shifted}),log(0.5)"), mass);
+    score(&format!("locscale({shifted},1.0,2.0),2.0"), mass);
+    score(
+        "pushfwd(fn(1.0/_),truncate(pushfwd(fn(_ - 0.5),superpose(Poisson(2.0),weighted(0.5,Poisson(1.0)))),interval(0.0,3.0))),2.0",
+        mass + 0.5 * (-1_f64).exp(),
+    );
+    for scale in ["0.3", "0.5"] {
+        let grid = format!("truncate(pushfwd(fn({scale}*_ - 0.6),Poisson(2.0)),interval(0.1,2.0))");
+        score(
+            &format!("pushfwd(fn(1.0/_),{grid}),1.0/({scale}*3.0 - 0.6)"),
+            (4. / 3.) * (-2_f64).exp(),
+        );
+    }
+    // One representable step away from the image has no mass.
+    score(
+        "pushfwd(fn(1.0/_),truncate(pushfwd(fn(0.5*_ - 0.6),Poisson(2.0)),interval(0.1,2.0))),1.1111111111111114",
+        0.,
+    );
     let far = "Uniform(cartpow(interval(5.0,6.0),2))";
     for (cut, other, point) in [
         ("cartpow(interval(0.0,0.4),2)", unit, "[0.2,0.2]"),
@@ -1504,7 +1563,25 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     );
     score("superpose(D,D,weighted(2.0,joint(A,U))),[0.25,0.75]", 2.);
     score("superpose(LKJ(2,1.0),LKJCholesky(2,1.0)),eye(2)", 0.5);
+    // Both chart densities are 3(1-r²)/4 at the identity (r = 0).
+    score("superpose(LKJCholesky(2,2.0),LKJ(2,2.0)),eye(2)", 0.75);
+    // The plane has density 2 on its two free axes. The simplex
+    // has coordinate area 1/2, so the common limit is also 2.
+    score(
+        "superpose(weighted(2.0,joint(U,Dirac(0.5),U)),Uniform(stdsimplex(3))),[0.25,0.5,0.25]",
+        2.,
+    );
     score("superpose(U,Uniform(interval(1.0,2.0))),1.0", 1.);
+    // Product factors add at the endpoint. Two whole unit squares
+    // meeting along an edge have the common limit 1 instead.
+    score(
+        "superpose(iid(U,1),iid(Uniform(interval(1.0,2.0)),1)),[1.0]",
+        2.,
+    );
+    score(
+        "superpose(Uniform(cartpow(unitinterval,2)),Uniform(cartprod(interval(1.0,2.0),unitinterval))),[1.0,0.5]",
+        1.,
+    );
     score("superpose(D,joint(A,U)),[0.25,0.5]", 1.);
     score("superpose(D,joint(A,U)),[0.5,0.5]", 1.);
     score(

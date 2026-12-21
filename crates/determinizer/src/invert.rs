@@ -1050,7 +1050,7 @@ pub(crate) fn map_locations(m: &mut Module, f: NodeId, locations: &mut [f64]) ->
 fn map_point(ops: &[ImageOp], mut x: f64) -> Result<f64, &'static str> {
     for op in ops.iter().rev() {
         if op.domain.is_some_and(|d| !d.contains(x)) {
-            return Err("pushfwd: the map is undefined at a point mass");
+            return Err("pushfwd: a point mass lies outside the supported domain of the map");
         }
         x = op.map.at(x);
         if !x.is_finite() {
