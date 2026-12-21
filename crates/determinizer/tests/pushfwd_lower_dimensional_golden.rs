@@ -1393,6 +1393,12 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             &format!("superpose(joint(Dirac(0.5),U),joint({grid},U)),[0.5,0.25]"),
             1. + p0,
         );
+        for (factor, want) in [("A", 1. + p0), ("S", 1. + p0), ("U", 1.)] {
+            score(
+                &format!("superpose(joint({grid},{factor}),Dirac([0.5,0.25])),[0.5,0.25]"),
+                want,
+            );
+        }
     }
     score(
         "superpose(Dirac(0.5),pushfwd(fn(exp(_)*0.5),Poisson(2.0))),0.5",

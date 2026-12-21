@@ -4362,7 +4362,7 @@ fn convert_product_density(
                 }
             }
             for point in points {
-                if from.charges_point(point) {
+                if from.keeps_point(point) {
                     continue;
                 }
                 let mut same = m.alloc(Node::Lit(Scalar::Bool(true)));
@@ -4410,7 +4410,7 @@ fn convert_product_density(
                 term = gate_density(m, keep, term);
             }
             for &location in atoms {
-                if !from.charges(location) {
+                if !from.keeps_atom(location) {
                     let x = m.alloc(Node::Lit(Scalar::Real(location)));
                     let delta = graph::call(m, BuiltinId::Sub, &[v, x]);
                     let equal = graph::call(m, BuiltinId::Iszero, &[delta]);
@@ -4865,9 +4865,11 @@ impl SuperpositionReference {
         }
     }
 
-    fn charges(&self, x: f64) -> bool {
-        self.scalar_atoms().contains(&x)
-            || (matches!(self, Self::Counting) && x.fract() == 0.)
+    // At an added atom only a diffuse contribution disappears. A counting
+    // factor already returns zero away from its own (possibly mapped) sites.
+    fn keeps_atom(&self, x: f64) -> bool {
+        matches!(self, Self::Counting)
+            || self.scalar_atoms().contains(&x)
             || self
                 .lattices()
                 .iter()
@@ -4881,15 +4883,15 @@ impl SuperpositionReference {
         }
     }
 
-    fn charges_point(&self, xs: &[f64]) -> bool {
+    fn keeps_point(&self, xs: &[f64]) -> bool {
         match self {
-            Self::Counting => xs.iter().all(|x| self.charges(*x)),
+            Self::Counting => true,
             Self::Product(parts) => {
-                parts.len() == xs.len() && parts.iter().zip(xs).all(|((_, r), &x)| r.charges(x))
+                parts.len() == xs.len() && parts.iter().zip(xs).all(|((_, r), &x)| r.keeps_atom(x))
             }
             Self::Coordinates(d) => *d == xs.len() as u64,
             Self::VectorAtoms(points, base) => {
-                points.iter().any(|p| p == xs) || base.as_ref().is_some_and(|r| r.charges_point(xs))
+                points.iter().any(|p| p == xs) || base.as_ref().is_some_and(|r| r.keeps_point(xs))
             }
             _ => false,
         }
