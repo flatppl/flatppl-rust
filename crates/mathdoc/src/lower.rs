@@ -88,6 +88,14 @@ pub fn lower_module(module: &Module) -> Vec<Row> {
 /// falls back to source text shows the expression as written rather than
 /// its canonical print.
 pub fn lower_module_with(module: &Module, source: Option<&str>) -> Vec<Row> {
+    lower_for(module, source, None)
+}
+
+pub(crate) fn lower_for(
+    module: &Module,
+    source: Option<&str>,
+    style: Option<&crate::presentation::Presentation>,
+) -> Vec<Row> {
     let mut lowerer = Lowerer::with_source(module, source);
     let groups = decomposition_groups(module);
     let mut done: HashSet<BindingId> = HashSet::new();
@@ -96,6 +104,7 @@ pub fn lower_module_with(module: &Module, source: Option<&str>) -> Vec<Row> {
         if module.resolve(binding.name) == "flatppl_compat" || binding.synthetic {
             continue;
         }
+        lowerer.mode = style.map(|s| s.for_row(module.resolve(binding.name)));
         if done.contains(&id) {
             continue;
         }
@@ -186,6 +195,7 @@ pub struct Lowerer<'m> {
     diagnostics: Vec<String>,
     /// Names the module binds: index letters avoid them.
     bound: HashSet<String>,
+    mode: Option<crate::presentation::Mode>,
     /// Index letters handed out for the statement being lowered.
     indices: Vec<String>,
     /// Synthetic bindings being inlined, so a malformed self-reference
@@ -226,6 +236,7 @@ impl<'m> Lowerer<'m> {
             scopes: Vec::new(),
             diagnostics: Vec::new(),
             bound,
+            mode: None,
             indices: Vec::new(),
             inlining: Vec::new(),
             source,
@@ -559,6 +570,27 @@ impl<'m> Lowerer<'m> {
                         return self.indexed_row(lhs, Rel::Sim, e);
                     }
                 }
+                if self.mode == Some(crate::presentation::Mode::Compact)
+                    && let Node::Call(iid) = self.m.node(call.args[0])
+                    && self.head_is(iid, "iid")
+                    && iid.args.len() == 2
+                    && iid.named.is_empty()
+                    && !self.is_collection(iid.args[1])
+                    && matches!(self.m.type_of(rhs), Some(Type::Array { shape, .. }) if matches!(shape.as_ref(), [Dim::Static(n)] if *n > 0))
+                {
+                    let i = self.fresh_index();
+                    let rhs = self.expr(iid.args[0]);
+                    return Lowered {
+                        statement: Statement {
+                            lhs: Math::subscript(lhs, i),
+                            rel: Rel::Sim,
+                            rhs,
+                            mark: Some(Math::text("iid")),
+                        },
+                        annotation: None,
+                        elided: false,
+                    };
+                }
                 let measure = self.expr(call.args[0]);
                 Lowered {
                     statement: Statement {
@@ -567,6 +599,23 @@ impl<'m> Lowerer<'m> {
                         rhs: measure,
                         mark: None,
                     },
+                    annotation: None,
+                    elided: false,
+                }
+            }
+            // Keep the index visible across intermediate gathers and named
+            // table columns, just as for operands of dotted expressions.
+            "get"
+                if self.mode.is_some()
+                    && call.args.len() == 2
+                    && matches!(self.m.type_of(rhs), Some(Type::Array{ shape, .. }) if shape.len()==1)
+                    && (self.is_collection(call.args[1])
+                        || matches!(self.m.type_of(call.args[0]), Some(Type::Table { .. }))) =>
+            {
+                let i = self.fresh_index();
+                let body = self.indexed(rhs, std::slice::from_ref(&i));
+                Lowered {
+                    statement: eq(Math::subscript(lhs, i), body),
                     annotation: None,
                     elided: false,
                 }
@@ -664,13 +713,21 @@ impl<'m> Lowerer<'m> {
                 let Some(nrows) = self.literal_table_rows(call) else {
                     return plain(self, lhs);
                 };
-                if nrows * call.named.len() <= INLINE_ARRAY_LIMIT
+                if self.mode.is_none()
+                    && nrows * call.named.len() <= INLINE_ARRAY_LIMIT
                     && crate::layout::width(&self.expr(rhs)) <= crate::layout::LINE_WIDTH
                 {
                     return plain(self, lhs);
                 }
                 Lowered {
-                    statement: eq(lhs, Math::text("data table")),
+                    statement: eq(
+                        lhs,
+                        if self.mode.is_some() {
+                            Math::text(format!("table ({nrows} × {})", call.named.len()))
+                        } else {
+                            Math::text("data table")
+                        },
+                    ),
                     annotation: Some(format!(
                         "{nrows} rows × {} columns, see the data appendix",
                         call.named.len()
@@ -972,6 +1029,14 @@ impl<'m> Lowerer<'m> {
                 vars: Some(vars),
             });
         }
+        if self.mode.is_some()
+            && let Some(vars) = inputs
+        {
+            return Some(Integrand {
+                body: Math::apply(self.expr(likelihood), vars.clone()),
+                vars: Some(vars),
+            });
+        }
         Some(Integrand {
             body: self.expr(likelihood),
             vars: None,
@@ -1152,11 +1217,98 @@ impl<'m> Lowerer<'m> {
         order_kwargs(param_names(name), args, kwargs)
     }
 
+    // These are display identities. Match builtin calls before lowering, so a
+    // user-defined function or a product that only looks like a weight is safe.
+    fn idiom(&mut self, head: &str, call: &Call) -> Option<Math> {
+        if !call.named.is_empty() {
+            return None;
+        }
+        let builtin = |node: NodeId, name: &str| match self.m.node(node) {
+            Node::Call(c) if c.head.bare_name(self.m) == Some(name) && c.named.is_empty() => {
+                Some(&*c.args)
+            }
+            _ => None,
+        };
+        match (head, &*call.args) {
+            ("normalize", [m]) => {
+                if let Some([law, support]) = builtin(*m, "truncate")
+                    && let Some([lo, hi]) = builtin(*support, "interval")
+                    && self.expr(*lo) == Math::int(0)
+                    && self.expr(*hi) == Math::Sym(Sym::Infinity)
+                {
+                    for (base, half) in [("Cauchy", "HalfCauchy"), ("Normal", "HalfNormal")] {
+                        if let Some([centre, scale]) = builtin(*law, base)
+                            && self.expr(*centre) == Math::int(0)
+                        {
+                            return Some(Math::call(half, vec![self.expr(*scale)]));
+                        }
+                    }
+                }
+                let terms = builtin(*m, "superpose")?;
+                if terms.len() < 2
+                    || !terms
+                        .iter()
+                        .all(|n| matches!(builtin(*n, "weighted"), Some([_, _])))
+                {
+                    return None;
+                }
+                Some(Math::call(
+                    "Mix",
+                    terms.iter().map(|t| self.expr(*t)).collect(),
+                ))
+            }
+            ("lengthof", [x]) => Some(Math::call("len", vec![self.expr(*x)])),
+            ("ones", [n]) if !self.is_collection(*n) => {
+                Some(Math::subscript(Math::Sym(Sym::Ones), self.expr(*n)))
+            }
+            ("diagmat", [a]) => Some(Math::call(
+                "diag",
+                builtin(*a, "vector")?
+                    .iter()
+                    .map(|x| self.expr(*x))
+                    .collect(),
+            )),
+            ("colstack" | "rowstack", [a]) => {
+                let xs = builtin(*a, "vector")?;
+                if xs.is_empty() || xs.iter().any(|x| builtin(*x, "vector").is_some()) {
+                    return None;
+                }
+                let elems = xs.iter().map(|x| self.expr(*x));
+                Some(Math::Matrix(if head == "colstack" {
+                    vec![elems.collect()]
+                } else {
+                    elems.map(|e| vec![e]).collect()
+                }))
+            }
+            ("logdensityof", [m, x])
+                if let Some([law, count]) = builtin(*m, "iid")
+                    && !self.is_collection(*count)
+                    && matches!(self.m.type_of(*x), Some(Type::Array{shape,..}) if shape.len()==1) =>
+            {
+                let i = self.fresh_index();
+                let value = self.indexed(*x, std::slice::from_ref(&i));
+                let term = apply_builtin("logdensityof", vec![self.expr(*law), value]);
+                Some(Math::big(
+                    BigOp::Sum,
+                    Some(Math::relation(i, Rel::Eq, Math::int(1))),
+                    Some(self.expr(*count)),
+                    term,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn call(&mut self, id: NodeId, call: &Call) -> Math {
         let Some(head) = self.head_name(call).map(str::to_string) else {
             return self.user_call(call);
         };
         let head = head.as_str();
+        if self.mode == Some(crate::presentation::Mode::Compact)
+            && let Some(form) = self.idiom(head, call)
+        {
+            return form;
+        }
         match head {
             // ── values ───────────────────────────────────────────────────
             "vector" => Math::paren(self.args(call)),
@@ -1286,11 +1438,31 @@ impl<'m> Lowerer<'m> {
                     _ => BigOp::Min,
                 };
                 // One index per axis of the argument: `sum` reduces them all.
-                let rank = self
-                    .collection_axes(call.args[0])
-                    .map_or(1, |a| a.len().max(1));
+                let axes = self.collection_axes(call.args[0]);
+                let rank = axes.as_ref().map_or(1, |a| a.len().max(1));
                 let indices: Vec<Math> = (0..rank).map(|_| self.fresh_index()).collect();
                 let body = self.indexed(call.args[0], &indices);
+                if self.mode.is_some()
+                    && let Some(axes) = axes
+                    && !axes.is_empty()
+                {
+                    return indices
+                        .into_iter()
+                        .zip(axes)
+                        .rev()
+                        .fold(body, |body, (i, axis)| {
+                            if let Some(n) = axis.into_math() {
+                                Math::big(
+                                    op,
+                                    Some(Math::relation(i, Rel::Eq, Math::int(1))),
+                                    Some(n),
+                                    body,
+                                )
+                            } else {
+                                Math::big(op, Some(i), None, body)
+                            }
+                        });
+                }
                 Math::big(op, Some(index_list(&indices)), None, body)
             }
             "aggregate" | "metricsum" if call.args.len() == 3 => {
@@ -1652,6 +1824,13 @@ impl<'m> Lowerer<'m> {
     /// where the source gives one, else the inferred static dimension.
     /// `None` for anything that is not a collection.
     fn collection_axes(&mut self, id: NodeId) -> Option<Vec<AxisLen>> {
+        // A named iid count of one must still yield to a larger broadcast axis.
+        if self.mode.is_some()
+            && matches!(self.m.type_of(id),
+            Some(Type::Array { shape, .. }) if matches!(shape.as_ref(), [Dim::Static(1)]))
+        {
+            return Some(vec![AxisLen::Static(1)]);
+        }
         let rank_one =
             !matches!(self.m.type_of(id), Some(Type::Array { shape, .. }) if shape.len() != 1);
         if rank_one
@@ -1683,7 +1862,7 @@ impl<'m> Lowerer<'m> {
 
     /// The scalar size of an `iid(M, n)` at `node`, also through a `draw`
     /// (`x ~ iid(M, n)`); `None` for a multi-axis size or any other shape.
-    fn iid_size(&self, node: NodeId) -> Option<NodeId> {
+    pub(crate) fn iid_size(&self, node: NodeId) -> Option<NodeId> {
         let Node::Call(c) = self.m.node(node) else {
             return None;
         };
@@ -1770,12 +1949,12 @@ impl<'m> Lowerer<'m> {
             .collect();
         let mut args = Vec::new();
         for a in &call.args[1..] {
-            args.push(self.operand(*a, &indices));
+            args.push(self.operand(*a, &indices, &axes));
         }
         let mut kwargs = Vec::new();
         for n in call.named.iter() {
             let name = self.m.resolve(n.name).to_string();
-            let v = self.operand(n.value, &indices);
+            let v = self.operand(n.value, &indices, &axes);
             kwargs.push((name, v));
         }
         let body = self.apply_head(head, args, kwargs);
@@ -1794,12 +1973,29 @@ impl<'m> Lowerer<'m> {
     }
 
     /// A broadcast operand: indexed when it is a collection, itself otherwise.
-    fn operand(&mut self, a: NodeId, indices: &[Math]) -> Math {
-        if self.is_collection(a) {
-            self.indexed(a, indices)
-        } else {
-            self.expr(a)
+    fn operand(&mut self, a: NodeId, indices: &[Math], axes: &[Axis]) -> Math {
+        if !self.is_collection(a) {
+            return self.expr(a);
         }
+        if self.mode.is_none() {
+            return self.indexed(a, indices);
+        }
+        // A singleton keeps its one valid index even when the result has
+        // more rows. This also applies inside a nested broadcast.
+        let mut local = indices.to_vec();
+        for (k, (i, axis)) in local.iter_mut().zip(axes).enumerate() {
+            let singleton = match self.m.type_of(a) {
+                Some(Type::Array { shape, .. }) => matches!(shape.get(k), Some(Dim::Static(1))),
+                Some(Type::TVector { len, .. } | Type::Table { nrows: len, .. }) => {
+                    matches!(len, Dim::Static(1))
+                }
+                _ => false,
+            };
+            if singleton && axis.len.as_ref() != Some(&Math::int(1)) {
+                *i = Math::int(1);
+            }
+        }
+        self.indexed(a, &local)
     }
 
     /// `broadcast(f, args…)` in expression position: the object it denotes.
