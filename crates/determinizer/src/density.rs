@@ -5220,6 +5220,26 @@ fn zero_measure(m: &mut Module, law: NodeId, check: MassCheck) -> bool {
         (Some(BuiltinId::Superpose), parts) if !parts.is_empty() => {
             parts.iter().all(|&part| zero_measure(m, part, check))
         }
+        (Some(BuiltinId::Joint | BuiltinId::Record), parts)
+            if !matches!(check, MassCheck::At(_)) =>
+        {
+            parts
+                .iter()
+                .copied()
+                .chain(c.named.iter().map(|arg| arg.value))
+                .any(|factor| zero_measure(m, factor, check))
+        }
+        (Some(BuiltinId::Iid), [inner, _]) if !matches!(check, MassCheck::At(_)) => {
+            // An empty product has unit mass even when each factor is zero.
+            iid_static_shape(m, node).is_some_and(|shape| !shape.contains(&0))
+                && zero_measure(m, *inner, check)
+        }
+        (Some(BuiltinId::Pushfwd), [_, inner, ..])
+        | (Some(BuiltinId::Locscale | BuiltinId::Relabel), [inner, ..])
+            if !matches!(check, MassCheck::At(_)) =>
+        {
+            zero_measure(m, *inner, check)
+        }
         (Some(BuiltinId::Truncate), [inner, _]) => zero_measure(m, *inner, check),
         (Some(BuiltinId::Normalize), [inner]) if matches!(check, MassCheck::At(_)) => {
             zero_measure(m, *inner, check)
@@ -5257,8 +5277,8 @@ fn active_sum(m: &mut Module, law: NodeId, map: Option<NodeId>) -> Result<NodeId
     let count = parts.len();
     let mut active = Vec::with_capacity(count);
     for part in parts {
-        check_weights(m, part)?;
-        if zero_measure(m, part, MassCheck::Zero) {
+        let valid = check_weights(m, part)?;
+        if valid && zero_measure(m, part, MassCheck::Zero) {
             use SuperpositionReference::*;
             match superposition_reference(m, part, &mut Vec::new()) {
                 Some(Atoms(xs) | Mixed(xs)) => {
@@ -5289,24 +5309,39 @@ fn active_sum(m: &mut Module, law: NodeId, map: Option<NodeId>) -> Result<NodeId
     }
 }
 
-fn check_weight(m: &mut Module, law: NodeId) -> Result<(), RefuseError> {
+// A known invalid weight is an error. An unknown weight must stay in
+// the emitted expression, even under a zero outer weight.
+fn check_weight(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
     let node = resolve_ref_chain(m, law).0;
-    if let Node::Call(c) = m.node(node)
-        && matches!(
-            c.head.builtin(),
-            Some(BuiltinId::Weighted | BuiltinId::Logweighted)
-        )
-        && let [w, _] = *c.args
-        && scalar_weight(m, w).is_some_and(f64::is_nan)
-    {
+    let Node::Call(call) = m.node(node) else {
+        return Ok(true);
+    };
+    let Some(op @ (BuiltinId::Weighted | BuiltinId::Logweighted)) = call.head.builtin() else {
+        return Ok(true);
+    };
+    let [weight, _] = *call.args else {
+        return Ok(false);
+    };
+    let Some(value) = scalar_weight(m, weight) else {
+        return Ok(false);
+    };
+    if value.is_nan() {
         return Err(refuse(node, m, "a measure weight cannot be NaN"));
     }
-    Ok(())
+    if op == BuiltinId::Weighted && value < 0. {
+        return Err(refuse(node, m, "a measure weight cannot be negative"));
+    }
+    Ok(if op == BuiltinId::Logweighted {
+        value.exp().is_finite()
+    } else {
+        value.is_finite()
+    })
 }
 
-// Check the selected measure before a zero outer weight, an inverse
-// or a mass calculation can discard any of its factors.
-fn check_weights(m: &mut Module, law: NodeId) -> Result<(), RefuseError> {
+// A zero summand may be discarded only when all its weights and
+// normalizations are defined. Otherwise preserve the usual density checks.
+fn check_weights(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
+    let mut valid = true;
     let mut pending = vec![law];
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = pending.pop() {
@@ -5314,7 +5349,17 @@ fn check_weights(m: &mut Module, law: NodeId) -> Result<(), RefuseError> {
         if !seen.insert(node) {
             continue;
         }
-        check_weight(m, node)?;
+        valid &= check_weight(m, node)?;
+        if let Some(inner) = graph::expect_call(m, node, BuiltinId::Normalize)
+            .and_then(|call| call.args.first().copied())
+        {
+            if zero_measure(m, inner, MassCheck::CannotNormalize) {
+                return Err(refuse(node, m, "normalize requires nonzero total mass"));
+            }
+            valid &= closed_form_totalmass(m, inner)
+                .and_then(|mass| scalar_weight(m, mass))
+                .is_some_and(|z| z > 0. && z.is_finite());
+        }
         let Node::Call(call) = m.node(node) else {
             continue;
         };
@@ -5329,7 +5374,7 @@ fn check_weights(m: &mut Module, law: NodeId) -> Result<(), RefuseError> {
             is_measure_expr_type(m, child) || is_measure_expr_type(m, resolve_ref_chain(m, child).0)
         }));
     }
-    Ok(())
+    Ok(valid)
 }
 
 /// `logdensityof(normalize(M), v)` = `logdensityof(M, v) - logZ`, where
@@ -6875,7 +6920,9 @@ fn mixed_preimage(
         let c = m.alloc(Node::Lit(Scalar::Real(location)));
         let back = match image(m, c) {
             Ok(back) => back,
-            Err(_) if zero_measure(m, base, MassCheck::At(location)) => continue,
+            Err(_) if zero_measure(m, base, MassCheck::At(location)) && check_weights(m, base)? => {
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let hit = lattice_test(m, v, back, domain);

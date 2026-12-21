@@ -987,6 +987,34 @@ fn invalid_weights_are_not_empty_summands() {
 }
 
 #[test]
+fn a_zero_outer_weight_preserves_inner_validity_checks() {
+    for (inner, reason) in [
+        (
+            "weighted(-1.0,Normal(0.0,1.0))",
+            "weight cannot be negative",
+        ),
+        (
+            "normalize(weighted(0.0,Normal(0.0,1.0)))",
+            "normalize requires nonzero total mass",
+        ),
+        (
+            "normalize(weighted(0.0,Dirac(0.0)))",
+            "normalize requires nonzero total mass",
+        ),
+    ] {
+        let sum = format!("superpose(weighted(0.0,{inner}),Exponential(1.0))");
+        for law in [sum.clone(), format!("pushfwd(fn(log(_)),{sum})")] {
+            let why = refusal(&format!("s=densityof({law},0.5)"));
+            assert!(why.contains(reason), "{law} {why}");
+        }
+    }
+    let out = lp(
+        "x=elementof(reals)\nM=normalize(weighted(x,Normal(0.0,1.0)))\nlp=logdensityof(superpose(weighted(0.0,M),Exponential(1.0)),0.5)",
+    );
+    assert!(out.contains("isfinite") && out.contains("ifelse"), "{out}");
+}
+
+#[test]
 fn a_null_boundary_of_one_summand_can_carry_an_atom() {
     for law in [
         "superpose(weighted(0.0,Dirac(0.0)),Dirac(0.0),Exponential(1.0))",
@@ -1115,6 +1143,46 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     // from the far box. Exactly one unit density remains at each point.
     let mix = "superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(2.0,4.0),2)))";
     let unit = "Uniform(cartpow(unitinterval,2))";
+    for (empty, other, point, value) in [
+        (
+            "joint(a=weighted(0.0,Uniform(stdsimplex(2))),b=Normal(0.0,1.0))",
+            "joint(a=Uniform(cartpow(unitinterval,2)),b=Normal(0.0,1.0))",
+            "record(a=[0.25,0.75],b=0.5)",
+            phi(0.5),
+        ),
+        (
+            "iid(weighted(0.0,U),2)",
+            "Uniform(stdsimplex(2))",
+            "[0.25,0.75]",
+            1.,
+        ),
+        (
+            "joint(U,weighted(0.0,U))",
+            "Uniform(stdsimplex(2))",
+            "[0.25,0.75]",
+            1.,
+        ),
+        (
+            "pushfwd(fn(2.0*_),weighted(0.0,Uniform(stdsimplex(2))))",
+            "Uniform(cartpow(interval(0.0,2.0),2))",
+            "[0.5,1.5]",
+            0.25,
+        ),
+        (
+            "weighted(0.0,normalize(weighted(2.0,U)))",
+            "Exponential(1.0)",
+            "0.5",
+            (-0.5_f64).exp(),
+        ),
+    ] {
+        for args in [format!("{empty},{other}"), format!("{other},{empty}")] {
+            score(&format!("superpose({args}),{point}"), value);
+        }
+    }
+    score(
+        "superpose(weighted(0.0,logweighted(log(-1.0),Normal(0.0,1.0))),Exponential(1.0)),0.5",
+        f64::NAN,
+    );
     for w in [
         "weighted(0.0, D)",
         "logweighted(-inf, D)",
@@ -1739,6 +1807,10 @@ const { makeMatCtx } = require('./test/_materialise-helpers.ts');
     assert_eq!(readings.lines().count(), cases.len());
     for ((src, _, want), text) in cases.iter().zip(readings.lines()) {
         let value: f64 = text.parse().unwrap();
-        assert!((value - want).abs() < 2e-12, "{src}\n{value} vs {want}");
+        if want.is_nan() {
+            assert!(value.is_nan(), "{src}\n{value}");
+        } else {
+            assert!((value - want).abs() < 2e-12, "{src}\n{value} vs {want}");
+        }
     }
 }
