@@ -53,6 +53,9 @@ fn fold_roots(
     // This phase only allocates new nodes, so cached values stay valid until
     // replacements are applied below. Rewrites get a fresh cache next sweep.
     let mut scalars = HashMap::new();
+    // A weight proof may know a factor is finite without knowing its
+    // correctly rounded value. Keep that fact out of the rewrite pass.
+    let mut finite = HashSet::new();
     let promoted = super::promoted_input_names(m);
     pending.reverse();
     // Nodes pushed as `ready = true` and not yet finished. A node reached again
@@ -81,6 +84,17 @@ fn fold_roots(
                 }
                 None => fold_scalar(m, id, &scalars, replacements),
             };
+            let value = if read_constants && value.is_none() {
+                match self_ref_target(m, id, &promoted) {
+                    Some(rhs) if finite.contains(&rhs) => {
+                        finite.insert(id);
+                        None
+                    }
+                    _ => scalar_limit(m, id, &scalars, &mut finite),
+                }
+            } else {
+                value
+            };
             scalars.insert(id, value);
         } else if open.contains(&id) {
             continue;
@@ -100,6 +114,43 @@ fn fold_roots(
         }
     }
     scalars
+}
+
+// Only exact limits enter arithmetic. In particular, do not propagate a
+// rounded exponential into a subtraction that could appear to cancel.
+fn scalar_limit(
+    m: &Module,
+    id: NodeId,
+    scalars: &HashMap<NodeId, Option<Scalar>>,
+    finite: &mut HashSet<NodeId>,
+) -> Option<Scalar> {
+    let Node::Call(c) = m.node(id) else {
+        return None;
+    };
+    let number = |x: &NodeId| match scalars.get(x)?.as_ref()? {
+        Scalar::Real(v) => Some(*v),
+        Scalar::Int(v) => Some(*v as f64),
+        _ => None,
+    };
+    match (c.head.builtin(), c.args.as_ref()) {
+        (Some(BuiltinId::Exp), [x]) => {
+            let v = number(x)?;
+            if v == f64::NEG_INFINITY || v == 0. {
+                return Some(Scalar::Real(v.exp()));
+            }
+            if v.exp().is_finite() {
+                finite.insert(id);
+            }
+            None
+        }
+        (Some(BuiltinId::Mul), [x, y])
+            if (number(x) == Some(0.) && finite.contains(y))
+                || (number(y) == Some(0.) && finite.contains(x)) =>
+        {
+            Some(Scalar::Real(0.))
+        }
+        _ => None,
+    }
 }
 
 /// The right-hand side a `(%ref self x)` node reads its value from, unless `x`

@@ -1082,6 +1082,26 @@ fn image_extent(ops: &[ImageOp], support: &ValueSet) -> Option<Extent> {
     ext
 }
 
+// A discrete endpoint can carry mass. A closed zero endpoint does
+// not establish positivity, even though its continuous hull would.
+pub(crate) fn positive_image(m: &mut Module, call: &Call, support: &ValueSet) -> Option<bool> {
+    let extent = match (call.head.builtin()?, call.args.as_ref()) {
+        (BuiltinId::Pushfwd, &[f, _]) => {
+            let f = resolve_ref(m, f).0;
+            image_extent(&image_ops(m, f)?, support)?
+        }
+        (BuiltinId::Locscale, &[_, shift, scale]) => Extent::of_support(support)?
+            .map(EndpointMap::Scale(static_real(m, scale)?))
+            .map(EndpointMap::Shift(static_real(m, shift)?)),
+        _ => return None,
+    };
+    Some(match extent.lo {
+        Bound::Closed(x) => x > 0.,
+        Bound::Open(x) => x >= 0.,
+        Bound::Unbounded => false,
+    })
+}
+
 /// Push `ext` through ONE op: intersect the op's §06 domain, map the endpoints, and
 /// cap the result at the op's own RANGE — the image over its whole domain, which is
 /// also what an unproven support falls back to (exactly the static per-op image this

@@ -345,8 +345,6 @@ fn mapped_atoms_use_the_forward_image() {
     // would move the inverse off its location.
     let continuous =
         "normalize(superpose(weighted(0.5, Dirac(1.0)), weighted(0.5, Normal(0.0, 1.0))))";
-    let atomic = "superpose(weighted(0.5, pushfwd(x -> x + 0.0, Bernoulli(0.3))), \
-                  weighted(0.5, Dirac(1.2)))";
     for (src, point) in [
         (format!("pushfwd(fn(2.0 * _), {continuous})"), "2.0"),
         (format!("locscale({continuous}, 0.1, 0.3)"), "0.4"),
@@ -360,13 +358,6 @@ lp = logdensityof(d, {point})"
             "{out}"
         );
     }
-    let reason = refusal(&format!(
-        "d=locscale({atomic},0.1,0.3)\nlp=logdensityof(d,0.4)"
-    ));
-    assert!(
-        reason.contains("holds a point mass beside other components"),
-        "{reason}"
-    );
     // A superposition holding the law of a `Dirac` draw.
     let out = lp(
         "x ~ Dirac(1.0)\nd = pushfwd(fn(2.0 * _), normalize(superpose(weighted(0.5, lawof(x)), \
@@ -874,6 +865,24 @@ fn a_permutation_needs_the_reference_of_its_input() {
 }
 
 #[test]
+fn a_line_inside_a_whole_box_has_length_and_zero_area() {
+    let square = "Uniform(cartpow(unitinterval,2))";
+    for law in [
+        format!("joint(Dirac(0.5),U),{square}"),
+        format!("locscale({square},[0.0,0.0],1.0),joint(Dirac(0.5),U)"),
+        format!("joint(A,U),{square}"),
+        format!("Dirac([0.25,0.75]),joint(A,U),{square}"),
+        "joint(U,A),Uniform(cartprod(unitinterval,unitinterval))".to_string(),
+    ] {
+        let why = refusal(&format!("{MIX}lp=logdensityof(superpose({law}),[0.5,0.5])"));
+        assert!(
+            why.contains("references disagree on the overlap"),
+            "{law} {why}"
+        );
+    }
+}
+
+#[test]
 fn combine_diffuse_factors_before_testing_the_simplex() {
     for parts in ["iid(S,2)", "joint(S,U)"] {
         for args in [format!("{parts},D"), format!("D,{parts}")] {
@@ -886,19 +895,26 @@ fn combine_diffuse_factors_before_testing_the_simplex() {
             );
         }
     }
-    // Each line meets the simplex in one point. Combining the
-    // factors supplies a square that neither line charges.
+    // The combined factors supply area on the square, so the simplex
+    // has positive length and zero area on the overlap.
     for parts in [
         "joint(A,U),joint(U,Dirac(0.5))",
         "joint(U,A),joint(A,U)",
         "joint(Dirac(0.5),U),joint(U,Dirac(0.5))",
     ] {
-        for args in [format!("{parts},D"), format!("D,{parts}")] {
+        for args in [
+            format!("{parts},D"),
+            format!("D,{parts}"),
+            format!("{parts},locscale(D,[0.25,-0.25],1.0)"),
+        ] {
             for x in ["[0.25,0.75]", "[0.5,0.5]", "[0.5,0.25]"] {
                 let why = refusal(&format!(
                     "{MIX}{SIMPLEX}lp=logdensityof(superpose({args}),{x})"
                 ));
-                assert!(why.contains("unsupported comparison"), "{args} {why}");
+                assert!(
+                    why.contains("references disagree on the overlap"),
+                    "{args} {why}"
+                );
             }
         }
     }
@@ -1173,6 +1189,19 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         cases.push((src, flatppl_syntax::print(&out), want));
     };
     let mut score = |query: &str, value| add(format!("{SIMPLEX}{MIX}s=densityof({query})"), value);
+    let atomic = "superpose(weighted(0.5, pushfwd(x -> x + 0.0, Bernoulli(0.3))), \
+                  weighted(0.5, Dirac(1.2)))";
+    for (point, mass) in [("0.4", 0.15), ("0.1 + 0.3 * 1.2", 0.5), ("0.46", 0.)] {
+        score(&format!("locscale({atomic},0.1,0.3),{point}"), mass);
+    }
+    for w in ["exp(-inf)", "0.0*exp(0.5)", "exp(0.5)*0.0"] {
+        let empty = format!("weighted({w},Beta(0.5,0.5))");
+        score(&format!("superpose({empty},U),0.0"), 1.);
+        score(&format!("normalize(superpose({empty},U)),0.0"), 1.);
+        for pair in [format!("iid({empty},2)"), format!("joint({empty},U)")] {
+            score(&format!("superpose({pair},iid(U,2)),[0.0,0.5]"), 1.);
+        }
+    }
     // A pole at the output is irrelevant to a zero law on the input.
     for query in [
         "pushfwd(fn(2.0*_),superpose(weighted(0.0,Beta(0.5,0.5)),Uniform(unitinterval))),1.0",
@@ -1296,6 +1325,44 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         "pushfwd(fn(1.0/_),truncate(pushfwd(fn(0.5*_ - 0.6),Poisson(2.0)),interval(0.1,2.0))),1.1111111111111114",
         0.,
     );
+    // At k = 2 a Poisson(2) atom has mass 2 exp(-2). Each map
+    // transports that mass, including when a second grid is present.
+    let grid = "locscale(Poisson(2.0),0.5,3.0)";
+    for point in ["exp(6.5)", "exp(0.5 + 3.0*2.0)", "665.1416330443618"] {
+        score(&format!("pushfwd(fn(exp(_)),{grid}),{point}"), mass);
+    }
+    score(&format!("pushfwd(fn(2.0*_),{grid}),13.0"), mass);
+    score(
+        &format!("pushfwd(fn(log(_)),truncate({grid},interval(0.1,100.0))),log(6.5)"),
+        mass,
+    );
+    score(
+        "pushfwd(fn(log(_)),pushfwd(fn(_ + 1.0),Poisson(2.0))),log(3.0)",
+        mass,
+    );
+    let grids = "superpose(Poisson(2.0),pushfwd(fn(_ + 0.5),Poisson(1.0)))";
+    for (map, point) in [("exp(_)", "exp(1.5)"), ("2.0*_", "3.0"), ("_ + 1.0", "2.5")] {
+        score(
+            &format!("pushfwd(fn({map}),{grids}),{point}"),
+            (-1_f64).exp(),
+        );
+    }
+    score(&format!("locscale({grids},0.0,2.0),3.0"), (-1_f64).exp());
+    score(
+        &format!("pushfwd(fn(2.0*_),{grids}),3.0000000000000004"),
+        0.,
+    );
+    score(
+        "pushfwd(fn(exp(_)),superpose(weighted(0.5,Poisson(2.0)),weighted(0.5,pushfwd(fn(_ + 0.5),Poisson(2.0))))),exp(2.5)",
+        mass / 2.,
+    );
+    let atoms = "superpose(Poisson(2.0),Dirac(0.5))";
+    score(&format!("pushfwd(fn(2.0*_),{atoms}),1.0"), 1.);
+    score(&format!("pushfwd(fn(exp(_)),{atoms}),exp(0.5)"), 1.);
+    score(
+        "pushfwd(fn(2.0*_),superpose(Poisson(2.0),Dirac(2.0))),4.0",
+        mass + 1.,
+    );
     let far = "Uniform(cartpow(interval(5.0,6.0),2))";
     for (cut, other, point) in [
         ("cartpow(interval(0.0,0.4),2)", unit, "[0.2,0.2]"),
@@ -1364,11 +1431,6 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             "superpose(joint(A,Normal(0.0,1.0)),MvNormal([0.0,0.0],eye(2)))",
             "[0.25,0.5]",
             phi(0.5),
-        ),
-        (
-            "superpose(joint(A,U),Uniform(cartpow(unitinterval,2)))",
-            "[0.25,0.5]",
-            1.,
         ),
         ("superpose(iid(U,2),joint(U,Dirac(0.75)))", "[0.5,0.75]", 1.),
         ("superpose(joint(U,A),iid(U,2))", "[0.5,0.75]", 1.),
@@ -1582,6 +1644,20 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     ] {
         score(query, 1.);
     }
+    // Translations preserve coordinate length. Each segment has
+    // unit density and the line meets it at just one point.
+    for query in [
+        "superpose(locscale(D,[0.5,-0.5],1.0),joint(Dirac(1.0),U)),[1.0,0.0]",
+        "superpose(pushfwd(fn(_ .+ [0.5,-0.5]),D),joint(Dirac(1.0),U)),[1.0,0.0]",
+        "superpose(locscale(D,[0.0,0.0],1.0),joint(Dirac(0.5),U)),[0.5,0.5]",
+        "superpose(D,locscale(D,[1.0,-1.0],1.0),joint(Dirac(1.0),U)),[1.0,0.0]",
+    ] {
+        score(query, 1.);
+    }
+    score(
+        "superpose(locscale(Uniform(stdsimplex(3)),[0.0,0.0,0.0],1.0),weighted(2.0,joint(U,Dirac(0.5),U))),[0.25,0.5,0.25]",
+        2.,
+    );
     // All four coordinate intervals overlap, but the lower bounds
     // already exhaust the total. The only shared point has density 3!.
     let tetra = "Uniform(stdsimplex(4))";
@@ -1613,6 +1689,43 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     // A translated simplex in the same plane can also overlap
     // in a segment of positive length. The two densities add.
     score("superpose(D,locscale(D,[0.25,-0.25],1.0)),[0.5,0.5]", 2.);
+    // Closed cuts retain both endpoint densities against the base
+    // reference, including both copies of the Gaussian ordinate.
+    for (base, want) in [
+        ("Normal(0.0,1.0)", 2. * phi(1.)),
+        ("Uniform(interval(0.0,2.0))", 1.),
+        ("Exponential(1.0)", 2. * (-1_f64).exp()),
+    ] {
+        score(
+            &format!(
+                "superpose(truncate({base},interval(0.0,1.0)),truncate({base},interval(1.0,2.0))),1.0"
+            ),
+            want,
+        );
+    }
+    score(
+        "superpose(truncate(Normal(0.0,1.0),interval(-inf,0.0)),truncate(Normal(0.0,1.0),interval(0.0,inf))),0.0",
+        2. * phi(0.),
+    );
+    let left = "truncate(Uniform(interval(0.0,2.0)),interval(0.0,1.0))";
+    let right = "Uniform(interval(1.0,2.0))";
+    score(&format!("superpose({left},{right}),1.0"), 1.5);
+    score(&format!("superpose({left},weighted(0.5,{right})),1.0"), 1.);
+    let square = "Uniform(cartpow(interval(0.0,2.0),2))";
+    score(
+        &format!(
+            "superpose(truncate({square},cartprod(unitinterval,interval(0.0,2.0))),truncate({square},cartprod(interval(1.0,2.0),interval(0.0,2.0)))),[1.0,0.5]"
+        ),
+        0.5,
+    );
+    // Beta(1,1) has density one on its support against Lebesgue(reals).
+    for other in [
+        "pushfwd(fn(_ + 1.0),Beta(1.0,1.0))",
+        "locscale(Beta(1.0,1.0),1.0,1.0)",
+        right,
+    ] {
+        score(&format!("superpose(Beta(1.0,1.0),{other}),1.0"), 2.);
+    }
     // Product factors add at the endpoint. Two whole unit squares
     // meeting along an edge have the common limit 1 instead.
     score(
@@ -1621,6 +1734,12 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     );
     score(
         "superpose(Uniform(cartpow(unitinterval,2)),Uniform(cartprod(interval(1.0,2.0),unitinterval))),[1.0,0.5]",
+        1.,
+    );
+    // The line stops before the box starts. Its fixed first coordinate
+    // cannot remove the square's density along the rest of that axis.
+    score(
+        "superpose(joint(A,Uniform(interval(-2.0,-1.0))),Uniform(cartpow(unitinterval,2))),[0.25,0.5]",
         1.,
     );
     score("superpose(D,joint(A,U)),[0.25,0.5]", 1.);
@@ -1670,13 +1789,11 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             value,
         );
     }
-    // A product of points charges each marginal. A vector point only
-    // charges its full location. Check both cases on and off the line.
+    // Product references combine marginally. A whole set only loses
+    // density at the full point. Its density at [0.25,0.5] stays one.
     for (law, off) in [
         ("joint(U,U)", 1.),
         ("iid(U,2)", 1.),
-        ("Uniform(cartpow(unitinterval,2))", 1.),
-        ("Lebesgue(cartpow(unitinterval,2))", 1.),
         ("MvNormal([0.0,0.0],eye(2))", phi(0.25) * phi(0.5)),
     ] {
         for p in ["joint(A,Dirac(0.75))", "Dirac.([0.25,0.75])"] {
@@ -1688,6 +1805,19 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             off,
         );
     }
+    for law in [
+        "Uniform(cartpow(unitinterval,2))",
+        "Lebesgue(cartpow(unitinterval,2))",
+    ] {
+        for p in [
+            "joint(A,Dirac(0.75))",
+            "Dirac.([0.25,0.75])",
+            "Dirac([0.25,0.75])",
+        ] {
+            score(&format!("superpose({p},{law}),[0.25,0.5]"), 1.);
+            score(&format!("superpose({law},{p}),[0.25,0.75]"), 1.);
+        }
+    }
     for p in [
         "joint(a=A,b=Dirac(0.75))",
         "relabel(joint(A,Dirac(0.75)),[\"a\",\"b\"])",
@@ -1697,10 +1827,6 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             0.,
         );
     }
-    score(
-        "superpose(Dirac([0.25,0.75]),joint(A,U),Uniform(cartpow(unitinterval,2))),[0.25,0.5]",
-        1.,
-    );
     score(
         "superpose(Dirac([0.9,0.9]),joint(A,Normal(0.0,1.0)),MvNormal([0.0,0.0],eye(2))),[0.25,0.5]",
         phi(0.5),
@@ -1832,6 +1958,7 @@ s=densityof(superpose(weighted(0.3,{law}),weighted(0.7,Dirac({atom}))),{point})"
             }
         }
     }
+    add("x=exp(0.5)\ns=densityof(pushfwd(fn(log(_)),superpose(weighted(0.0*x,Dirac(0.0)),Exponential(1.0))),log(0.5))".into(), 0.5 * (-0.5f64).exp());
     add("s=densityof(normalize(superpose(weighted(0.5,Normal(0.0,1.0)),weighted(0.5,superpose(weighted(0.0,Normal(1.0,1.0)),weighted(0.0,Normal(2.0,1.0)))))),0.0)".into(),phi(0.));
     add("s=densityof(normalize(superpose(weighted(0.3,iid(Poisson(1.5),2)),weighted(0.7,superpose(Dirac([0,0]),Dirac([1,1]))))),[0,0])".into(),
         (0.3*p00+0.7)/1.7);
