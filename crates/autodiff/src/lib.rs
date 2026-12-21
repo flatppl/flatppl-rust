@@ -2098,7 +2098,8 @@ fn multivariate_density(op: &str) -> bool {
 fn structural(op: &str) -> bool {
     matches!(
         op,
-        "sum"
+        "Uniform log density"
+            | "sum"
             | "cumsum"
             | "cumprod"
             | "cummax"
