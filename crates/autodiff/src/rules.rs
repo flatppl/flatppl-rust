@@ -267,6 +267,10 @@ impl Template {
             }
             ("Bar", []) => values.bar,
             ("ZeroOut", []) => emitter.zero_like(values.step.node).ok()?,
+            ("ZeroArg", [index]) => {
+                let index = usize::try_from(self.int(*index)?).ok()?;
+                emitter.zero_like(*values.step.args.get(index)?).ok()?
+            }
             ("Int", [value]) => tensor::int(&mut emitter.module, self.int(*value)?),
             ("Real", [value]) => {
                 let Term::Lit(Literal::Float(value)) = self.dag.get(*value) else {

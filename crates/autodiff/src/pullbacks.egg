@@ -4,6 +4,7 @@
   (Out)
   (Bar)
   (ZeroOut)
+  (ZeroArg i64)
   (GammaShape)
   (BetaShape i64)
   (Fill Expr i64)
@@ -482,7 +483,10 @@
       (Binary "divide" (Binary "sub" (Arg 0) (Arg 2)) (NegativeBinomial2Total)))
     (Unary "log1p" (Binary "divide" (Arg 0) (Arg 1)))))
   :ruleset pullbacks)
-(rewrite (Pullback "Uniform log density" 2 1) (ZeroOut) :ruleset pullbacks)
+; A uniform score consumes a whole point. Its differential is a scalar
+; and its transpose must return a zero with the shape of the point.
+(rewrite (Pushforward "Uniform log density" 2 1) (ZeroOut) :ruleset pullbacks)
+(rewrite (Pullback "Uniform log density" 2 1) (ZeroArg 1) :ruleset pullbacks)
 (rewrite (Pullback "Uniform interval log density" 3 0)
   (Binary "divide" (Bar) (Binary "sub" (Arg 1) (Arg 0))) :ruleset pullbacks)
 (rewrite (Pullback "Uniform interval log density" 3 1)
