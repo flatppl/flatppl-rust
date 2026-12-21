@@ -15,6 +15,11 @@ strip = true
 lto = "fat"
 codegen-units = 1
 
+# Keep source locations in test binaries without full debug information.
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
 # Size-optimize the Arrow IPC reader. It shrinks the CLI by 5.5-7.3% and the
 # wasm-api by 7.9% with exact outputs and no measured throughput change.
 [profile.release.package.arrow-array]
