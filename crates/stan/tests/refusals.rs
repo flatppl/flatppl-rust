@@ -3112,11 +3112,8 @@ fn a_fill_of_a_row_vector_is_not_yet() {
 }
 
 #[test]
-fn a_dirac_row_atom_of_vectors_is_not_yet() {
-    // `row_fill` reads the size form `[1, T]`; the row test compares each
-    // element with the atom value, so the value must be a scalar.
-    let r = refuse_with(
-        "M = 4\nT = 3\ny_obs = rowstack([[0, 1, 1], [0, 0, 0], [1, 1, 0], [0, 0, 0]])\n\
+fn a_dirac_row_atom_of_vectors_has_a_different_variate_space() {
+    let source = "M = 4\nT = 3\ny_obs = rowstack([[0, 1, 1], [0, 0, 0], [1, 1, 0], [0, 0, 0]])\n\
          omega ~ Uniform(unitinterval)\nmean_p ~ iid(Uniform(unitinterval), T)\n\
          sigma ~ Uniform(interval(0, 5))\neps_raw ~ iid(Normal(0, 1), M)\n\
          lp = addaxes(sigma .* eps_raw, 0, 1) .+ addaxes(logit.(mean_p), 1, 0)\n\
@@ -3125,15 +3122,33 @@ fn a_dirac_row_atom_of_vectors_is_not_yet() {
          y ~ capture.(splitblocks(lp, [1, T]), omega)\n\
          prior = lawof(record(omega = omega, mean_p = mean_p, sigma = sigma, eps_raw = eps_raw))\n\
          L = likelihoodof(kernelof(record(y = y), omega = omega, mean_p = mean_p, sigma = sigma, \
-         eps_raw = eps_raw), record(y = splitblocks(y_obs, [1, T])))\npost = bayesupdate(L, prior)\n",
-        Some("post"),
-    );
-    assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
+         eps_raw = eps_raw), record(y = splitblocks(y_obs, [1, T])))\npost = bayesupdate(L, prior)\n";
+    let mut module = flatppl_syntax::parse(source).unwrap();
+    let errors = flatppl_infer::infer(&mut module);
     assert!(
-        r.reason
-            .contains("a `Dirac` row atom whose value is not a scalar"),
-        "{r}"
+        errors
+            .iter()
+            .any(|d| d.severity == flatppl_infer::Severity::Error
+                && d.message.contains("common variate space")
+                && d.message.contains("array of array of boolean")),
+        "{errors:?}"
     );
+
+    // Importing the row length exposes the mismatch during emission.
+    let imported = source
+        .replace("T = 3", "m = load_module(\"mod.flatppl\")\nT = m.len")
+        .replace("fill([false, false, false], [1, T])", "fill(false, [1, 4])");
+    let (r, _) = refuse_with_module(&imported, MODULE_LEN, Some("post"));
+    assert_eq!(r.kind, RefusalKind::IllFormedModule, "{r}");
+    assert!(r.reason.contains("common variate space"), "{r}");
+
+    // A shared matrix is not a row selected by the broadcast.
+    let shared = source
+        .replace("[false, false, false]", "false")
+        .replace("invlogit.(row)", "fill(0.5, [1, T])");
+    let r = refuse_with(&shared, Some("post"));
+    assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
+    assert!(r.reason.contains("matrix row argument"), "{r}");
 }
 
 #[test]

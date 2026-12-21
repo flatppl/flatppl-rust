@@ -1503,6 +1503,43 @@ fn a_joint_mixing_positional_and_keyword_measure_components_is_a_static_error() 
     );
 }
 
+#[test]
+fn superpose_requires_a_common_variate_space_in_either_order() {
+    for (a, b) in [
+        (
+            "weighted(0.3,iid(Poisson(1.5),2))",
+            "weighted(0.7,Dirac([0,0,0]))",
+        ),
+        ("N", "iid(N,2)"),
+        ("joint(a=N)", "joint(b=N)"),
+        ("joint(a=N,b=N)", "joint(b=N,a=N)"),
+        ("joint(a=joint(x=N,y=N))", "joint(a=joint(y=N,x=N))"),
+        ("iid(joint(a=N,b=N),3)", "iid(joint(b=N,a=N),3)"),
+        ("Dirac(transpose([0.0,0.0]))", "iid(N,2)"),
+        ("joint(a=iid(N,2))", "joint(a=iid(N,3))"),
+        ("iid(joint(a=N),2)", "iid(joint(a=N),3)"),
+        ("iid(N,4)", "iid(iid(N,2),2)"),
+    ] {
+        for (x, y) in [(a, b), (b, a)] {
+            let src = format!("N=Normal(0.0,1.0)\ns=superpose({x},{y})");
+            assert!(
+                rejects(&src, "common variate space"),
+                "{src}: {:?}",
+                diags_of(&src)
+            );
+        }
+    }
+    for args in [
+        "N,Dirac(0)",
+        "iid(Poisson(1.5),2),Dirac([0.5,0.0])",
+        "joint(a=N,b=N),joint(a=Dirac(1),b=N)",
+        "Uniform(stdsimplex(2)),Uniform(cartpow(unitinterval,2))",
+    ] {
+        let src = format!("N=Normal(0.0,1.0)\ns=superpose({args})");
+        assert!(diags_of(&src).is_empty(), "{src}: {:?}", diags_of(&src));
+    }
+}
+
 /// `superpose`'s argument must be a measure (spec §06: measure addition).
 /// Before this, `fresh_measure`'s `Some(other) => other.clone()` arm passed a
 /// non-measure argument straight through unchanged: `superpose(record(m1 =

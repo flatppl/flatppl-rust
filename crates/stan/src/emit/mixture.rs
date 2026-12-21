@@ -449,6 +449,14 @@ impl<'m> Emitter<'m> {
                     repeated.push(e);
                 }
             } else if self.shape(arg).is_some_and(|s| s.rank > 1) {
+                // A broadcast over whole rows retains [1, n] in the
+                // source. The indexed matrix row below has n entries.
+                if matches!(self.ty(arg), Some(Type::Array { shape, .. })
+                    if matches!(shape.as_ref(), [flatppl_core::Dim::Static(1), _]))
+                    && self.real(arg)?.s.contains(loop_)
+                {
+                    continue;
+                }
                 return Err(Refusal::not_yet(
                     Some(mix),
                     "a `Dirac` mixture with a matrix row argument",

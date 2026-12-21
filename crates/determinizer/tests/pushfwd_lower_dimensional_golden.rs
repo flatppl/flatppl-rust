@@ -1327,7 +1327,7 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         "relabel(joint(A,Dirac(0.75)),[\"a\",\"b\"])",
     ] {
         score(
-            &format!("superpose({p},joint(b=U,a=U)),record(a=0.25,b=0.5)"),
+            &format!("superpose({p},joint(a=U,b=U)),record(b=0.5,a=0.25)"),
             0.,
         );
     }
