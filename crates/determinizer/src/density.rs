@@ -3374,7 +3374,7 @@ enum Region {
     Box(Vec<(f64, f64)>),
     // A coordinate projection can prove a null intersection, but it
     // does not imply the image fills its bounding box.
-    Projections(Vec<(f64, f64)>),
+    Projections(Projections),
     Sum {
         n: usize,
         total: f64,
@@ -3385,6 +3385,42 @@ enum Region {
     Product(Vec<(Option<Symbol>, Self)>),
     Counting,
     Unknown,
+}
+
+#[derive(Clone)]
+struct Projections {
+    axes: Vec<(f64, f64)>,
+    // Retain the terms of a fixed total until the exact comparison.
+    total: Option<Vec<f64>>,
+}
+
+impl Projections {
+    // At an extreme of the sum all coordinates are fixed, even when
+    // every pair of projected intervals overlaps in its interior.
+    fn disjoint(&self, other: &Self, closed: bool) -> bool {
+        if self.axes.len() != other.axes.len() {
+            return false;
+        }
+        let axes = || {
+            self.axes
+                .iter()
+                .zip(&other.axes)
+                .map(|(&(a, b), &(c, d))| (a.max(c), b.min(d)))
+        };
+        if axes().any(|(l, h)| l > h || (!closed && l == h)) {
+            return true;
+        }
+        let outside = |x: f64| x > 0. || (!closed && x == 0.);
+        [&self.total, &other.total]
+            .into_iter()
+            .flatten()
+            .any(|total| {
+                let lo = axes().map(|(l, _)| l).chain(total.iter().map(|x| -*x));
+                let hi = axes().map(|(_, h)| -h).chain(total.iter().copied());
+                bound_difference(lo, 0.).is_some_and(outside)
+                    || bound_difference(hi, 0.).is_some_and(outside)
+            })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3760,25 +3796,29 @@ impl Region {
         Self::from_set(&support)
     }
 
-    // Every coordinate must vary diffusely. For a fixed sum each
-    // coordinate is also the total minus all the other coordinates.
-    fn projections(&self) -> Option<Vec<(f64, f64)>> {
+    // Only use coordinates that vary diffusely.
+    fn projections(&self) -> Option<Projections> {
         match self {
             Self::Projections(p) => Some(p.clone()),
             Self::Sum {
                 n,
                 total,
                 offset,
-                range: (lo, hi),
+                range,
             } if *n > 1 => {
-                let end = |bound: f64| {
-                    let others = (1..*n).flat_map(|_| [*offset, -bound]);
-                    bound_difference([*total, *offset].into_iter().chain(others), 0.)
-                };
-                let (l, h) = (lo.max(end(*hi)?), hi.min(end(*lo)?));
-                (l < h).then(|| vec![(l, h); *n])
+                let mut terms = vec![*total];
+                if *offset != 0. {
+                    terms.extend(std::iter::repeat_n(*offset, *n));
+                }
+                Some(Projections {
+                    axes: vec![*range; *n],
+                    total: Some(terms),
+                })
             }
-            _ => self.bounds(),
+            _ => Some(Projections {
+                axes: self.bounds()?,
+                total: None,
+            }),
         }
     }
 
@@ -3788,15 +3828,23 @@ impl Region {
             return None;
         }
         let mut p = self.projections()?;
+        if let Some(total) = &mut p.total {
+            for x in total {
+                *x *= scale;
+            }
+        }
         let shift = resolve_ref(m, shift).0;
         let offsets = graph::expect_call(m, shift, BuiltinId::Vector);
-        for (i, (lo, hi)) in p.iter_mut().enumerate() {
+        for (i, (lo, hi)) in p.axes.iter_mut().enumerate() {
             let at = if let Some(v) = offsets {
                 *v.args.get(i)?
             } else {
                 shift
             };
             let b = static_real(m, at)?;
+            if let Some(total) = &mut p.total {
+                total.push(b);
+            }
             let (x, y) = (scale * *lo + b, scale * *hi + b);
             if x == y || x.is_nan() || y.is_nan() {
                 return None;
@@ -3868,14 +3916,7 @@ impl Region {
         let (Some(a), Some(b)) = (self.projections(), other.projections()) else {
             return false;
         };
-        a.len() == b.len()
-            && a.iter().zip(b).any(|(&(l, h), (x, y))| {
-                if closed {
-                    l > y || x > h
-                } else {
-                    l >= y || x >= h
-                }
-            })
+        a.disjoint(&b, closed)
     }
 
     // Only product references with matching factors can supply each other's

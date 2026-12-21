@@ -1582,6 +1582,34 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     ] {
         score(query, 1.);
     }
+    // All four coordinate intervals overlap, but the lower bounds
+    // already exhaust the total. The only shared point has density 3!.
+    let tetra = "Uniform(stdsimplex(4))";
+    for (a, b, x, want) in [
+        (
+            "[0.0,0.0,0.0,0.0]",
+            "[0.5,0.5,-0.5,-0.5]",
+            "[0.5,0.5,0.0,0.0]",
+            6.,
+        ),
+        (
+            "[0.0,0.0,0.25,0.25]",
+            "[0.5,0.5,-0.25,-0.25]",
+            "[0.5,0.5,0.25,0.25]",
+            6.,
+        ),
+        (
+            "[0.0,0.0,0.0,0.0]",
+            "[0.25,0.25,-0.25,-0.25]",
+            "[0.375,0.375,0.125,0.125]",
+            12.,
+        ),
+    ] {
+        score(
+            &format!("superpose(locscale({tetra},{a},1.0),locscale({tetra},{b},1.0)),{x}"),
+            want,
+        );
+    }
     // A translated simplex in the same plane can also overlap
     // in a segment of positive length. The two densities add.
     score("superpose(D,locscale(D,[0.25,-0.25],1.0)),[0.5,0.5]", 2.);
