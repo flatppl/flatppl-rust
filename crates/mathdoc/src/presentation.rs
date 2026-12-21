@@ -6,7 +6,7 @@ use crate::lower::Kind;
 use crate::names::{Atom, display_name};
 use crate::notation::{NotationEntry, NoteSegment};
 use crate::render::{IndexRange, Rendering};
-use flatppl_core::{Dim, Module, Type};
+use flatppl_core::{Module, Type};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -29,7 +29,7 @@ pub(crate) enum Mode {
 pub(crate) struct Presentation {
     mode: Mode,
     rows: HashMap<String, Mode>,
-    aliases: BTreeMap<String, String>,
+    pub(crate) aliases: BTreeMap<String, String>,
     unpack: HashSet<String>,
     follow: Option<Observation>,
 }
@@ -268,30 +268,18 @@ impl Presentation {
             {
                 literals.insert(name);
             }
-            match module.type_of(b.rhs) {
-                Some(Type::Table {
-                    columns: fields,
-                    nrows,
-                }) => {
-                    if let Dim::Static(n) = nrows {
-                        sizes.insert(name, *n);
-                    }
-                    for (col, _) in fields {
-                        let path = format!("{name}.{}", module.resolve(*col));
-                        candidates.push(path.clone());
-                        columns.insert(path, name);
-                    }
+            if let Some(n) = module.type_of(b.rhs).and_then(crate::lower::range_size) {
+                sizes.insert(name, n);
+            }
+            if let Some(Type::Table {
+                columns: fields, ..
+            }) = module.type_of(b.rhs)
+            {
+                for (col, _) in fields {
+                    let path = format!("{name}.{}", module.resolve(*col));
+                    candidates.push(path.clone());
+                    columns.insert(path, name);
                 }
-                Some(Type::Array { shape, .. }) if let [Dim::Static(n)] = shape.as_ref() => {
-                    sizes.insert(name, *n);
-                }
-                Some(Type::TVector {
-                    len: Dim::Static(n),
-                    ..
-                }) => {
-                    sizes.insert(name, *n);
-                }
-                _ => {}
             }
         }
         let mut parameters = BTreeMap::new();

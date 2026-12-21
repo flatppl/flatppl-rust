@@ -8,8 +8,8 @@
 //!
 //! Two kinds of state are threaded: **scopes** (the parameters of a
 //! reification being lowered — a body reference to a boundary node prints as
-//! its input name) and **index letters** (fresh per statement, skipping every
-//! name the module binds).
+//! its input name) and **index letters** (free range indices shared across rows
+//! in reading mode, local indices fresh within a statement).
 //!
 //! Nesting is bounded by [`flatppl_core::DEFAULT_MAX_DEPTH`] at both ends: a
 //! right-hand side nested deeper than that is not lowered at all, and a lowered
@@ -18,11 +18,11 @@
 //! with a diagnostic. Every printer over a [`Statement`] may therefore recurse
 //! freely.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use flatppl_core::{
-    BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Dim, Inputs, Module, Node, NodeId, Phase, Ref,
-    RefNs, Scalar, Symbol, Type, Variance,
+    BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Dim, Idx, Inputs, Module, Node, NodeId, Phase,
+    Ref, RefNs, Scalar, Symbol, Type, Variance,
 };
 
 use crate::ast::{BigOp, BinOp, Fence, Math, Op, Rel, Statement, Sym};
@@ -97,6 +97,21 @@ pub(crate) fn lower_for(
     style: Option<&crate::presentation::Presentation>,
 ) -> Vec<Row> {
     let mut lowerer = Lowerer::with_source(module, source);
+    if let Some(style) = style {
+        // Keep the same free subscript across rows and modes. Allocate in
+        // descending order so that moving a definition cannot rename an axis.
+        let lengths: BTreeSet<_> = module
+            .bindings()
+            .filter_map(|(_, binding)| range_size(module.type_of(binding.rhs)?))
+            .collect();
+        lowerer
+            .reserved_indices
+            .extend(style.aliases.values().cloned());
+        for len in lengths.into_iter().rev() {
+            let index = lowerer.fresh_index();
+            lowerer.range_indices.insert(len, index);
+        }
+    }
     let groups = decomposition_groups(module);
     let mut done: HashSet<BindingId> = HashSet::new();
     let mut rows = Vec::new();
@@ -121,6 +136,20 @@ pub(crate) fn lower_for(
         rows.push(lowerer.row(id));
     }
     rows
+}
+
+/// The extent of a one-dimensional range in the reading view.
+pub(crate) fn range_size(ty: &Type) -> Option<u32> {
+    let dim = match ty {
+        Type::Array { shape, .. } if shape.len() == 1 => &shape[0],
+        Type::Table { nrows, .. } => nrows,
+        Type::TVector { len, .. } => len,
+        _ => return None,
+    };
+    match dim {
+        Dim::Static(n) if *n > 0 => Some(*n),
+        _ => None,
+    }
 }
 
 /// Synthetic decomposition sources whose projections cover positions
@@ -196,6 +225,9 @@ pub struct Lowerer<'m> {
     /// Names the module binds: index letters avoid them.
     bound: HashSet<String>,
     mode: Option<crate::presentation::Mode>,
+    range_indices: HashMap<u32, Math>,
+    /// Authored axes and display aliases cannot serve as generated indices.
+    reserved_indices: HashSet<String>,
     /// Index letters handed out for the statement being lowered.
     indices: Vec<String>,
     /// Synthetic bindings being inlined, so a malformed self-reference
@@ -237,6 +269,13 @@ impl<'m> Lowerer<'m> {
             diagnostics: Vec::new(),
             bound,
             mode: None,
+            range_indices: HashMap::new(),
+            reserved_indices: (0..m.node_count())
+                .filter_map(|i| match m.node(NodeId::from_usize(i)) {
+                    Node::Axis(a) => Some(m.resolve(a.name).to_string()),
+                    _ => None,
+                })
+                .collect(),
             indices: Vec::new(),
             inlining: Vec::new(),
             source,
@@ -565,7 +604,7 @@ impl<'m> Lowerer<'m> {
                     && !inner.args.is_empty()
                 {
                     let inner = inner.clone();
-                    if let Broadcast::Elementwise(e) = self.elementwise(call.args[0], &inner, None)
+                    if let Broadcast::Elementwise(e) = self.row_broadcast(rhs, call.args[0], &inner)
                     {
                         return self.indexed_row(lhs, Rel::Sim, e);
                     }
@@ -578,7 +617,7 @@ impl<'m> Lowerer<'m> {
                     && !self.is_collection(iid.args[1])
                     && matches!(self.m.type_of(rhs), Some(Type::Array { shape, .. }) if matches!(shape.as_ref(), [Dim::Static(n)] if *n > 0))
                 {
-                    let i = self.fresh_index();
+                    let i = self.row_index(rhs).unwrap_or_else(|| self.fresh_index());
                     let rhs = self.expr(iid.args[0]);
                     return Lowered {
                         statement: Statement {
@@ -612,7 +651,7 @@ impl<'m> Lowerer<'m> {
                     && (self.is_collection(call.args[1])
                         || matches!(self.m.type_of(call.args[0]), Some(Type::Table { .. }))) =>
             {
-                let i = self.fresh_index();
+                let i = self.row_index(rhs).unwrap_or_else(|| self.fresh_index());
                 let body = self.indexed(rhs, std::slice::from_ref(&i));
                 Lowered {
                     statement: eq(Math::subscript(lhs, i), body),
@@ -620,7 +659,7 @@ impl<'m> Lowerer<'m> {
                     elided: false,
                 }
             }
-            "broadcast" if !call.args.is_empty() => match self.elementwise(rhs, call, None) {
+            "broadcast" if !call.args.is_empty() => match self.row_broadcast(rhs, rhs, call) {
                 // `v = f.(xs)`: one value per index.
                 Broadcast::Elementwise(e) if !e.is_measure => self.indexed_row(lhs, Rel::Eq, e),
                 // `M = K.(xs)` is one array-valued measure (§04), the product;
@@ -1774,12 +1813,28 @@ impl<'m> Lowerer<'m> {
 
     // ── broadcasting and indexing ──────────────────────────────────────────
 
+    fn row_broadcast(&mut self, rhs: NodeId, node: NodeId, call: &Call) -> Broadcast {
+        let index = self.row_index(rhs);
+        self.elementwise(node, call, Some(index.as_slice()))
+    }
+
+    fn row_index(&mut self, rhs: NodeId) -> Option<Math> {
+        let n = range_size(self.m.type_of(rhs)?)?;
+        let index = self.range_indices.get(&n)?;
+        if let Math::Ident(id) = index {
+            // A sum or other bound index in this row must use a different letter.
+            self.indices.push(id.name.clone());
+        }
+        Some(index.clone())
+    }
+
     fn fresh_index(&mut self) -> Math {
         for c in [
             'i', 'j', 'k', 'l', 'm', 'n', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w',
         ] {
             let s = c.to_string();
             if self.bound.contains(&s)
+                || self.reserved_indices.contains(&s)
                 || self.indices.contains(&s)
                 || self.scope_has(&s)
                 || self.reserved_index(c)
@@ -1790,9 +1845,19 @@ impl<'m> Lowerer<'m> {
             return Math::ident(&c.to_string(), None);
         }
         // Fourteen letters exhausted: number them.
-        let s = format!("i{}", self.indices.len());
-        self.indices.push(s.clone());
-        Math::ident(&s, None)
+        let mut next = self.indices.len();
+        loop {
+            let s = format!("i{next}");
+            if !self.bound.contains(&s)
+                && !self.reserved_indices.contains(&s)
+                && !self.indices.contains(&s)
+                && !self.scope_has(&s)
+            {
+                self.indices.push(s.clone());
+                return Math::ident(&s, None);
+            }
+            next += 1;
+        }
     }
 
     /// Bindings `x_data` and `x_data_i` together make `i` unusable as an
