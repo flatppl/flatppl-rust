@@ -3372,6 +3372,9 @@ enum Region {
     Point(Option<f64>),
     Union(Vec<Self>),
     Box(Vec<(f64, f64)>),
+    // A coordinate projection can prove a null intersection, but it
+    // does not imply the image fills its bounding box.
+    Projections(Vec<(f64, f64)>),
     Sum {
         n: usize,
         total: f64,
@@ -3693,8 +3696,12 @@ impl Region {
                     );
                 }
                 let base = Self::of(m, args[1]);
-                let Some(f) = crate::invert::component_map(m, args[0]) else {
-                    return Self::Unknown;
+                let f = match measure_domain_and_support(m, args[1]).0 {
+                    Type::Scalar(_) => args[0],
+                    _ => match crate::invert::component_map(m, args[0]) {
+                        Some(f) => f,
+                        None => return Self::Unknown,
+                    },
                 };
                 if let Some(mut bounds) = base.bounds() {
                     for (a, b) in &mut bounds {
@@ -3738,7 +3745,12 @@ impl Region {
                 }
                 return Self::Unknown;
             }
-            BuiltinId::Locscale => return Self::Unknown,
+            BuiltinId::Locscale => {
+                let base = Self::of(m, args[0]);
+                return base
+                    .affine_projections(m, args[1], args[2])
+                    .unwrap_or(Self::Unknown);
+            }
             _ => {}
         }
         let (domain, support) = measure_domain_and_support(m, id);
@@ -3746,6 +3758,52 @@ impl Region {
             return Self::Counting;
         }
         Self::from_set(&support)
+    }
+
+    // Every coordinate must vary diffusely. For a fixed sum each
+    // coordinate is also the total minus all the other coordinates.
+    fn projections(&self) -> Option<Vec<(f64, f64)>> {
+        match self {
+            Self::Projections(p) => Some(p.clone()),
+            Self::Sum {
+                n,
+                total,
+                offset,
+                range: (lo, hi),
+            } if *n > 1 => {
+                let end = |bound: f64| {
+                    let others = (1..*n).flat_map(|_| [*offset, -bound]);
+                    bound_difference([*total, *offset].into_iter().chain(others), 0.)
+                };
+                let (l, h) = (lo.max(end(*hi)?), hi.min(end(*lo)?));
+                (l < h).then(|| vec![(l, h); *n])
+            }
+            _ => self.bounds(),
+        }
+    }
+
+    fn affine_projections(&self, m: &Module, shift: NodeId, scale: NodeId) -> Option<Self> {
+        let scale = static_real(m, scale)?;
+        if scale == 0. || !scale.is_finite() {
+            return None;
+        }
+        let mut p = self.projections()?;
+        let shift = resolve_ref(m, shift).0;
+        let offsets = graph::expect_call(m, shift, BuiltinId::Vector);
+        for (i, (lo, hi)) in p.iter_mut().enumerate() {
+            let at = if let Some(v) = offsets {
+                *v.args.get(i)?
+            } else {
+                shift
+            };
+            let b = static_real(m, at)?;
+            let (x, y) = (scale * *lo + b, scale * *hi + b);
+            if x == y || x.is_nan() || y.is_nan() {
+                return None;
+            }
+            (*lo, *hi) = (x.min(y), x.max(y));
+        }
+        Some(Self::Projections(p))
     }
 
     // Some(true) proves disagreement, Some(false) proves a null overlap.
@@ -3806,8 +3864,18 @@ impl Region {
         }
     }
 
-    fn disjoint_boxes(&self, other: &Self) -> bool {
-        matches!((self.bounds(),other.bounds()),(Some(a),Some(b)) if a.len()==b.len() && a.iter().zip(&b).any(|(&(l,h),&(x,y))| l>=y || x>=h))
+    fn disjoint_projections(&self, other: &Self, closed: bool) -> bool {
+        let (Some(a), Some(b)) = (self.projections(), other.projections()) else {
+            return false;
+        };
+        a.len() == b.len()
+            && a.iter().zip(b).any(|(&(l, h), (x, y))| {
+                if closed {
+                    l > y || x > h
+                } else {
+                    l >= y || x >= h
+                }
+            })
     }
 
     // Only product references with matching factors can supply each other's
@@ -3932,7 +4000,7 @@ impl Region {
     // Do not turn two strictly disjoint sets into a crossing just
     // because floating point membership admits a nearby point.
     fn crosses(&self, other: &Self) -> bool {
-        if !self.mutual_null(other) {
+        if !self.mutual_null(other) || self.disjoint_projections(other, true) {
             return false;
         }
         match (self.bounds(), other.bounds()) {
@@ -3965,7 +4033,7 @@ impl Region {
             // Adding a point changes the charge, not the diffuse overlap.
             return (self.location()? != other.location()?).then_some(false);
         }
-        if self.disjoint_boxes(other) {
+        if self.disjoint_projections(other, false) {
             return Some(false);
         }
         if let (Self::Product(a), Self::Product(b)) = (self, other)

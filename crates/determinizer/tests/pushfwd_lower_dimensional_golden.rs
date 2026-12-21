@@ -1572,6 +1572,19 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         2.,
     );
     score("superpose(U,Uniform(interval(1.0,2.0))),1.0", 1.);
+    // The projected intervals touch at an endpoint. The two
+    // one-sided densities are both one, including 1/y at y = 1.
+    for query in [
+        "superpose(U,pushfwd(fn(exp(_)),U)),1.0",
+        "superpose(D,locscale(D,[1.0,-1.0],1.0)),[1.0,0.0]",
+        "superpose(D,locscale(D,[2.0,0.0],-1.0)),[1.0,0.0]",
+        "superpose(Uniform(cartpow(unitinterval,2)),locscale(Uniform(cartpow(unitinterval,2)),[1.0,0.0],1.0)),[1.0,0.5]",
+    ] {
+        score(query, 1.);
+    }
+    // A translated simplex in the same plane can also overlap
+    // in a segment of positive length. The two densities add.
+    score("superpose(D,locscale(D,[0.25,-0.25],1.0)),[0.5,0.5]", 2.);
     // Product factors add at the endpoint. Two whole unit squares
     // meeting along an edge have the common limit 1 instead.
     score(
