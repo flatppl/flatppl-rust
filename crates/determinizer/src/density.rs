@@ -1804,7 +1804,11 @@ fn lower_measure_density_in_reference(
     // level: `M = g1` is a §04 bare-name alias of `g1`'s expression, so stopping
     // at `M`'s ref-node right-hand side would refuse it as a non-constructor.
     check_weight(m, measure_expr)?;
-    let measure_expr = active_sum(m, measure_expr, None)?;
+    let (measure_expr, empty) = active_sum(m, measure_expr, None)?;
+    if !empty.is_empty() {
+        let score = lower_measure_density_in_reference(m, measure_expr, v, origin, atoms)?;
+        return include_empty_terms(m, score, &empty, v);
+    }
     let (measure_node, _binding_opt) = resolve_ref_chain(m, measure_expr);
     if let Some(expanded) = crate::canon::expand_composed_call(m, measure_node) {
         return lower_measure_density_in_reference(m, expanded, v, origin, atoms);
@@ -3359,7 +3363,7 @@ fn reference_base(call: &Call) -> Option<NodeId> {
 #[derive(Clone)]
 enum Region {
     Empty,
-    Point,
+    Point(Option<f64>),
     Union(Vec<Self>),
     Box(Vec<(f64, f64)>),
     Sum {
@@ -3450,7 +3454,7 @@ impl Region {
         match self {
             Self::Box(v) => Some(v.clone()),
             Self::Union(parts) => {
-                let mut diffuse = parts.iter().filter(|p| !matches!(p, Self::Point));
+                let mut diffuse = parts.iter().filter(|p| !matches!(p, Self::Point(_)));
                 let b = diffuse.next()?.bounds()?;
                 diffuse
                     .all(|p| p.bounds().as_ref() == Some(&b))
@@ -3581,7 +3585,7 @@ impl Region {
             return Self::Union(args.iter().map(|&a| Self::of(m, a)).collect());
         }
         if op == BuiltinId::Dirac {
-            return Self::Point;
+            return Self::Point(args.first().and_then(|&v| static_real(m, v)));
         }
         if matches!(op, BuiltinId::Lebesgue | BuiltinId::Dist(DistId::Uniform))
             && let Some(&set) = args.first()
@@ -3705,6 +3709,10 @@ impl Region {
     // Some(true) proves disagreement, Some(false) proves a null overlap.
     // Unknown bounds or an unrecognised chart supply neither proof.
     fn meets_box(&self, bounds: &[(f64, f64)]) -> Option<bool> {
+        self.intersects_box(bounds, false)
+    }
+
+    fn intersects_box(&self, bounds: &[(f64, f64)], closed: bool) -> Option<bool> {
         match self {
             Self::Sum {
                 n,
@@ -3715,7 +3723,7 @@ impl Region {
                 for &(a, b) in bounds {
                     let l = a.max(range.0);
                     let h = b.min(range.1);
-                    if l > h || (l == h && *n > 1) {
+                    if l > h || (l == h && *n > 1 && !closed) {
                         return Some(false);
                     }
                 }
@@ -3729,7 +3737,7 @@ impl Region {
                     bounds.iter().flat_map(|(_, b)| [b.min(range.1), -*offset]),
                     *total,
                 )?;
-                Some(if *n == 1 {
+                Some(if closed || *n == 1 {
                     lo <= 0. && 0. <= hi
                 } else {
                     lo < 0. && 0. < hi
@@ -3751,7 +3759,7 @@ impl Region {
                     }
                 })
                 .then_some(true),
-            Self::Product(parts) if parts.len() == 1 => parts[0].1.meets_box(bounds),
+            Self::Product(parts) if parts.len() == 1 => parts[0].1.intersects_box(bounds, closed),
             _ => None,
         }
     }
@@ -3768,7 +3776,7 @@ impl Region {
         };
         if parts.iter().any(|(key, p)| {
             key.is_some()
-                || !matches!(p, Self::Point) && !matches!(p.bounds(),Some(b) if b.len()==1)
+                || !matches!(p, Self::Point(_)) && !matches!(p.bounds(),Some(b) if b.len()==1)
         }) {
             return None;
         }
@@ -3783,7 +3791,7 @@ impl Region {
                 if ps.len() != parts.len()
                     || ps.iter().any(|(key, x)| {
                         key.is_some()
-                            || !matches!(x, Self::Point)
+                            || !matches!(x, Self::Point(_))
                                 && !matches!(x.bounds(),Some(b) if b.len()==1)
                     })
                 {
@@ -3794,6 +3802,63 @@ impl Region {
             bounds.extend(b);
         }
         Some(bounds)
+    }
+
+    // Does the other support cut a null slice out of this one? The
+    // two directions can use different coordinates of a product.
+    fn null_in(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Union(parts), b) => parts.iter().all(|p| p.null_in(b)),
+            (a, Self::Union(parts)) => parts.iter().all(|p| a.null_in(p)),
+            (Self::Product(a), Self::Product(b)) if a.len() == b.len() => {
+                // Matching point and diffuse factors can share the
+                // product reference even beside a third, whole support.
+                if self.conflict(other).is_none() {
+                    return false;
+                }
+                a.iter().enumerate().any(|(i, (key, p))| {
+                    let right = if key.is_some() {
+                        b.iter().find(|r| r.0 == *key)
+                    } else {
+                        b.get(i)
+                    };
+                    right.is_some_and(|(_, q)| p.null_in(q))
+                })
+            }
+            // A fixed component cuts the sum plane. Conversely the
+            // sum fixes a diffuse component given the remaining ones.
+            (Self::Point(Some(a)), Self::Point(Some(b))) => a != b,
+            (Self::Sum { n: 2.., .. }, Self::Product(parts)) if other.bounds().is_none() => parts
+                .iter()
+                .any(|(_, p)| matches!(p, Self::Point(_) | Self::Counting)),
+            (Self::Product(parts), Self::Sum { n: 2.., .. } | Self::Point(_)) => {
+                parts.iter().any(|(_, p)| p.bounds().is_some())
+            }
+            (Self::Box(_), Self::Sum { n: 2.., .. } | Self::Point(_)) => true,
+            (Self::Matrix(a, n), Self::Matrix(b, k)) => {
+                n == k && *n > 1 && (*a == DistId::LKJCholesky) != (*b == DistId::LKJCholesky)
+            }
+            (Self::Box(_), Self::Counting | Self::Matrix(_, 2..)) => true,
+            _ => self.conflict(other) == Some(false),
+        }
+    }
+
+    fn mutual_null(&self, other: &Self) -> bool {
+        self.null_in(other) && other.null_in(self)
+    }
+
+    // Do not turn two strictly disjoint sets into a crossing just
+    // because floating point membership admits a nearby point.
+    fn crosses(&self, other: &Self) -> bool {
+        if !self.mutual_null(other) {
+            return false;
+        }
+        match (self.bounds(), other.bounds()) {
+            (Some(a), Some(b)) => a.iter().zip(b).all(|(&(l, h), (x, y))| l <= y && x <= h),
+            (Some(a), _) => other.intersects_box(&a, true) != Some(false),
+            (_, Some(b)) => self.intersects_box(&b, true) != Some(false),
+            _ => true,
+        }
     }
 
     fn conflict(&self, other: &Self) -> Option<bool> {
@@ -3814,7 +3879,7 @@ impl Region {
         if matches!(other, Self::Union(_)) {
             return other.conflict(self);
         }
-        if matches!(self, Self::Point) || matches!(other, Self::Point) {
+        if matches!(self, Self::Point(_)) || matches!(other, Self::Point(_)) {
             // Adding a point changes the charge, not the diffuse overlap.
             return None;
         }
@@ -3865,10 +3930,11 @@ pub fn references_conflict(m: &Module, mix: NodeId) -> bool {
         .iter()
         .map(|&x| Region::of(&mut scratch, x))
         .collect();
-    regions
-        .iter()
-        .enumerate()
-        .any(|(i, a)| regions[..i].iter().any(|b| a.conflict(b) == Some(true)))
+    regions.iter().enumerate().any(|(i, a)| {
+        regions[..i]
+            .iter()
+            .any(|b| a.conflict(b) == Some(true) && !a.mutual_null(b))
+    })
 }
 
 fn check_overlaps(
@@ -3876,7 +3942,7 @@ fn check_overlaps(
     node: NodeId,
     measures: &[NodeId],
     refs: &[SuperpositionReference],
-) -> Result<(), RefuseError> {
+) -> Result<Vec<Region>, RefuseError> {
     use flatppl_infer::{MeasureChart as Chart, measure_chart};
     let regions: Vec<_> = measures.iter().map(|&a| Region::of(m, a)).collect();
     for (i, &a) in measures.iter().enumerate() {
@@ -3908,6 +3974,9 @@ fn check_overlaps(
             {
                 continue;
             }
+            if x.mutual_null(y) {
+                continue;
+            }
             match x.conflict(y) {
                 Some(true) => return Err(crate::invert::refuse_mixed_dimension(node, m)),
                 Some(false) => {}
@@ -3921,7 +3990,7 @@ fn check_overlaps(
             }
         }
     }
-    Ok(())
+    Ok(regions)
 }
 
 fn product_component(m: &mut Module, v: NodeId, key: Option<Symbol>, i: usize) -> NodeId {
@@ -4071,7 +4140,7 @@ fn checked_references(
     m: &mut Module,
     node: NodeId,
     inner_measures: &[NodeId],
-) -> Result<Vec<SuperpositionReference>, RefuseError> {
+) -> Result<(Vec<SuperpositionReference>, Vec<Region>), RefuseError> {
     let references = summand_references(m, inner_measures, &mut Vec::new());
     let references = references.ok_or_else(|| {
         let reason = inner_measures
@@ -4080,9 +4149,9 @@ fn checked_references(
             .unwrap_or("unsupported reference: cannot resolve the factors or point locations");
         refuse(node, m, reason)
     })?;
-    check_overlaps(m, node, inner_measures, &references)?;
+    let regions = check_overlaps(m, node, inner_measures, &references)?;
 
-    Ok(references)
+    Ok((references, regions))
 }
 
 fn image_carrier(
@@ -4112,6 +4181,45 @@ fn image_carrier(
     Ok(carrier)
 }
 
+// Add coincident terms first. On a mutual null intersection the
+// maximum of the incident limits selects their common value if it
+// exists. Off the intersection absent terms have log density -inf.
+fn sum_on_supports(m: &mut Module, regions: &[Region], terms: &[NodeId]) -> NodeId {
+    let mut sides: Vec<Vec<usize>> = Vec::new();
+    let mut shared = Vec::new();
+    for (i, a) in regions.iter().enumerate() {
+        if !regions.iter().any(|b| a.crosses(b)) {
+            shared.push(terms[i]);
+        } else if let Some(side) = sides
+            .iter_mut()
+            .find(|side| side.iter().all(|&j| !a.crosses(&regions[j])))
+        {
+            side.push(i);
+        } else {
+            sides.push(vec![i]);
+        }
+    }
+    let mut limit = None;
+    for side in sides {
+        let terms: Vec<_> = side.into_iter().map(|i| terms[i]).collect();
+        let value = sum_terms(m, &terms);
+        limit = Some(match limit {
+            Some(prev) => graph::call(m, BuiltinId::Max, &[prev, value]),
+            None => value,
+        });
+    }
+    shared.extend(limit);
+    sum_terms(m, &shared)
+}
+
+fn sum_terms(m: &mut Module, terms: &[NodeId]) -> NodeId {
+    if let [term] = terms {
+        return *term;
+    }
+    let vector = graph::call(m, BuiltinId::Vector, terms);
+    graph::call(m, BuiltinId::Logsumexp, &[vector])
+}
+
 /// Express all summands against the common reference before adding densities.
 fn lower_superpose(
     m: &mut Module,
@@ -4125,14 +4233,29 @@ fn lower_superpose(
     if inner_measures.len() < 2 {
         return Err(refuse(node, m, "superpose needs at least 2 components"));
     }
-    let references = checked_references(m, node, &inner_measures)?;
-    let common = SuperpositionReference::common(&references).ok_or_else(|| {
-        refuse(
-            node,
-            m,
-            "unsupported conversion between these reference measures",
-        )
-    })?;
+    let (references, mut regions) = checked_references(m, node, &inner_measures)?;
+    let Some(common) = SuperpositionReference::common(&references) else {
+        // If the factors cannot combine, two distinct references may
+        // still meet only on a null set. Neither needs a conversion there.
+        for (i, r) in references.iter().enumerate() {
+            if references[..i]
+                .iter()
+                .enumerate()
+                .any(|(j, q)| r != q && !regions[i].mutual_null(&regions[j]))
+            {
+                return Err(refuse(
+                    node,
+                    m,
+                    "unsupported conversion between these reference measures",
+                ));
+            }
+        }
+        let terms = inner_measures
+            .iter()
+            .map(|&law| lower_measure_density(m, law, v))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(sum_on_supports(m, &regions, &terms));
+    };
     if matches!(
         common,
         SuperpositionReference::Product(_)
@@ -4155,8 +4278,13 @@ fn lower_superpose(
             };
             terms.push(convert_product_density(m, source, &common, v, term));
         }
-        let vector = graph::call(m, BuiltinId::Vector, &terms);
-        return Ok(graph::call(m, BuiltinId::Logsumexp, &[vector]));
+        if references
+            .iter()
+            .all(|r| matches!(r, SuperpositionReference::Product(_)))
+        {
+            return Ok(sum_terms(m, &terms));
+        }
+        return Ok(sum_on_supports(m, &regions, &terms));
     }
     let atoms = if atoms.is_empty() {
         common.scalar_atoms()
@@ -4189,6 +4317,11 @@ fn lower_superpose(
         // Keep the written order when no atom masses combine.
         other_measures = inner_measures;
         atom_groups.clear();
+    } else {
+        regions = other_measures
+            .iter()
+            .map(|&law| Region::of(m, law))
+            .collect();
     }
     let mut density_terms = Vec::new();
     for measure in other_measures {
@@ -4199,6 +4332,9 @@ fn lower_superpose(
             VariateOrigin::Other,
             atoms,
         )?);
+    }
+    if coalesced && density_terms.len() > 1 {
+        density_terms = vec![sum_on_supports(m, &regions, &density_terms)];
     }
     for CoincidentAtoms {
         base,
@@ -4226,11 +4362,7 @@ fn lower_superpose(
         }));
     }
 
-    // §07 "Reductions and norms": `logsumexp(v)` takes a single real VECTOR, not
-    // a variadic positional argument list — wrap the per-component densities in a
-    // `vector` literal (`[t₁, …, tₖ]`) so the emitted call is `logsumexp([…])`.
-    let terms_vec = graph::call(m, BuiltinId::Vector, &density_terms);
-    Ok(graph::call(m, BuiltinId::Logsumexp, &[terms_vec]))
+    Ok(sum_on_supports(m, &regions, &density_terms))
 }
 
 struct CoincidentAtoms {
@@ -5261,21 +5393,25 @@ fn zero_measure(m: &mut Module, law: NodeId, check: MassCheck) -> bool {
     }
 }
 
-// Remove empty supports before deriving either the common reference or
-// the domain of a map. A zero-weight location still belongs to C when
-// the map has an image there.
-fn active_sum(m: &mut Module, law: NodeId, map: Option<NodeId>) -> Result<NodeId, RefuseError> {
+// Empty supports play no part in the common reference or the domain of a
+// map. Keep their scores: the ordinary lowering and evaluation of each law
+// still have to succeed. A zero-weight location with an image stays in C.
+fn active_sum(
+    m: &mut Module,
+    law: NodeId,
+    map: Option<NodeId>,
+) -> Result<(NodeId, Vec<NodeId>), RefuseError> {
     let node = resolve_ref_chain(m, law).0;
     let Some(c) = graph::expect_call(m, node, BuiltinId::Superpose) else {
-        return Ok(law);
+        return Ok((law, Vec::new()));
     };
     if c.args.len() < 2 {
-        return Ok(law);
+        return Ok((law, Vec::new()));
     }
     let mut parts = Vec::new();
     collect_superposition_components(m, node, &mut parts);
-    let count = parts.len();
-    let mut active = Vec::with_capacity(count);
+    let mut empty = Vec::new();
+    let mut active = Vec::with_capacity(parts.len());
     for part in parts {
         let valid = check_weights(m, part)?;
         if valid && zero_measure(m, part, MassCheck::Zero) {
@@ -5288,25 +5424,43 @@ fn active_sum(m: &mut Module, law: NodeId, map: Option<NodeId>) -> Result<NodeId
                             crate::invert::check_atom(m, f, at).is_err()
                         })
                     {
+                        empty.push(part);
                         continue;
                     }
                 }
                 Some(VectorAtoms(..) | IntegralPoint | IntegerLocations(..)) => {}
-                _ => continue,
+                _ => {
+                    empty.push(part);
+                    continue;
+                }
             }
         }
         active.push(part);
     }
     match active.as_slice() {
-        [] => Ok(law),
-        [only] => Ok(*only),
-        _ if active.len() == count => Ok(law),
+        [] => Ok((law, Vec::new())),
+        [only] => Ok((*only, empty)),
+        _ if empty.is_empty() => Ok((law, empty)),
         _ => {
             let sum = graph::call(m, BuiltinId::Superpose, &active);
             crate::kernel::annotate_rebuilt(m, sum);
-            Ok(sum)
+            Ok((sum, empty))
         }
     }
+}
+
+fn include_empty_terms(
+    m: &mut Module,
+    mut score: NodeId,
+    empty: &[NodeId],
+    point: NodeId,
+) -> Result<NodeId, RefuseError> {
+    for &law in empty {
+        let term = lower_measure_density(m, law, point)?;
+        let pair = graph::call(m, BuiltinId::Vector, &[score, term]);
+        score = graph::call(m, BuiltinId::Logsumexp, &[pair]);
+    }
+    Ok(score)
 }
 
 // A known invalid weight is an error. An unknown weight must stay in
@@ -7136,8 +7290,21 @@ fn lower_pushfwd(
         (bij_resolved, parameter)
     };
 
-    let m_inner = active_sum(m, m_inner, Some(bij_resolved))?;
-    check_weights(m, m_inner)?;
+    let (m_inner, empty) = active_sum(m, m_inner, Some(bij_resolved))?;
+    if !empty.is_empty() {
+        let mut image = graph::expect_call(m, node, BuiltinId::Pushfwd)
+            .unwrap()
+            .clone();
+        image.args[1] = m_inner;
+        let image = m.alloc(Node::Call(image));
+        let score = lower_pushfwd(m, image, v, origin)?;
+        return include_empty_terms(m, score, &empty, v);
+    }
+    // A map of a zero measure has no domain to check. The input law must
+    // still be defined, even when the map has no inverse on its support.
+    if check_weights(m, m_inner)? && zero_measure(m, m_inner, MassCheck::Zero) {
+        return lower_measure_density(m, m_inner, v);
+    }
     // Extract f_inv and logvol: from an explicit bijection node if present,
     // otherwise synthesise them for a known invertible forward builtin.
     // Structural projection (§06 case 2): `pushfwd(fn(get(_, [sel])), M)` is a

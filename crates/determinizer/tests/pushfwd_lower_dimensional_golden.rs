@@ -561,11 +561,6 @@ fn overlapping_references_must_agree_at_each_factor() {
             "Uniform(cartpow(unitinterval,2))",
             POINT,
         ),
-        (
-            "joint(a=D,b=iid(Uniform(unitinterval),2))",
-            "joint(a=iid(Uniform(unitinterval),2),b=D)",
-            "record(a=[0.25,0.75],b=[0.25,0.75])",
-        ),
     ] {
         let reason = refusal(&format!(
             "{SIMPLEX}lp=logdensityof(superpose({a},{b}),{point})"
@@ -1015,6 +1010,32 @@ fn a_zero_outer_weight_preserves_inner_validity_checks() {
 }
 
 #[test]
+fn an_empty_summand_checks_the_law_before_scaling() {
+    for (op, base) in [
+        ("log", "Normal(0.0,1.0)"),
+        ("sqrt", "Normal(0.0,1.0)"),
+        ("log", "Uniform(interval(-1.0,1.0))"),
+    ] {
+        let term = format!("weighted(0.0,pushfwd(fn({op}(_)),{base}))");
+        for rest in [
+            "Exponential(1.0)",
+            "weighted(0.0,Exponential(1.0)),Exponential(1.0)",
+        ] {
+            for x in ["0.5", "-0.5"] {
+                let why = refusal(&format!("s=densityof(superpose({term},{rest}),{x})"));
+                assert!(why.contains(&format!("forward map through {op}")), "{why}");
+            }
+        }
+    }
+    for rest in ["Exponential(1.0)", "Uniform(interval(0.0,2.0))"] {
+        let expr = lp(&format!(
+            "lp=logdensityof(superpose(weighted(0.0,Uniform(interval(1.0,0.0))),{rest}),0.5)"
+        ));
+        assert!(expr.contains("interval"), "{expr}");
+    }
+}
+
+#[test]
 fn a_null_boundary_of_one_summand_can_carry_an_atom() {
     for law in [
         "superpose(weighted(0.0,Dirac(0.0)),Dirac(0.0),Exponential(1.0))",
@@ -1445,22 +1466,58 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
             );
         }
     }
-    // A coordinate restriction and the sum constraint cut one another
-    // on a null set. At a crossing both densities therefore contribute.
+    for term in [
+        "weighted(0.0,pushfwd(fn(log(_)),Uniform(interval(1.0,2.0))))",
+        "pushfwd(fn(log(_)),weighted(0.0,Normal(0.0,1.0)))",
+        "weighted(0.0,truncate(Normal(0.0,1.0),interval(1.0,0.0)))",
+    ] {
+        score(
+            &format!("superpose({term},Exponential(1.0)),0.5"),
+            (-0.5_f64).exp(),
+        );
+    }
+    // A crossing takes the common limit. With unequal limits only
+    // points away from the intersection have a specified value.
+    for terms in ["D,joint(A,U)", "joint(A,U),joint(Dirac(0.5),U),D"] {
+        score(&format!("superpose({terms}),[0.25,0.75]"), 1.);
+    }
+    let p = "joint(a=D,b=iid(U,2))";
+    let q = "joint(a=iid(U,2),b=D)";
+    for b in ["[0.25,0.75]", "[0.25,0.5]"] {
+        score(
+            &format!("superpose({p},{q}),record(a=[0.25,0.75],b={b})"),
+            1.,
+        );
+    }
+    let adjacent = "joint(a=D,b=iid(Uniform(interval(1.0,2.0)),2))";
     score(
-        "superpose(joint(Uniform(interval(-1.0,1.0)),Dirac(0.0)),Uniform(stdsimplex(2))),[1.0,0.0]",
+        &format!("superpose({p},{adjacent}),record(a=[0.25,0.75],b=[1.0,1.0])"),
+        2.,
+    );
+    score(
+        &format!("superpose({p},{adjacent},{q}),record(a=[0.25,0.75],b=[1.0,1.0])"),
+        1.,
+    );
+    score(
+        "superpose(U,Uniform(interval(1.0,2.0)),Uniform(interval(0.0,2.0))),1.0",
         1.5,
     );
-    score("superpose(D,joint(A,U)),[0.25,0.75]", 2.);
+    score("superpose(D,D,weighted(2.0,joint(A,U))),[0.25,0.75]", 2.);
+    score("superpose(LKJ(2,1.0),LKJCholesky(2,1.0)),eye(2)", 0.5);
+    score("superpose(U,Uniform(interval(1.0,2.0))),1.0", 1.);
     score("superpose(D,joint(A,U)),[0.25,0.5]", 1.);
     score("superpose(D,joint(A,U)),[0.5,0.5]", 1.);
     score(
-        "superpose(joint(Normal(0.0,1.0),Dirac(0.0)),Lebesgue(zerosum(2))),[0.0,0.0]",
-        1. + phi(0.),
+        "superpose(joint(Uniform(interval(-1.0,1.0)),Dirac(0.0)),D),[0.5,0.0]",
+        0.5,
     );
     score(
-        "superpose(joint(U,Dirac(0.5),U),Uniform(stdsimplex(3))),[0.25,0.5,0.25]",
-        3.,
+        "superpose(joint(Normal(0.0,1.0),Dirac(0.0)),Lebesgue(zerosum(2))),[1.0,0.0]",
+        phi(1.),
+    );
+    score(
+        "superpose(joint(U,Dirac(0.5),U),Uniform(stdsimplex(3))),[0.25,0.25,0.5]",
+        2.,
     );
     for (law, x) in [("Uniform(stdsimplex(1))", 1), ("Lebesgue(zerosum(1))", 0)] {
         score(&format!("superpose({law},Dirac([{x}.0])),[{x}.0]"), 2.);
