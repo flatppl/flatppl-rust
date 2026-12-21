@@ -1194,6 +1194,11 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     for (point, mass) in [("0.4", 0.15), ("0.1 + 0.3 * 1.2", 0.5), ("0.46", 0.)] {
         score(&format!("locscale({atomic},0.1,0.3),{point}"), mass);
     }
+    score("superpose(logweighted(log(0.0),Beta(0.5,0.5)),U),0.0", 1.);
+    score(
+        "superpose(weighted(exp(0.5)-exp(0.5),Beta(0.5,0.5)),U),0.0",
+        1.,
+    );
     for w in ["exp(-inf)", "0.0*exp(0.5)", "exp(0.5)*0.0"] {
         let empty = format!("weighted({w},Beta(0.5,0.5))");
         score(&format!("superpose({empty},U),0.0"), 1.);
@@ -1355,6 +1360,47 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
     score(
         "pushfwd(fn(exp(_)),superpose(weighted(0.5,Poisson(2.0)),weighted(0.5,pushfwd(fn(_ + 0.5),Poisson(2.0))))),exp(2.5)",
         mass / 2.,
+    );
+    // A mapped lattice and a point use counting measure on the union of
+    // their sites. The k = 0 site has mass exp(-2), even after a shift.
+    let p0 = (-2_f64).exp();
+    for grid in [
+        "locscale(Poisson(2.0),0.5,1.0)",
+        "pushfwd(fn(_ + 0.5),Poisson(2.0))",
+    ] {
+        let together = format!("superpose(Dirac(0.5),{grid})");
+        let equal = format!("superpose(weighted(0.5,Dirac(0.5)),weighted(0.5,{grid}))");
+        score(&format!("{together},0.5"), 1. + p0);
+        score(&format!("superpose({grid},Dirac(0.5)),0.5"), 1. + p0);
+        score(&format!("{equal},0.5"), (1. + p0) / 2.);
+        for (map, point) in [("exp(_)", "exp(0.5)"), ("2.0*_", "1.0"), ("_ + 1.0", "1.5")] {
+            score(&format!("pushfwd(fn({map}),{together}),{point}"), 1. + p0);
+            score(
+                &format!("pushfwd(fn({map}),{equal}),{point}"),
+                (1. + p0) / 2.,
+            );
+        }
+        score(&format!("pushfwd(fn(exp(_)),{equal}),exp(1.5)"), p0);
+        score(
+            &format!("pushfwd(fn(2.0*_),{together}),1.0000000000000002"),
+            0.,
+        );
+        score(
+            &format!("superpose(iid({grid},2),Dirac([0.5,0.5])),[0.5,0.5]"),
+            1. + p0 * p0,
+        );
+        score(
+            &format!("superpose(joint(Dirac(0.5),U),joint({grid},U)),[0.5,0.25]"),
+            1. + p0,
+        );
+    }
+    score(
+        "superpose(Dirac(0.5),pushfwd(fn(exp(_)*0.5),Poisson(2.0))),0.5",
+        1. + p0,
+    );
+    score(
+        "superpose(Dirac(0.5),weighted(2.0,superpose(Dirac(0.7),locscale(Poisson(2.0),0.5,1.0)))),0.5",
+        1. + 2. * p0,
     );
     let atoms = "superpose(Poisson(2.0),Dirac(0.5))";
     score(&format!("pushfwd(fn(2.0*_),{atoms}),1.0"), 1.);

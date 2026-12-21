@@ -4903,29 +4903,26 @@ impl SuperpositionReference {
         }
     }
 
-    fn on_lattice(&self) -> bool {
+    fn is_atomic(&self) -> bool {
         match self {
-            Self::Counting | Self::IntegralPoint => true,
-            Self::Atoms(xs) => xs.iter().all(|x| x.fract() == 0.),
-            Self::Product(parts) => parts.iter().all(|(_, r)| r.on_lattice()),
-            Self::VectorAtoms(points, base) => {
-                points.iter().all(|p| Self::Counting.charges_point(p))
-                    && base.as_deref().is_none_or(Self::on_lattice)
-            }
+            Self::Counting | Self::IntegralPoint | Self::Atoms(_) => true,
+            Self::Product(parts) => parts.iter().all(|(_, r)| r.is_atomic()),
+            Self::VectorAtoms(_, base) => base.as_deref().is_none_or(Self::is_atomic),
             _ => false,
         }
     }
 
     fn common(references: &[Self]) -> Option<Self> {
-        // Counting already charges each point of its lattice, regardless
-        // of how the point or the product was constructed.
-        if references.iter().any(Self::is_counting) && references.iter().all(Self::on_lattice) {
+        // Counting on the union of the sites gives each site unit mass.
+        // Each summand checks its own sites, which need not be integers
+        // after a change of variables.
+        if references.iter().any(Self::is_counting) && references.iter().all(Self::is_atomic) {
             return Some(Self::Counting);
         }
         if references.contains(&Self::IntegralPoint) {
             return references
                 .iter()
-                .all(Self::on_lattice)
+                .all(Self::is_atomic)
                 .then_some(Self::IntegralPoint);
         }
         if references.iter().any(|r| matches!(r, Self::Coordinates(_))) {
