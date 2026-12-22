@@ -31,6 +31,250 @@ pub(crate) enum SetLaw {
     ZeroSumNormals(NormalOnSet),
 }
 
+/// Unit mass is required of the whole law. A mixture's summands and a
+/// restriction before normalization need only be absolutely continuous.
+fn atomless(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
+    let node = resolve_ref_chain(m, node).0;
+    matches!(known_type(m, node), Some(Type::Measure { domain, mass: Mass::Normalized })
+        if matches!(*domain, Type::Scalar(ScalarType::Real)))
+        && continuous(m, node, check_mass)
+}
+
+/// An affine scale can collapse a continuous law to a point. Follow products
+/// and zero-preserving unary operations even before constant folding.
+fn nonzero(m: &Module, scale: NodeId) -> bool {
+    if let Some(x) = static_real(m, scale) {
+        return x.is_finite() && x != 0.0;
+    }
+    let resolved = resolve_ref_chain(m, scale).0;
+    match m.valueset_of(resolved) {
+        Some(ValueSet::PosReals | ValueSet::PosIntegers) => return true,
+        Some(ValueSet::Interval(lo, hi)) => return *lo > 0.0 || *hi < 0.0,
+        _ => {}
+    }
+    if promoted_input(m, scale) {
+        return false;
+    }
+    let Node::Call(call) = m.node(resolved) else {
+        return false;
+    };
+    match (call.head.builtin(), call.args.as_ref()) {
+        (Some(BuiltinId::Neg | BuiltinId::Abs), [arg]) => nonzero(m, *arg),
+        (Some(BuiltinId::Sqrt), [arg]) => {
+            static_real(m, *arg).map_or_else(|| nonzero(m, *arg), |x| x.is_finite() && x > 0.0)
+        }
+        (Some(BuiltinId::Mul | BuiltinId::Divide), [a, b]) => nonzero(m, *a) && nonzero(m, *b),
+        _ => false,
+    }
+}
+
+/// A normalized type alone does not establish that its divisor exists.
+/// Some(false) is a zero mass, admissible as a summand. None leaves the
+/// normalization unproved, so a mass query must not erase the constructor.
+fn finite_mass_positive(m: &mut Module, node: NodeId) -> Option<bool> {
+    let node = resolve_ref_chain(m, node).0;
+    if matches!(
+        known_type(m, node),
+        Some(Type::Measure {
+            mass: Mass::Normalized,
+            ..
+        })
+    ) {
+        return Some(true);
+    }
+    let Node::Call(call) = m.node(node) else {
+        return None;
+    };
+    match (call.head.builtin()?, call.args.as_ref()) {
+        (BuiltinId::Superpose, parts) => {
+            let parts = parts.to_vec();
+            let mut positive = false;
+            for part in parts {
+                positive |= finite_mass_positive(m, part)?;
+            }
+            Some(positive)
+        }
+        (op @ (BuiltinId::Weighted | BuiltinId::Logweighted), &[weight, base]) => {
+            let w = static_real(m, weight)?;
+            let positive = if op == BuiltinId::Logweighted {
+                if w == f64::INFINITY {
+                    return None;
+                }
+                w.is_finite()
+            } else {
+                if w < 0.0 || !w.is_finite() {
+                    return None;
+                }
+                w > 0.0
+            };
+            Some(finite_mass_positive(m, base)? && positive)
+        }
+        (BuiltinId::Truncate, &[base, cut]) => {
+            let base = resolve_ref_chain(m, base).0;
+            // Use the support of the interval integral. An arbitrary inferred
+            // value set can be wider than the region of positive density.
+            let bounds = if let Some([_, lo, hi]) = integral::stable_interval(m, node) {
+                let lo = static_real(m, lo)?;
+                let hi = static_real(m, hi)?;
+                match measure_domain_and_support(m, base).1 {
+                    ValueSet::Reals => (lo, hi),
+                    ValueSet::NonNegReals | ValueSet::PosReals => (lo.max(0.0), hi),
+                    _ => return None,
+                }
+            } else {
+                let uniform = graph::expect_call(m, base, BuiltinId::Dist(DistId::Uniform))?;
+                let set = named_or_positional(m, uniform, "support")?;
+                let support = Region::written_box(m, set)?;
+                let cut = Region::written_box(m, cut)?;
+                let ([(a, b)], [(lo, hi)]) = (support.as_slice(), cut.as_slice()) else {
+                    return None;
+                };
+                (lo.max(*a), hi.min(*b))
+            };
+            Some(bounds.0 < bounds.1)
+        }
+        _ => None,
+    }
+}
+
+fn continuous(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
+    let node = resolve_ref_chain(m, node).0;
+    if let Some(body) = crate::kernel::resolve_closed_reification(m, node)
+        .or_else(|| crate::kernel::reduce_kernel_application(m, node))
+    {
+        return continuous(m, body, check_mass);
+    }
+    let Node::Call(call) = m.node(node) else {
+        return false;
+    };
+    match (call.head.builtin(), call.args.as_ref()) {
+        (Some(BuiltinId::Superpose), parts) => {
+            let parts = parts.to_vec();
+            return !parts.is_empty()
+                && parts
+                    .into_iter()
+                    .all(|part| continuous(m, part, check_mass));
+        }
+        (Some(BuiltinId::Pushfwd), &[map, base]) => {
+            if !continuous(m, base, check_mass) {
+                return false;
+            }
+            let map = resolve_ref_chain(m, map).0;
+            if let Some(bij) = graph::expect_call(m, map, BuiltinId::Bijection) {
+                return bij.args.len() == 3;
+            }
+            let (domain, support) = measure_domain_and_support(m, resolve_ref_chain(m, base).0);
+            return matches!(
+                crate::invert::derive_bijection(
+                    m,
+                    map,
+                    &domain,
+                    &support,
+                    crate::invert::Carrier::Full
+                ),
+                Ok(Some(_))
+            );
+        }
+        (Some(BuiltinId::Locscale), &[base, shift, scale]) => {
+            return matches!(
+                known_type(m, shift),
+                Some(Type::Scalar(ScalarType::Integer | ScalarType::Real))
+            ) && static_real(m, shift).is_none_or(f64::is_finite)
+                && nonzero(m, scale)
+                && continuous(m, base, check_mass);
+        }
+        (Some(BuiltinId::Normalize), [inner]) => {
+            let inner = resolve_ref_chain(m, *inner).0;
+            match finite_mass_positive(m, inner) {
+                Some(false) => return false,
+                None if check_mass => return false,
+                _ => {}
+            }
+            return continuous(m, inner, check_mass);
+        }
+        (Some(BuiltinId::Weighted), [weight, ..])
+            if static_real(m, *weight).is_some_and(|w| w < 0.0 || !w.is_finite()) =>
+        {
+            return false;
+        }
+        _ => {}
+    }
+    if let Some(base) = reference_base(call) {
+        return continuous(m, base, check_mass);
+    }
+    // Substituting a kernel argument may have rebuilt the constructor.
+    if m.type_of(node).is_none()
+        && let Some(ty) = known_type(m, node)
+    {
+        m.set_type(node, ty);
+    }
+    if !is_atomless_scalar_leaf(m, node) {
+        return false;
+    }
+    // A mass query can remove the constructor entirely. Do not silently
+    // discard a known parameter-domain error along with it.
+    let Some((id, args)) = split_kernel_constructor(m, node) else {
+        return false;
+    };
+    if id == CatalogueId::Base(BuiltinId::Dist(DistId::Uniform)) {
+        let Some(support) = find_kwarg(m, &args, "support") else {
+            return false;
+        };
+        let support = resolve_ref_chain(m, support).0;
+        if m.const_ref(support) == Some(ConstRef::Builtin(BuiltinId::Unitinterval)) {
+            return true;
+        }
+        let Some(interval) = graph::expect_call(m, support, BuiltinId::Interval) else {
+            return false;
+        };
+        let [lo, hi] = *interval.args else {
+            return false;
+        };
+        if m.structural_eq(lo, hi) {
+            return false;
+        }
+        // Computed bounds are subject to Uniform's ordinary domain contract.
+        return match (static_real(m, lo), static_real(m, hi)) {
+            (Some(lo), Some(hi)) => lo.is_finite() && hi.is_finite() && lo < hi,
+            (lo, hi) => lo.or(hi).is_none_or(f64::is_finite),
+        };
+    }
+    let Some(names) = flatppl_infer::distribution_param_names_of(id) else {
+        return false;
+    };
+    let sets = flatppl_infer::distribution_param_sets_of(id).unwrap_or_default();
+    names.len() == args.len()
+        && names.iter().enumerate().all(|(i, name)| {
+            find_kwarg(m, &args, name).is_some_and(|arg| {
+                static_real(m, arg).is_none_or(|x| {
+                    x.is_finite() && sets.get(i).and_then(|set| set.contains(x)) != Some(false)
+                })
+            })
+        })
+}
+
+fn log_factorial(m: &mut Module, n: usize) -> NodeId {
+    let arg = m.alloc(Node::Lit(Scalar::Real(n as f64 + 1.0)));
+    graph::call(m, BuiltinId::Loggamma, &[arg])
+}
+
+/// The n! permutations partition the iid law up to its null tie set.
+pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId) -> Option<NodeId> {
+    let node = resolve_ref_chain(m, node).0;
+    let [base, set] = *graph::expect_call(m, node, BuiltinId::Truncate)?.args else {
+        return None;
+    };
+    let set = resolve_ref_chain(m, set).0;
+    let size = named_or_positional(m, graph::expect_call(m, set, BuiltinId::Ordered)?, "n")?;
+    let base = resolve_ref_chain(m, base).0;
+    let kernel = *graph::expect_call(m, base, BuiltinId::Iid)?.args.first()?;
+    let n = iid_static_size(m, base)?;
+    (n > 0
+        && flatppl_infer::fixed_int_value(m, size) == Some(n as i64)
+        && atomless(m, kernel, true))
+    .then(|| log_factorial(m, n))
+}
+
 pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, RefuseError> {
     let Some(call) = graph::expect_call(m, node, BuiltinId::Tilt) else {
         return Ok(None);
@@ -81,7 +325,9 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
     let inner = graph::expect_call(m, source, BuiltinId::Iid)
         .and_then(|c| c.args.first())
         .copied();
-    if let Some(inner) = inner {
+    if let Some(inner) = inner
+        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, false))
+    {
         if let Some((_, parameters)) = normal_ctor(m, inner)
             && let (Some(mu), Some(sigma)) = (
                 find_kwarg(m, &parameters, "mu"),
@@ -97,12 +343,7 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
             })));
         }
         let (inner, _) = resolve_ref_chain(m, inner);
-        if matches!(kind, NormalSet::Ordered)
-            && matches!(m.type_of(inner), Some(Type::Measure { domain, mass: Mass::Normalized })
-                if matches!(domain.as_ref(), Type::Scalar(ScalarType::Real)))
-            && superposition_reference(m, inner, &mut Vec::new())
-                == Some(SuperpositionReference::Lebesgue)
-        {
+        if matches!(kind, NormalSet::Ordered) {
             return Ok(Some(SetLaw::OrderedIid {
                 source,
                 kernel: inner,
@@ -165,8 +406,7 @@ pub(super) fn lower_density(
                 source, n, support, ..
             } => {
                 let density = lower_measure_density(m, source, point)?;
-                let n = m.alloc(Node::Lit(Scalar::Real(n as f64 + 1.0)));
-                let constant = graph::call(m, BuiltinId::Loggamma, &[n]);
+                let constant = log_factorial(m, n);
                 let density = graph::call(m, BuiltinId::Add, &[density, constant]);
                 let support = graph::call(m, BuiltinId::In, &[point, support]);
                 Ok(gate_density(m, support, density))
@@ -221,10 +461,7 @@ fn normal_density(m: &mut Module, normal: NormalOnSet, point: NodeId) -> NodeId 
     let sum = graph::call(m, BuiltinId::Sum, &[square]);
     let penalty = graph::call(m, BuiltinId::Mul, &[half, sum]);
     let (dimension, constant) = match normal.kind {
-        NormalSet::Ordered => {
-            let arg = m.alloc(Node::Lit(Scalar::Real(normal.n as f64 + 1.0)));
-            (normal.n, graph::call(m, BuiltinId::Loggamma, &[arg]))
-        }
+        NormalSet::Ordered => (normal.n, log_factorial(m, normal.n)),
         NormalSet::ZeroSum => {
             let constant = m.alloc(Node::Lit(Scalar::Real((normal.n as f64).ln() / 2.0)));
             (normal.n - 1, constant)

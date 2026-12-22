@@ -5897,10 +5897,12 @@ fn check_weights(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
 /// `Z = totalmass(M)` must be a **closed-form** deterministic expression — never
 /// the `totalmass` query op, which is OUT of FlatPDL (measures are not values).
 ///
-/// Two closed-form mass rules are available:
+/// Closed-form mass rules include:
 /// * If `M` is already a probability measure (`Type::Measure { mass:
 ///   Mass::Normalized, .. }`) then `Z = 1`, `logZ = 0`, so `normalize(M)` is
 ///   the identity on the density — it lowers to just `logdensityof(M, v)`.
+/// * If `M` is an atomless iid law truncated to the matching ordered set,
+///   exchangeability gives `Z = 1/n!`.
 /// * If `M` is `truncate(base, interval(lo, hi))` with `base` a **normalized
 ///   univariate continuous** probability measure (a primitive constructor such as
 ///   `Normal`, `domain = Scalar(Real)`), `Z = CDF(hi) - CDF(lo)` via the
@@ -6054,6 +6056,12 @@ fn lower_normalize(
         return lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms);
     }
 
+    if let Some(correction) = tilt::ordered_log_factorial(m, m_inner) {
+        let density =
+            lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
+        return Ok(graph::call(m, BuiltinId::Add, &[density, correction]));
+    }
+
     // Closed-form Z for a truncated univariate measure: Z = CDF(hi) − CDF(lo),
     // via the builtin_touniform (CDF) transport (§06 "Density of composed
     // measures"). Extract the truncate/interval shape and its endpoints BEFORE any
@@ -6063,8 +6071,7 @@ fn lower_normalize(
     // `non_interval_truncation_set` distinguishes "this IS a `truncate(base, set)`
     // node, but `set` is not a literal `interval(lo, hi)` call" (e.g. a named set
     // like `posreals`/`nonnegreals`) from "the outer node is not a `truncate` at
-    // all" — the former gets its OWN refuse message below (closed-form Z is only
-    // implemented for a literal interval bound), rather than falling through to
+    // all" — the former gets its own refusal, rather than falling through to
     // the generic unnormalized-measure message, which would misleadingly imply
     // the base itself is the problem.
     let mut non_interval_truncation_set = false;
@@ -6113,8 +6120,8 @@ fn lower_normalize(
         return Err(RefuseError {
             node,
             construct: "normalize".to_string(),
-            reason: "normalize(truncate): closed-form Z is only implemented for an \
-                     `interval(lo, hi)` truncation set; a named/other set is not yet supported"
+            reason: "normalize(truncate): no closed-form Z for this restriction; expected \
+                     an `interval(lo, hi)` or a matching `ordered(n)` for a continuous iid law"
                 .to_string(),
         });
     }
@@ -10777,6 +10784,7 @@ fn closed_form_polynomial_interval_mass(m: &mut Module, node: NodeId) -> Option<
 ///
 /// * a statically `%normalized` measure — `Λ = 1`, since §06 `normalize` defines
 ///   `Z = totalmass(M)` and returns `M / Z`;
+/// * `truncate(iid(D, n), ordered(n))` for atomless scalar probabilities — `Λ = 1/n!`;
 /// * `superpose(M₁, …, Mₖ)` — `Λ = Σ Λᵢ` (§06 "measure addition");
 /// * `weighted(w, M)` with a variate-INDEPENDENT `w` — `Λ = w · totalmass(M)`,
 ///   from §06 `weighted`'s $\mathrm{d}\nu = \text{weight}\cdot\mathrm{d}M$. A
@@ -10796,6 +10804,11 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
     let (node, _) = resolve_ref(m, measure);
 
     if let Some(log_mass) = flatppl_model_analysis::posterior::conjugate_log_evidence(m, node) {
+        return Some(graph::call(m, BuiltinId::Exp, &[log_mass]));
+    }
+
+    if let Some(correction) = tilt::ordered_log_factorial(m, node) {
+        let log_mass = graph::call(m, BuiltinId::Neg, &[correction]);
         return Some(graph::call(m, BuiltinId::Exp, &[log_mass]));
     }
 
