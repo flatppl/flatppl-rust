@@ -1,9 +1,9 @@
 //! Optional reading styles for the viewer and document exporters.
 //! Transform the mathematical tree only. Navigation and dependencies use the
 //! original bindings, even when a group has a shorter name on the page.
-use crate::ast::{BinOp, Math, Op, Rel};
+use crate::ast::{BinOp, Ident, Math, Op, Rel};
 use crate::lower::Kind;
-use crate::names::{Atom, display_name};
+use crate::names::{DisplayName, compact_name, display_name};
 use crate::notation::{NotationEntry, NoteSegment};
 use crate::render::{IndexRange, Rendering};
 use flatppl_core::{Module, Type};
@@ -54,21 +54,22 @@ fn key(s: &str) -> String {
     crate::tex::expr(&Math::ident(s, None))
 }
 
-fn short_name(name: &str) -> Option<String> {
-    let tail = name.rsplit('.').next()?;
-    if !matches!(display_name(tail).head, Atom::Word(_)) {
-        return Some(tail.to_string());
-    }
-    let mut parts = tail
-        .split('_')
-        .filter_map(|s| s.chars().next())
-        .filter(char::is_ascii_alphabetic);
-    let mut short = parts.next()?.to_string();
-    for letter in parts {
-        short.push('_');
-        short.push(letter);
-    }
-    Some(short)
+fn symbol(display: &DisplayName, name: &str, target: &str) -> Math {
+    Math::Ident(Ident {
+        name: name.to_string(),
+        display: display.clone(),
+        target: Some(target.to_string()),
+        indices: Vec::new(),
+    })
+}
+
+// The display names of `extra` join the subscript list.
+fn suffixed(display: &DisplayName, extra: &str) -> DisplayName {
+    let mut out = display.clone();
+    let more = compact_name(extra);
+    out.subs.push(more.head);
+    out.subs.extend(more.subs);
+    out
 }
 
 fn field(parts: &[Math]) -> Option<String> {
@@ -79,6 +80,31 @@ fn field(parts: &[Math]) -> Option<String> {
         return Some(format!("{}.{}", t.target.as_ref()?, c.name));
     }
     None
+}
+
+// `exposure = …` in a record or table, `exposure ∈ …` in a product: the left
+// side labels a field. A bound variable there is reserved where it is bound.
+fn labelled(item: &Math) -> Option<&Math> {
+    match item {
+        Math::Relation {
+            lhs,
+            rel: Rel::Eq | Rel::In,
+            rhs,
+        } if matches!(&**lhs, Math::Ident(id) if id.target.is_none() && id.indices.is_empty()) => {
+            Some(rhs)
+        }
+        _ => None,
+    }
+}
+
+fn unlabelled_children(m: &Math) -> Vec<&Math> {
+    let mut children = m.children();
+    if matches!(m, Math::Fenced { .. } | Math::Apply { .. }) {
+        for child in &mut children {
+            *child = labelled(child).unwrap_or(child);
+        }
+    }
+    children
 }
 
 // Plain field labels do not bind symbols. Free indices, sums, lambda
@@ -107,24 +133,38 @@ fn reserve(m: &Math, used: &mut HashSet<String>, indices: &mut HashMap<String, V
         }
         _ => {}
     }
-    for child in m.children() {
+    for child in unlabelled_children(m) {
         reserve(child, used, indices);
     }
 }
 
-// A short name must be free both on its own and with the indices the
-// equations attach to it. Otherwise a scalar x_i could become column x at i.
-fn claim(symbol: &str, indices: &[Math], used: &mut HashSet<String>) -> bool {
-    let mut forms = vec![key(symbol)];
+// A name must be free both on its own and with the indices the equations
+// attach to it. Otherwise a scalar x_i could become column x at i.
+fn claim(display: &DisplayName, indices: &[Math], used: &mut HashSet<String>) -> bool {
+    let term = symbol(display, "", "");
+    let mut forms = vec![crate::tex::expr(&term)];
     for i in indices {
-        let term = Math::subscript(Math::ident(symbol, None), i.clone());
-        forms.push(crate::tex::expr(&term));
+        forms.push(crate::tex::expr(&Math::subscript(term.clone(), i.clone())));
     }
     if forms.iter().any(|form| used.contains(form)) {
         return false;
     }
     used.extend(forms);
     true
+}
+
+// Every symbol in `m` as it prints, with the same symbol in source names.
+fn symbols(m: &Math, out: &mut Vec<(String, String, Math)>) {
+    if let Math::Ident(id) = m
+        && !matches!(id.target.as_deref(), Some(t) if t.starts_with('@'))
+    {
+        let mut source = m.clone();
+        source.for_each_ident_mut(&mut |id| id.display = DisplayName::word(&id.name));
+        out.push((crate::tex::expr(m), crate::tex::expr(&source), m.clone()));
+    }
+    for child in unlabelled_children(m) {
+        symbols(child, out);
+    }
 }
 
 // Substitution can turn 2x into a pair of numbers, which need a visible dot.
@@ -142,16 +182,13 @@ fn separate_factors(m: &mut Math) {
     }
 }
 
-fn abbreviate(m: &mut Math, names: &HashMap<String, String>, groups: &BTreeMap<String, Math>) {
+fn abbreviate(m: &mut Math, names: &HashMap<String, DisplayName>, groups: &BTreeMap<String, Math>) {
     if let Math::Row(parts) = m
         && let Some(path) = field(parts)
-        && let Some(symbol) = names.get(&path)
+        && let Some(display) = names.get(&path)
     {
-        let Math::Ident(mut alias) = Math::ident(symbol, path.split('.').next()) else {
-            unreachable!()
-        };
-        alias.name = path;
-        *m = Math::Ident(alias);
+        let table = path.split('.').next().unwrap_or(&path);
+        *m = symbol(display, &path, table);
         return;
     }
     for child in m.children_mut() {
@@ -159,7 +196,7 @@ fn abbreviate(m: &mut Math, names: &HashMap<String, String>, groups: &BTreeMap<S
     }
     match m {
         Math::Ident(id) if let Some(name) = id.target.as_ref().and_then(|n| names.get(n)) => {
-            id.display = display_name(name)
+            id.display = name.clone()
         }
         Math::Sub(base, index) if matches!(**base, Math::Ident(_)) => {
             *m = Math::subscript(*base.clone(), *index.clone());
@@ -253,6 +290,48 @@ impl Presentation {
         self.rows.get(name).copied().unwrap_or(self.mode)
     }
 
+    // Renaming an index can still make two symbols meet: x[t.group] beside
+    // x_group. Give a name back until every symbol has one meaning.
+    fn separate(&self, r: &Rendering, names: &mut HashMap<String, DisplayName>) {
+        loop {
+            let mut all = Vec::new();
+            for b in &r.bindings {
+                if self.for_row(&b.name) == Mode::Compact {
+                    for side in [&b.statement.lhs, &b.statement.rhs] {
+                        let mut side = side.clone();
+                        abbreviate(&mut side, names, &BTreeMap::new());
+                        symbols(&side, &mut all);
+                    }
+                }
+            }
+            let mut seen: HashMap<&str, (&str, &Math)> = HashMap::new();
+            let mut clash = None;
+            for (shown, source, m) in &all {
+                let (first, other) = *seen.entry(shown).or_insert((source, m));
+                if first == source {
+                    continue;
+                }
+                let mut involved = Vec::new();
+                for m in [m, other] {
+                    m.clone().for_each_ident_mut(&mut |id| {
+                        if names.contains_key(&id.name) {
+                            involved.push(id.name.clone());
+                        }
+                    });
+                }
+                involved.sort_by_key(|n| self.aliases.contains_key(n));
+                clash = involved.into_iter().next();
+                if clash.is_some() {
+                    break;
+                }
+            }
+            match clash {
+                Some(name) => names.remove(&name),
+                None => return,
+            };
+        }
+    }
+
     pub fn apply(&self, module: &Module, r: &mut Rendering) {
         let mut used = HashSet::from([key("pi")]);
         let mut columns = HashMap::new();
@@ -260,6 +339,7 @@ impl Presentation {
         let mut literals = HashSet::new();
         let mut originals = HashSet::new();
         let mut candidates = Vec::new();
+        let mut fields = Vec::new();
         for (_, b) in module.bindings() {
             let name = module.resolve(b.name);
             used.insert(key(name));
@@ -271,119 +351,14 @@ impl Presentation {
             if let Some(n) = module.type_of(b.rhs).and_then(crate::lower::range_size) {
                 sizes.insert(name, n);
             }
-            if let Some(Type::Table {
-                columns: fields, ..
-            }) = module.type_of(b.rhs)
-            {
-                for (col, _) in fields {
+            if let Some(Type::Table { columns: cols, .. }) = module.type_of(b.rhs) {
+                for (col, _) in cols {
                     let path = format!("{name}.{}", module.resolve(*col));
-                    candidates.push(path.clone());
+                    fields.push(path.clone());
                     columns.insert(path, name);
                 }
             }
         }
-        let mut parameters = BTreeMap::new();
-        let mut indices = HashMap::new();
-        for b in &r.bindings {
-            let s = &b.statement;
-            reserve(&s.lhs, &mut used, &mut indices);
-            reserve(&s.rhs, &mut used, &mut indices);
-            if matches!(b.kind, Kind::Callable | Kind::Likelihood)
-                && let Math::Apply { args, .. } = &s.lhs
-                && let Some(k) = signature(args)
-            {
-                parameters.insert(k, args.clone());
-            }
-            for name in &b.names {
-                originals.insert(name.clone());
-                if matches!(display_name(name).head, Atom::Word(_))
-                    && !columns.values().any(|t| *t == name)
-                    && !matches!(b.kind, Kind::Callable | Kind::Module)
-                    && (name.contains('_') || name.len() > 6)
-                {
-                    candidates.push(name.clone());
-                }
-            }
-        }
-        let mut legend = Vec::new();
-        let mut names = HashMap::new();
-        for name in self.aliases.keys().cloned().chain(candidates) {
-            if names.contains_key(&name)
-                || !columns.contains_key(&name) && !originals.contains(&name)
-            {
-                continue;
-            }
-            let Some(alias) = self
-                .aliases
-                .get(&name)
-                .cloned()
-                .or_else(|| short_name(&name))
-            else {
-                continue;
-            };
-            if alias.is_empty()
-                || alias.len() > 64
-                || !alias.starts_with(|c: char| c.is_ascii_alphabetic())
-                || !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                continue;
-            }
-            if key(&alias) == key(&name) || display_name(&alias).wrap.is_some() {
-                continue;
-            }
-            let mut symbol = alias.clone();
-            let mut i = 1;
-            let subs = indices.get(&name).map_or(&[][..], Vec::as_slice);
-            while !claim(&symbol, subs, &mut used) {
-                symbol = if i == 1 && alias.len() == 1 && name.contains('.') {
-                    let field = name.rsplit('.').next().unwrap();
-                    field
-                        .chars()
-                        .nth(1)
-                        .filter(char::is_ascii_alphabetic)
-                        .map_or_else(
-                            || format!("{alias}_v1"),
-                            |letter| format!("{alias}_{letter}"),
-                        )
-                } else {
-                    format!("{alias}_v{i}")
-                };
-                i += 1;
-            }
-            let target = columns.get(&name).copied().unwrap_or(&name);
-            let form = Math::ident(&symbol, Some(target));
-            legend.push(note(&format!("alias:{name}"), form, &name));
-            names.insert(name, symbol);
-        }
-        let mut groups = BTreeMap::new();
-        let mut n = 0;
-        for (k, mut args) in parameters {
-            let symbol = loop {
-                let s = match n {
-                    0 => "theta".into(),
-                    1 => "phi".into(),
-                    2 => "psi".into(),
-                    _ => format!("theta_p{n}"),
-                };
-                n += 1;
-                if used.insert(key(&s)) {
-                    break s;
-                }
-            };
-            for a in &mut args {
-                abbreviate(a, &names, &groups);
-            }
-            let form = Math::ident(&symbol, Some(&k));
-            legend.push(note(
-                &k,
-                Math::relation(form.clone(), Rel::Eq, Math::paren(args)),
-                "Parameters",
-            ));
-            if !self.unpack.contains(&k) {
-                groups.insert(k, form);
-            }
-        }
-        let mut compact = false;
         for b in &mut r.bindings {
             let s = &mut b.statement;
             if let Math::Ident(id) = &s.lhs
@@ -415,9 +390,130 @@ impl Presentation {
         // Follow source references before expanding definitions or folding
         // parameter lists. Otherwise a sum inlined here could bind the
         // selected index and a gather could lose its upstream equations.
+        // Names come later still: a followed rate_{2} must not meet rate_2.
         if let Some(obs) = &self.follow {
             obs.apply(module, r);
         }
+        let mut parameters = BTreeMap::new();
+        let mut indices = HashMap::new();
+        for b in &r.bindings {
+            let s = &b.statement;
+            reserve(&s.lhs, &mut used, &mut indices);
+            reserve(&s.rhs, &mut used, &mut indices);
+            if matches!(b.kind, Kind::Callable | Kind::Likelihood)
+                && let Math::Apply { args, .. } = &s.lhs
+                && let Some(k) = signature(args)
+            {
+                parameters.insert(k, args.clone());
+            }
+            for name in &b.names {
+                originals.insert(name.clone());
+                if !matches!(b.kind, Kind::Callable | Kind::Module)
+                    && compact_name(name) != display_name(name)
+                {
+                    candidates.push(name.clone());
+                }
+            }
+        }
+        candidates.append(&mut fields);
+        let shared = |name: &str| {
+            let field = |path: &str| path.rsplit('.').next().map(str::to_string);
+            columns.keys().filter(|c| field(c) == field(name)).count() > 1
+        };
+        let mut order = Vec::new();
+        let mut names = HashMap::new();
+        for name in self.aliases.keys().cloned().chain(candidates) {
+            if names.contains_key(&name)
+                || !columns.contains_key(&name) && !originals.contains(&name)
+            {
+                continue;
+            }
+            let alias = self.aliases.get(&name);
+            let wanted = match alias {
+                Some(alias) => {
+                    if !alias.starts_with(|c: char| c.is_ascii_alphabetic())
+                        || alias.len() > 64
+                        || !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        continue;
+                    }
+                    let display = compact_name(alias);
+                    if display == display_name(&name) || display.wrap.is_some() {
+                        continue;
+                    }
+                    display
+                }
+                None => compact_name(name.rsplit('.').next().unwrap_or(&name)),
+            };
+            let subs = indices.get(&name).map_or(&[][..], Vec::as_slice);
+            // A column whose name another table shares carries its table, and
+            // so does a column that meets another symbol. Then a suggested
+            // symbol adds a counter, and any other name stays as written.
+            let table = columns.get(&name);
+            let mut shown = None;
+            if alias.is_some() || table.is_none() || !shared(&name) {
+                shown = claim(&wanted, subs, &mut used).then(|| wanted.clone());
+            }
+            if shown.is_none()
+                && let Some(table) = table
+            {
+                let longer = suffixed(&wanted, table);
+                shown = claim(&longer, subs, &mut used).then_some(longer);
+            }
+            if shown.is_none() && alias.is_some() {
+                shown = (1..)
+                    .map(|i| suffixed(&wanted, &format!("v{i}")))
+                    .find(|d| claim(d, subs, &mut used));
+            }
+            if let Some(display) = shown {
+                order.push(name.clone());
+                names.insert(name, display);
+            }
+        }
+        self.separate(r, &mut names);
+        let mut legend = Vec::new();
+        for name in order {
+            let Some(display) = names.get(&name) else {
+                continue;
+            };
+            // A split name says what the source says. An alias does not, and
+            // a column has lost its table.
+            let table = columns.get(&name).copied();
+            if table.is_none() && *display == compact_name(&name) {
+                continue;
+            }
+            let form = symbol(display, &name, table.unwrap_or(&name));
+            legend.push(note(&format!("alias:{name}"), form, &name));
+        }
+        let mut groups = BTreeMap::new();
+        let mut n = 0;
+        for (k, mut args) in parameters {
+            let symbol = loop {
+                let s = match n {
+                    0 => "theta".into(),
+                    1 => "phi".into(),
+                    2 => "psi".into(),
+                    _ => format!("theta_p{n}"),
+                };
+                n += 1;
+                if used.insert(key(&s)) {
+                    break s;
+                }
+            };
+            for a in &mut args {
+                abbreviate(a, &names, &groups);
+            }
+            let form = Math::ident(&symbol, Some(&k));
+            legend.push(note(
+                &k,
+                Math::relation(form.clone(), Rel::Eq, Math::paren(args)),
+                "Parameters",
+            ));
+            if !self.unpack.contains(&k) {
+                groups.insert(k, form);
+            }
+        }
+        let mut compact = false;
         let mut defs = HashMap::new();
         if r.bindings
             .iter()
