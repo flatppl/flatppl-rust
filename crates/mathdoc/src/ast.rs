@@ -6,7 +6,7 @@
 //! of the tree ([`Math::prec`] + the slot rules in [`Math::needs_parens`]) so
 //! every printer brackets identically.
 
-use crate::names::{DisplayName, display_name};
+use crate::names::{DisplayName, Wrap, display_name};
 
 /// An identifier leaf: the source name, its rendering, and the binding it
 /// refers to (for the viewer's `data-flatppl-ref` back-reference).
@@ -572,7 +572,6 @@ impl Math {
             Math::Unary { .. } => 5,
             // A big operator swallows everything to its right.
             Math::BigOp { .. } => 3,
-            Math::Cases(_) => 9,
             _ => 9,
         }
     }
@@ -615,14 +614,38 @@ impl Math {
             Math::BigOp { .. } => child.prec() <= 3,
             // A second superscript must not look like an exponent tower.
             Math::Sup(..) | Math::SubSup(..)
-                if slot == Slot::Base && matches!(child, Math::Sup(..) | Math::SubSup(..)) =>
+                if slot == Slot::Base && child.ends_in_superscript() =>
             {
                 true
             }
             // The base of a script needs brackets unless it reads as one unit
             // (`x_i^2`, `f(x)^2`, `2^3`; but `(−2)^3`, `(2x)^3`, `(a + b)_2`).
             Math::Sub(..) | Math::Sup(..) | Math::SubSup(..) if slot == Slot::Base => {
-                child.prec() < 9
+                child.prec() < 9 || child.script_would_bind_to_a_part()
+            }
+            _ => false,
+        }
+    }
+
+    fn ends_in_superscript(&self) -> bool {
+        match self {
+            Math::Sup(..) | Math::SubSup(..) => true,
+            Math::Family { range, .. } => range.is_some(),
+            Math::Ident(id) => id.display.wrap == Some(Wrap::Squared),
+            _ => false,
+        }
+    }
+
+    /// Forms that need no brackets as an operand, but where a script would
+    /// attach to the last part only: `a/b`, open-ended cases, `1 · 10^{-5}`,
+    /// `log σ` and `log p(x)`.
+    fn script_would_bind_to_a_part(&self) -> bool {
+        match self {
+            Math::Frac(..) | Math::Cases(_) => true,
+            Math::Ident(id) => id.display.wrap == Some(Wrap::Log),
+            Math::Row(items) => {
+                items.contains(&Math::Op(Op::Cdot))
+                    || matches!(items.as_slice(), [Math::Text(_), Math::Apply { .. }])
             }
             _ => false,
         }

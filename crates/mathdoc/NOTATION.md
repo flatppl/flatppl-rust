@@ -215,6 +215,10 @@ TeX and Typst agree. Signed numeric coefficients read first too
 products. No constants or powers are evaluated, and no factors cancel:
 `Normal(0, sigma * 3)` remains 𝒩(0, (3σ)²), and `x * (1 / x)` remains x/x.
 The source graph and its numeric evaluation are unchanged.
+The base of a power or an index is bracketed when the script would otherwise
+read as part of it: `(a / b) ^ 2` → (a/b)², `log_s ^ 2` → (log s)²,
+`Normal(0, 1e-5)` → 𝒩(0, (1·10⁻⁵)²). A name, a call, a root or a fenced
+expression takes the script directly.
 Negative right-hand factors keep parentheses, including nested coefficients:
 `a * (b * -3)` reads as a(−3b), not a − 3b.
 
