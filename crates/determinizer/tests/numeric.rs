@@ -1,16 +1,6 @@
-// Structural conformance gate for the determiniser.
-//
-// This file holds STRUCTURAL determinizer tests only: they check that a
-// handful of rosetta models (single Gaussian, product of Gaussians, iid,
-// joint, likelihoodof) determinize into a FlatPDL-conformant module with the
-// expected number of `builtin_logdensityof` calls and no residual
-// measure-layer ops (`lawof`, `draw`, `iid`, `joint`, `likelihoodof`,
-// `logdensityof`). Each test also sanity-checks a closed-form oracle value in
-// pure Rust — no external engine is involved.
-//
-// Numeric value verification (scoring the emitted FlatPDL surface syntax
-// through the flatppl-js engine and comparing to a frozen oracle) lives in
-// `flatppl-testsuite`, not here: `flatppl-rust` is not a density engine.
+// Structural conformance and numeric checks on emitted FlatPDL.
+// The fresh-draw test evaluates the two emitted Gaussian terms directly.
+// The other tests check the shape of the result and their oracles separately.
 
 use std::f64::consts::PI;
 
@@ -1371,4 +1361,58 @@ fn bivariate_normal_logpdf(y: [f64; 2], mu: [f64; 2], cov: [[f64; 2]; 2]) -> f64
 fn logsumexp2(a: f64, b: f64) -> f64 {
     let hi = a.max(b);
     hi + ((a - hi).exp() + (b - hi).exp()).ln()
+}
+
+#[test]
+fn fresh_draws_from_reified_laws_are_independent_of_the_original_latent() {
+    use common::{call_arg, pir_binding, pir_head};
+
+    fn normal_term(term: &str) -> f64 {
+        assert_eq!(pir_head(term), "builtin_logdensityof");
+        let arg = |i| call_arg(term, "builtin_logdensityof", i);
+        assert_eq!(arg(0), "Normal");
+        let params = arg(1);
+        let parameter = |i, name| {
+            let field = call_arg(&params, "record", i);
+            assert_eq!(call_arg(&field, "%field", 0), name);
+            call_arg(&field, "%field", 1).parse::<f64>().unwrap()
+        };
+        gaussian_logpdf(
+            arg(2).parse().unwrap(),
+            parameter(0, "mu"),
+            parameter(1, "sigma"),
+        )
+    }
+
+    for (mu, prior_sd, noise_sd, t, x) in [
+        (0.0_f64, 1.0_f64, 1.0_f64, 0.0_f64, 0.0_f64),
+        (0.0, 1.0, 1.0, 1.0, 0.0),
+        (2.0, 3.0, 4.0, 0.5, 1.5),
+    ] {
+        let marginal_sd = prior_sd.hypot(noise_sd);
+        for (draw, mean, sd) in [
+            ("x ~ lawof(z)", mu, marginal_sd),
+            ("Lz = lawof(z)\nx ~ Lz", mu, marginal_sd),
+            ("x = z", t, noise_sd),
+        ] {
+            let src = format!(
+                "m ~ Normal({mu:?}, {prior_sd:?})\n\
+                 z ~ Normal(m, {noise_sd:?})\n\
+                 {draw}\n\
+                 P = lawof((m = m, x = x))\n\
+                 lp = logdensityof(P, (m = {t:?}, x = {x:?}))"
+            );
+            let out = determinize(&parse_infer(&src)).unwrap();
+            flatppl_determinizer::is_flatpdl(&out).unwrap();
+            let lp = pir_binding(&flatppl_flatpir::write(&out), "lp");
+            assert_eq!(pir_head(&call_arg(&lp, "%bind", 1)), "add");
+            let score =
+                normal_term(&call_arg(&lp, "add", 0)) + normal_term(&call_arg(&lp, "add", 1));
+            let expected = gaussian_logpdf(t, mu, prior_sd) + gaussian_logpdf(x, mean, sd);
+            assert!(
+                (score - expected).abs() <= 4.0 * f64::EPSILON * expected.abs(),
+                "{src}\n{lp}\n{score} != {expected}"
+            );
+        }
+    }
 }

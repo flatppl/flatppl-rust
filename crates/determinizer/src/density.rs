@@ -2531,8 +2531,13 @@ fn substitute_siblings(m: &mut Module, root: NodeId, subs: &[(Symbol, NodeId)]) 
             )
         })
         .collect();
-    let rebuilt =
-        crate::kernel::substitute_admitted(m, root, &bound, crate::kernel::Substitute::All, false);
+    let rebuilt = crate::kernel::substitute_admitted(
+        m,
+        root,
+        &bound,
+        crate::kernel::Substitute::Siblings,
+        false,
+    );
     carry_types(m, root, rebuilt, subs);
     rebuilt
 }

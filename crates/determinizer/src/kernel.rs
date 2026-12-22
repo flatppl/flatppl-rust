@@ -368,21 +368,23 @@ pub(crate) fn substitute_admitted(
     let map: Vec<(Symbol, NodeId)> = bound
         .iter()
         .filter(|(target, _)| match mode {
-            Substitute::All | Substitute::DeclaredDraws => true,
+            Substitute::All | Substitute::Siblings | Substitute::DeclaredDraws => true,
             Substitute::LocalOnly => target.ns == RefNs::Local,
         })
         .map(|(target, value)| (target.name, *value))
         .collect();
     match mode {
-        Substitute::All | Substitute::DeclaredDraws => substitute_dependencies(
-            m,
-            body,
-            0,
-            absorbed,
-            mode,
-            &mut vec![map],
-            &mut HashMap::new(),
-        ),
+        Substitute::All | Substitute::Siblings | Substitute::DeclaredDraws => {
+            substitute_dependencies(
+                m,
+                body,
+                0,
+                absorbed,
+                mode,
+                &mut vec![map],
+                &mut HashMap::new(),
+            )
+        }
         Substitute::LocalOnly => substitute_refs(m, body, &map),
     }
 }
@@ -438,6 +440,9 @@ fn substitute_dependencies(
         let absorbed = absorbed
             || matches!(m.node(root), Node::Call(c)
             if matches!(c.head, CallHead::Builtin(BuiltinId::Lawof | BuiltinId::Kernelof)));
+        if absorbed && mode == Substitute::Siblings {
+            return root;
+        }
         let children = m.node(root).children();
         // Only a nested reification can shadow the boundary. Ordinary calls
         // keep the same scope even when it contains hundreds of parameters.
@@ -571,6 +576,9 @@ pub(crate) enum Substitute {
     /// `canon::inline`, the sampler, and the change-of-variables sites, none of which
     /// emit a density to finish over.
     All,
+    /// Substitute the realized values of sibling draws only up to the law that
+    /// absorbs them. Explicit kernel application arguments remain in scope.
+    Siblings,
     /// Restore a sample's declared draws, preserving values from explicit `rand`
     /// queries. Those values belong to their own state, not the law being restored.
     DeclaredDraws,
