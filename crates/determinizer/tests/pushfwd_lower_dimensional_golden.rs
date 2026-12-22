@@ -1199,7 +1199,13 @@ fn emitted_densities_match_coordinate_volumes_and_point_masses() {
         "superpose(weighted(exp(0.5)-exp(0.5),Beta(0.5,0.5)),U),0.0",
         1.,
     );
-    for w in ["exp(-inf)", "0.0*exp(0.5)", "exp(0.5)*0.0"] {
+    for w in [
+        "log(1.0)",
+        "log(2.0)-log(2.0)",
+        "exp(-inf)",
+        "0.0*exp(0.5)",
+        "exp(0.5)*0.0",
+    ] {
         let empty = format!("weighted({w},Beta(0.5,0.5))");
         score(&format!("superpose({empty},U),0.0"), 1.);
         score(&format!("normalize(superpose({empty},U)),0.0"), 1.);

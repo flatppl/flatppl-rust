@@ -133,9 +133,16 @@ fn scalar_limit(
         _ => None,
     };
     match (c.head.builtin(), c.args.as_ref()) {
-        (Some(BuiltinId::Log), [x]) if number(x) == Some(0.) => {
-            Some(Scalar::Real(f64::NEG_INFINITY))
-        }
+        (Some(BuiltinId::Log), [x]) => match number(x)? {
+            0. => Some(Scalar::Real(f64::NEG_INFINITY)),
+            1. => Some(Scalar::Real(0.)),
+            v => {
+                if v.is_finite() && v > 0. {
+                    finite.insert(id);
+                }
+                None
+            }
+        },
         (Some(BuiltinId::Sub), [x, y]) if finite.contains(x) && m.structural_eq(*x, *y) => {
             Some(Scalar::Real(0.))
         }
