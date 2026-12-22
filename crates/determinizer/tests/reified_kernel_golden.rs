@@ -102,3 +102,107 @@ lp = logdensityof(dist, 0.3)";
     let pir = flatppl_flatpir::write(&determinize(&parse_infer(src)).expect("must lower"));
     assert!(pir.contains("builtin_logdensityof"), "got:\n{pir}");
 }
+
+fn lowered(src: &str) -> String {
+    let out = determinize(&parse_infer(src)).unwrap_or_else(|e| panic!("{src}\n{e:?}"));
+    flatppl_syntax::print(&out)
+}
+
+#[test]
+fn countable_kernel_outputs_are_points_at_the_input() {
+    for (model, value, input, location, other) in [
+        ("z ~ Poisson(3.0)", "z", "2", "2", "4"),
+        ("z ~ Poisson(3.0)", "z + 1", "2", "2 + 1", "4"),
+        ("z ~ Poisson(3.0)\nx ~ lawof(2 * z)", "x", "2", "2 * 2", "5"),
+        (
+            "z ~ Bernoulli(0.25)\nx ~ lawof(z)",
+            "x",
+            "true",
+            "true",
+            "false",
+        ),
+        (
+            "z ~ iid(Poisson(3.0), 2)\nx ~ lawof(z)",
+            "x",
+            "[1, 2]",
+            "[1, 2]",
+            "[2, 1]",
+        ),
+    ] {
+        for point in [location, other] {
+            let actual = format!(
+                "{model}\nK = kernelof({value}, z = z)\nlp = logdensityof(K({input}), {point})"
+            );
+            let expected = format!("lp = logdensityof(Dirac({location}), {point})");
+            assert_eq!(lowered(&actual), lowered(&expected), "{actual}");
+        }
+    }
+    for set in ["integers", "nonnegintegers", "posintegers"] {
+        for law in ["lawof(z)", "Dirac(z)"] {
+            let src = format!(
+                "z = elementof({set})\nK = functionof({law}, z = z)\nlp = logdensityof(K(2), 2)"
+            );
+            let expected = format!("z = elementof({set})\nlp = logdensityof(Dirac(2), 2)");
+            assert_eq!(lowered(&src), lowered(&expected), "{src}");
+        }
+    }
+}
+
+#[test]
+fn conditional_record_and_likelihood_omit_the_input_prior() {
+    let model = "z ~ Poisson(3.0)\nx ~ lawof(z)\ny ~ Normal(1.0 * z, 1.0)";
+    let record = lowered(&format!(
+        "{model}\nK = kernelof(record(z = z, y = y), z = z)\n\
+         lp = logdensityof(K(2), record(z = 2, y = 0.5))"
+    ));
+    assert!(
+        record.contains("Dirac") && record.contains("Normal"),
+        "{record}"
+    );
+    assert!(!record.contains("Poisson"), "{record}");
+    let query = format!(
+        "{model}\nL = likelihoodof(kernelof(x, z = z), 2)\nlp = logdensityof(L, record(z = 3))"
+    );
+    assert_eq!(lowered(&query), lowered("lp = logdensityof(Dirac(3), 2)"));
+}
+
+#[test]
+fn a_real_point_family_has_no_kernel_density_even_after_a_prior_query() {
+    let model = "m ~ Normal(0.0, 1.0)\nz ~ Normal(m, 1.0)\nx ~ lawof(z)";
+    for query in [
+        "K = kernelof(z, z = z)\nlp = logdensityof(K(0.5), 0.5)",
+        "K = kernelof(x, x = x)\nlp = logdensityof(K(0.5), 0.5)",
+        "K = kernelof(x + 1.0, z = z)\nlp = logdensityof(K(0.5), 1.5)",
+        "L = likelihoodof(kernelof(x, z = z), 0.5)\n\
+         P = bayesupdate(L, lawof(record(z = z)))\nlp = logdensityof(P, record(z = 0.5))",
+        "v ~ iid(Normal(0.0, 1.0), 2)\nK = kernelof(v, v = v)\n\
+         lp = logdensityof(K([0.5, 0.6]), [0.5, 0.6])",
+    ] {
+        let err = determinize(&parse_infer(&format!("{model}\n{query}"))).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("uncountably"),
+            "{query}\n{err:?}"
+        );
+    }
+}
+
+#[test]
+fn conditional_sampling_keeps_only_the_remaining_draws() {
+    let model = "m ~ Normal(0.0, 1.0)\nz ~ Normal(m, 1.0)\nx ~ lawof(z)\ny ~ Normal(x, 1.0)";
+    for (kernel, expected) in [
+        ("kernelof(x, x = x)", "Dirac(0.5)"),
+        ("kernelof(z, z = z)", "Dirac(0.5)"),
+        ("kernelof(x + 1.0, z = z)", "Dirac(0.5 + 1.0)"),
+        ("kernelof(x, m = m)", "Normal(0.5, 1.0)"),
+        ("kernelof(y, z = z)", "Normal(0.5, 1.0)"),
+    ] {
+        let draw = format!("{model}\nK = {kernel}\nd = rand(K(0.5), rnginit(0))");
+        let direct = format!("d = rand({expected}, rnginit(0))");
+        assert_eq!(lowered(&draw), lowered(&direct), "{kernel}");
+    }
+    let score = format!("{model}\nK = kernelof(y, z = z)\nlp = logdensityof(K(0.5), 0.7)");
+    assert_eq!(
+        lowered(&score),
+        lowered("lp = logdensityof(Normal(0.5, 1.0), 0.7)")
+    );
+}

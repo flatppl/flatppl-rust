@@ -398,7 +398,9 @@ pub(crate) fn lower_closed_measure_sample(
                 .ok_or_else(|| refuse(resolved, m, "lawof expects 1 arg"))?;
             // A boundary can fix the entire variate. Its law then returns the
             // supplied point without consuming any random bits.
-            if !matches!(m.phase_of(inner), Some(Phase::Stochastic)) {
+            if !matches!(m.phase_of(inner), Some(Phase::Stochastic))
+                && graph::draw_argument(m, resolve_ref(m, inner).0).is_none()
+            {
                 if is_derived_value_field(m, inner) && transitive_draw_bindings(m, inner).is_empty()
                 {
                     return Ok((inner, rng));
@@ -526,6 +528,16 @@ fn lower_normalized_weight_sample(
     }
     if let Some(sample) = lower_normalized_superpose_sample(m, measure, rng) {
         return sample;
+    }
+    if let Some(normalized) = graph::expect_call(m, measure, BuiltinId::Normalize)
+        && let [inner] = *normalized.args
+        && let Some(law) = crate::density::tilt::ordered_restriction(
+            m,
+            inner,
+            crate::density::tilt::Use::Restriction,
+        )
+    {
+        return lower_set_sample(m, law, rng, sample_name);
     }
     let (base, valid) = normalized_sample_base(m, measure)?;
     let (value, next) = if sample_name.is_some() {
@@ -1070,20 +1082,43 @@ fn lower_tilt_sample(
     if let Some(law) = crate::density::exponential_tilt::recognize(m, measure) {
         return sample_exponential_tilt(m, law, rng, sample_name);
     }
-    use crate::density::tilt::{SetLaw, elementwise, normal_parameters, on_set, project_sum};
-
-    let law = on_set(m, measure)?.ok_or_else(|| {
+    let law = crate::density::tilt::on_set(m, measure)?.ok_or_else(|| {
         refuse(
             measure,
             m,
             "tilt sampling requires a supported closed law on Lebesgue(ordered(n)) or Lebesgue(zerosum(n))",
         )
     })?;
+    lower_set_sample(m, law, rng, sample_name)
+}
+
+fn lower_set_sample(
+    m: &mut Module,
+    law: crate::density::tilt::SetLaw,
+    rng: NodeId,
+    sample_name: Option<Symbol>,
+) -> Result<(NodeId, NodeId), RefuseError> {
+    use crate::density::tilt::{SetLaw, elementwise, normal_parameters, project_sum};
     match law {
         SetLaw::IidNormal(normal) => Ok(lower_iid_normal_on_set(m, normal, rng, sample_name)),
-        SetLaw::OrderedIid { source, kernel, .. } => {
+        SetLaw::OrderedIid {
+            source,
+            kernel,
+            n,
+            valid,
+            ..
+        } => {
             let (value, rng_out) = lower_iid_sample(m, kernel, source, rng, sample_name)?;
-            Ok((graph::call(m, BuiltinId::SortVector, &[value]), rng_out))
+            let sorted = graph::call(m, BuiltinId::SortVector, &[value]);
+            let sample = if let Some(valid) = valid {
+                let nan = m.alloc(Node::Lit(Scalar::Real(f64::NAN)));
+                let size = m.alloc(Node::Lit(Scalar::Int(n as i64)));
+                let invalid = graph::call(m, BuiltinId::Fill, &[nan, size]);
+                graph::call(m, BuiltinId::Ifelse, &[valid, sorted, invalid])
+            } else {
+                sorted
+            };
+            Ok((sample, rng_out))
         }
         SetLaw::ZeroSumNormals(normal) => {
             let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));

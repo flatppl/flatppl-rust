@@ -6149,6 +6149,20 @@ fn emit_sample_dirac_has_expected_structure() {
     assert!(is_delimiter_balanced(&out));
 }
 
+#[test]
+fn repeated_point_draws_keep_the_event_axes_and_key() {
+    for (point, ty) in [("t", "tensor<3xf32>"), ("[t, -t]", "tensor<3x2xf32>")] {
+        let d = determinize_src(&format!(
+            "rng = elementof(rngstates)\nt = elementof(reals)\n\
+             c, next = rand(iid(Dirac({point}), 3), rng)\ninputs = (rng,t)\noutputs = (c,next)"
+        ));
+        let out = emit_sample(&d);
+        assert!(out.contains(&format!("-> ({ty}, tensor<2xui64>)")), "{out}");
+        assert!(!out.contains("rng_bit_generator"), "{out}");
+        assert!(out.contains(", %key :"), "{out}");
+    }
+}
+
 /// Freeze the exact emitted text: any drift (op count, ordering, key-threading)
 /// must be a deliberate, reviewed change to this golden file.
 #[test]

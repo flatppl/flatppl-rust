@@ -91,6 +91,11 @@ fn supplied_variate_samples_as_a_fixed_point() {
 fn ordered_draws_use_the_proven_scale_of_the_element_law() {
     for (prelude, scale, inputs) in [
         ("p = elementof(posreals)", "p + 1.0", "(rng, p)"),
+        ("p = elementof(interval(0.5, 2.0))", "p", "(rng, p)"),
+        ("p = elementof(interval(-2.0,-0.5))", "p", "(rng, p)"),
+        ("p = elementof(posreals)", "p^2", "(rng, p)"),
+        ("p = elementof(posreals)", "log1p(p)", "(rng, p)"),
+        ("p = elementof(reals)", "softmax([p, 0.0])[1]", "(rng, p)"),
         ("a = [0.5, 1.0]", "sum(a)", "rng"),
         ("p = elementof(reals)", "softplus(p)", "(rng, p)"),
     ] {
@@ -101,6 +106,19 @@ fn ordered_draws_use_the_proven_scale_of_the_element_law() {
         );
         let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
         assert_eq!(ir.matches("\"stablehlo.sort\"").count(), 1);
+    }
+    for scale in ["exp(log(a))", "exp(-1.0/a)", "softplus(log(a))"] {
+        let source = format!(
+            "a = elementof(nonnegreals)\nrng = elementof(rngstates)\n\
+            d = iid(locscale(Normal(0.0,1.0),0.0,{scale}),3)\n\
+            c, r = rand(normalize(truncate(d, ordered(3))), rng)\n\
+            inputs = (rng,a)\noutputs = (c,r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert!(
+            ir.contains("stablehlo.sort") && ir.contains("stablehlo.select"),
+            "{ir}"
+        );
     }
     let source = "th ~ Exponential(1.0)\n\
         c ~ tilt(iid(locscale(Normal(0.0, 1.0), 0.0, th + 0.1), 3), Lebesgue(ordered(3)))\n\

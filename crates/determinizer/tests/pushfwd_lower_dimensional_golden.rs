@@ -2140,6 +2140,14 @@ s=densityof(K(2),{x})"
     }
 
     for zero in [
+        "maximum([0.0, -1.0])",
+        "minimum([0.0, 1.0])",
+        "round(0.5)",
+        "std([1.0, 1.0])",
+        "l2norm([0.0, 0.0])",
+        "prod([0.0, 2.0])",
+        "mean([1.0, -1.0])",
+        "(log(2.0) + 1.0) - (log(2.0) + 1.0)",
         "log(cos(0.0))",
         "tan(0.0)",
         "tanh(0.0)",
@@ -2155,12 +2163,105 @@ s=densityof(K(2),{x})"
         );
     }
     add(
+        "a=2.0\nb=log(a)\nc=log(a)\ns=densityof(superpose(weighted(b-c,Beta(0.5,0.5)),Uniform(unitinterval)),0.0)".into(),
+        1.,
+    );
+    // The beta density diverges at zero. Every strictly positive weight
+    // preserves this pole, even below the smallest floating-point number.
+    for (weight, log_mass) in [
+        ("1.0e-200 * 1.0e-200", 2. * 1.0e-200_f64.ln()),
+        ("prod([1.0e-200, 1.0e-200])", 2. * 1.0e-200_f64.ln()),
+        ("abs2(-1.0e-200)", 2. * 1.0e-200_f64.ln()),
+        ("1.0e-200 / 1.0e200", 2. * 1.0e-200_f64.ln()),
+        ("1.0e-200 ^ 2", 2. * 1.0e-200_f64.ln()),
+        ("exp(-1000.0)", -1000.),
+        ("softplus(-1000.0)", -1000.),
+        ("sum([1.0e16, 1.0, -1.0e16])", 0.),
+        ("sum([1.0, 1.0e-30, -1.0])", 1.0e-30_f64.ln()),
+    ] {
+        add(
+            format!(
+                "w={weight}\ns=densityof(superpose(weighted(w,Beta(0.5,0.5)),Uniform(unitinterval)),0.0)"
+            ),
+            f64::INFINITY,
+        );
+        add(
+            format!("s=logdensityof(weighted({weight},Uniform(unitinterval)),0.5)"),
+            log_mass,
+        );
+        add(
+            format!("s=densityof(normalize(weighted({weight},Uniform(unitinterval))),0.5)"),
+            1.,
+        );
+    }
+    assert!(
+        refusal("lp=densityof(weighted(log(0.0)-log(0.0),Uniform(unitinterval)),0.5)")
+            .contains("weight cannot be NaN")
+    );
+    for invalid in [
+        "exp(1000.0) - exp(1000.0)",
+        "prod([0.0, inf])",
+        "sum([inf, -inf])",
+        "log(exp(-1000.0)) - log(exp(-1000.0))",
+    ] {
+        add(
+            format!(
+                "s=densityof(superpose(weighted({invalid},Beta(0.5,0.5)),Uniform(unitinterval)),0.0)"
+            ),
+            f64::NAN,
+        );
+    }
+    add("a=-1.0 / sin(-0.0)\ns=ifelse(a > 0.0, 1.0, 0.0)".into(), 1.);
+    add("s=1.0 / log1p(-0.0)".into(), f64::NEG_INFINITY);
+    add("s=atan2(sin(-0.0), -1.0)".into(), -PI);
+    add("s=atan2(0.0 * -2.0, -1.0)".into(), -PI);
+    add(
         "f(t) = logdensityof(Normal.(exp.(t .* t), 1.0), 0.5)\ns = f(1.0)".into(),
         phi(0.5 - 1_f64.exp()).ln(),
     );
     add("pp=elementof(posreals)\nK=functionof(normalize(truncate(iid(locscale(Normal(0.0,1.0),0.0,pp+1.0),3),ordered(3))),pp=pp)\ns=logdensityof(K(0.5),[0.1,0.2,0.3])".into(),
         6_f64.ln() + [0.1,0.2,0.3].into_iter().map(|x| (phi(x/1.5)/1.5).ln()).sum::<f64>());
     add("g(mu) = logdensityof(tilt(iid(locscale(Normal(0.0,1.0),mu,1.5),3),Lebesgue(ordered(3))), [0.1,0.2,0.3])\ns=g(inf)".into(), f64::NAN);
+
+    add(
+        "f(t,x) = logdensityof(Normal.(t,1.0),x)\ns = f(1.0,0.5)".into(),
+        phi(0.5).ln(),
+    );
+    add(
+        "f(t) = logdensityof(broadcast((m, s) -> Normal(m, s), t, 1.0), 0.5)\ns = f(1.0)".into(),
+        phi(0.5).ln(),
+    );
+    // The application fixes the length of U .* t. One draw needs no
+    // ordering correction, while three ordered draws gain log(3!).
+    let product = "iid(Normal(sum(U .* t),1.0),lengthof(U .* t))";
+    for (arg, obs, iid, ordered) in [
+        ("[1.0]", "[0.7]", phi(0.).ln(), phi(0.).ln()),
+        (
+            "[1.0,2.0,3.0]",
+            "[4.2,4.3,4.4]",
+            3. * phi(0.).ln() - 0.025,
+            3. * phi(0.).ln() - 0.025 + 6_f64.ln(),
+        ),
+    ] {
+        for (law, expected) in [
+            (product.to_string(), iid),
+            (
+                format!("tilt({product},Lebesgue(ordered(lengthof(U .* t))))"),
+                ordered,
+            ),
+        ] {
+            add(
+                format!("U=[0.7]\nf(t)=logdensityof({law},{obs})\ns=f({arg})"),
+                expected,
+            );
+            add(
+                format!(
+                    "U=[0.7]\nt=elementof(anything)\nK=functionof({law},t=t)\ns=logdensityof(K({arg}),{obs})"
+                ),
+                expected,
+            );
+        }
+    }
 
     // The second scale fixes the width, even before t has a concrete type.
     for (argument, call, sigma) in [
@@ -2232,6 +2333,8 @@ const { makeMatCtx } = require('./test/_materialise-helpers.ts');
         let value: f64 = text.parse().unwrap();
         if want.is_nan() {
             assert!(value.is_nan(), "{src}\n{value}");
+        } else if want.is_infinite() {
+            assert_eq!(value, *want, "{src}");
         } else {
             assert!((value - want).abs() < 2e-12, "{src}\n{value} vs {want}");
         }

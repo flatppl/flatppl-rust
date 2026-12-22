@@ -14,7 +14,9 @@ pub(crate) enum NormalSet {
 
 #[derive(Clone, Copy)]
 enum Check {
-    Shift(NodeId),
+    Finite(NodeId),
+    Positive(NodeId),
+    Increasing(NodeId, NodeId),
     Scale(NodeId),
 }
 
@@ -31,96 +33,99 @@ pub(crate) enum SetLaw {
     OrderedIid {
         source: NodeId,
         kernel: NodeId,
+        valid: Option<NodeId>,
         n: usize,
         support: NodeId,
     },
     ZeroSumNormals(NormalOnSet),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Use {
+    Tilt,
+    Restriction,
+    Mass,
+}
+
 /// Unit mass is required of the whole law. A mixture's summands and a
 /// restriction before normalization need only be absolutely continuous.
-fn atomless(
-    m: &mut Module,
-    node: NodeId,
-    check_mass: bool,
-    guards: Option<&mut Vec<Check>>,
-) -> bool {
+fn atomless(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check>) -> bool {
     let node = resolve_ref_chain(m, node).0;
     matches!(known_type(m, node), Some(Type::Measure { domain, mass: Mass::Normalized })
         if matches!(*domain, Type::Scalar(ScalarType::Real)))
-        && continuous(m, node, check_mass, guards)
+        && continuous(m, node, purpose, guards)
 }
 
-/// A sum of nonnegative terms is strictly positive if at least one is.
-/// Track the strict endpoint separately because a closed bound at zero
-/// cannot justify sorting draws.
-fn positive(m: &Module, x: NodeId, strict: bool) -> bool {
-    if let Some(value) = static_real(m, x) {
-        return value.is_finite() && if strict { value > 0. } else { value >= 0. };
+// A parameter check may use a numerical bound without substituting a rounded
+// transcendental value in the score or in an equality proof.
+fn parameter(m: &mut Module, id: NodeId) -> Option<f64> {
+    use BuiltinId as B;
+    if let Some(x) = folded_real(m, id) {
+        return Some(x);
     }
-    let node = resolve_ref_chain(m, x).0;
-    if let Some(set) = m.valueset_of(x).or_else(|| m.valueset_of(node)) {
-        match set {
-            ValueSet::PosReals | ValueSet::PosIntegers => return true,
-            ValueSet::NonNegReals | ValueSet::NonNegIntegers | ValueSet::UnitInterval
-                if !strict =>
-            {
-                return true;
-            }
-            ValueSet::Interval(lo, _) if !promoted_input(m, x) => {
-                return if strict { *lo > 0. } else { *lo >= 0. };
-            }
-            _ => {}
-        }
+    if promoted_input(m, id) {
+        return None;
     }
-    if promoted_input(m, x) {
-        return false;
+    let id = crate::canon::inline_expression(m, id);
+    let id = resolve_ref_chain(m, id).0;
+    if let Some(x) = folded_real(m, id) {
+        return Some(x);
     }
-    let Node::Call(call) = m.node(node) else {
-        return false;
+    let Node::Call(call) = m.node(id) else {
+        return None;
     };
-    match (call.head.builtin(), call.args.as_ref()) {
-        (Some(BuiltinId::Add), [a, b]) => {
-            positive(m, *a, false)
-                && positive(m, *b, false)
-                && (!strict || positive(m, *a, true) || positive(m, *b, true))
-        }
-        (Some(BuiltinId::Softplus | BuiltinId::Exp | BuiltinId::Cosh), [a]) => {
-            static_real(m, *a).is_none_or(f64::is_finite)
-        }
-        (Some(BuiltinId::Abs | BuiltinId::Abs2), [a]) => !strict || nonzero(m, *a),
-        (Some(BuiltinId::Max), [a, b]) => positive(m, *a, strict) || positive(m, *b, strict),
-        (Some(BuiltinId::Min), [a, b]) => positive(m, *a, strict) && positive(m, *b, strict),
-        _ => false,
+    let [x] = *call.args else { return None };
+    let op = call.head.builtin()?;
+    if matches!(op, B::Sum | B::Mean) {
+        let v = graph::expect_call(m, resolve_ref_chain(m, x).0, B::Vector)?
+            .args
+            .clone();
+        // A non-finite entry invalidates either reduction. Finite reductions
+        // are checked by the exact folder or at the point of use.
+        return v
+            .iter()
+            .filter_map(|&n| folded_real(m, n))
+            .find(|x| !x.is_finite());
     }
+    let apply: fn(f64) -> f64 = match op {
+        B::Neg => |v| -v,
+        B::Abs => f64::abs,
+        B::Exp => f64::exp,
+        B::Log => f64::ln,
+        B::Cos => f64::cos,
+        B::Sin => f64::sin,
+        B::Tan => f64::tan,
+        B::Sqrt => f64::sqrt,
+        _ => return None,
+    };
+    Some(apply(parameter(m, x)?))
 }
 
-/// An affine scale can collapse a continuous law to a point.
-fn nonzero(m: &Module, scale: NodeId) -> bool {
-    if let Some(x) = static_real(m, scale) {
-        return x.is_finite() && x != 0.0;
+fn valid_parameters(m: &mut Module, checks: Vec<Check>) -> Option<NodeId> {
+    use BuiltinId as B;
+    let mut valid = None;
+    for check in checks {
+        let term = match check {
+            Check::Finite(x) => graph::call(m, B::Isfinite, &[x]),
+            Check::Increasing(lo, hi) => graph::call(m, B::Gt, &[hi, lo]),
+            Check::Scale(x) | Check::Positive(x) => {
+                let finite = graph::call(m, B::Isfinite, &[x]);
+                let domain = if matches!(check, Check::Scale(_)) {
+                    let zero = graph::call(m, B::Iszero, &[x]);
+                    graph::call(m, B::Lnot, &[zero])
+                } else {
+                    let zero = m.alloc(Node::Lit(Scalar::Real(0.)));
+                    graph::call(m, B::Gt, &[x, zero])
+                };
+                graph::call(m, B::Land, &[finite, domain])
+            }
+        };
+        valid = Some(match valid {
+            None => term,
+            Some(previous) => graph::call(m, B::Land, &[previous, term]),
+        });
     }
-    let resolved = resolve_ref_chain(m, scale).0;
-    if positive(m, scale, true) {
-        return true;
-    }
-    if promoted_input(m, scale) {
-        return false;
-    }
-    if matches!(m.valueset_of(resolved),Some(ValueSet::Interval(_, hi)) if *hi < 0.) {
-        return true;
-    }
-    let Node::Call(call) = m.node(resolved) else {
-        return false;
-    };
-    match (call.head.builtin(), call.args.as_ref()) {
-        (Some(BuiltinId::Neg | BuiltinId::Abs), [arg]) => nonzero(m, *arg),
-        (Some(BuiltinId::Sqrt), [arg]) => {
-            static_real(m, *arg).map_or_else(|| nonzero(m, *arg), |x| x.is_finite() && x > 0.0)
-        }
-        (Some(BuiltinId::Mul | BuiltinId::Divide), [a, b]) => nonzero(m, *a) && nonzero(m, *b),
-        _ => false,
-    }
+    valid
 }
 
 /// A normalized type alone does not establish that its divisor exists.
@@ -192,17 +197,12 @@ fn finite_mass_positive(m: &mut Module, node: NodeId) -> Option<bool> {
     }
 }
 
-fn continuous(
-    m: &mut Module,
-    node: NodeId,
-    check_mass: bool,
-    mut guards: Option<&mut Vec<Check>>,
-) -> bool {
+fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check>) -> bool {
     let node = resolve_ref_chain(m, node).0;
     if let Some(body) = crate::kernel::resolve_closed_reification(m, node)
         .or_else(|| crate::kernel::reduce_kernel_application(m, node))
     {
-        return continuous(m, body, check_mass, guards);
+        return continuous(m, body, purpose, guards);
     }
     let Node::Call(call) = m.node(node) else {
         return false;
@@ -213,10 +213,10 @@ fn continuous(
             return !parts.is_empty()
                 && parts
                     .into_iter()
-                    .all(|part| continuous(m, part, check_mass, guards.as_deref_mut()));
+                    .all(|part| continuous(m, part, purpose, guards));
         }
         (Some(BuiltinId::Pushfwd), &[map, base]) => {
-            if !continuous(m, base, check_mass, guards) {
+            if !continuous(m, base, purpose, guards) {
                 return false;
             }
             let map = resolve_ref_chain(m, map).0;
@@ -246,37 +246,54 @@ fn continuous(
             ) {
                 return false;
             }
-            if let Some(x) = folded_real(m, shift) {
+            if let Some(x) = parameter(m, shift) {
                 if !x.is_finite() {
                     return false;
                 }
-            } else if let Some(checks) = &mut guards {
-                checks.push(Check::Shift(shift));
+            } else {
+                guards.push(Check::Finite(shift));
             }
-            // Only a score can defer the invertibility check to the point
-            // of evaluation. Never sort draws or fold a mass on that basis.
-            match folded_real(m, scale) {
+            // The scale can depend on a caller or an earlier draw. Check its
+            // actual value at use, including the result of a composed map.
+            match parameter(m, scale) {
+                // The permutation probability is independent of scale. A
+                // positive scale may underflow before we can draw or score it.
+                Some(0.)
+                    if purpose == Use::Mass
+                        && matches!(
+                            crate::canon::folded_weight(m, scale),
+                            Some(crate::canon::FoldedWeight::Log(_))
+                        ) => {}
                 Some(x) if x == 0.0 || !x.is_finite() => return false,
                 None => {
-                    if let Some(checks) = &mut guards {
-                        // Positive sets still admit infinity (§03).
-                        checks.push(Check::Scale(scale));
-                    } else if !nonzero(m, scale) {
-                        return false;
+                    let source = resolve_ref_chain(m, scale).0;
+                    if purpose != Use::Tilt
+                        && matches!(
+                            builtin_op(m, source),
+                            Some(BuiltinId::Elementof | BuiltinId::External)
+                        )
+                    {
+                        // A free scale ranging over zero admits an atom.
+                        match m.valueset_of(source).or_else(|| m.valueset_of(scale)) {
+                            Some(ValueSet::PosReals | ValueSet::PosIntegers) => (),
+                            Some(ValueSet::Interval(lo, hi)) if *lo > 0. || *hi < 0. => (),
+                            _ => return false,
+                        }
                     }
+                    guards.push(Check::Scale(scale));
                 }
                 _ => {}
             }
-            return continuous(m, base, check_mass, guards);
+            return continuous(m, base, purpose, guards);
         }
         (Some(BuiltinId::Normalize), [inner]) => {
             let inner = resolve_ref_chain(m, *inner).0;
             match finite_mass_positive(m, inner) {
                 Some(false) => return false,
-                None if check_mass => return false,
+                None if purpose != Use::Tilt => return false,
                 _ => {}
             }
-            return continuous(m, inner, check_mass, guards);
+            return continuous(m, inner, purpose, guards);
         }
         (Some(BuiltinId::Weighted), [weight, ..])
             if static_real(m, *weight).is_some_and(|w| w < 0.0 || !w.is_finite()) =>
@@ -286,7 +303,7 @@ fn continuous(
         _ => {}
     }
     if let Some(base) = reference_base(call) {
-        return continuous(m, base, check_mass, guards);
+        return continuous(m, base, purpose, guards);
     }
     // Substituting a kernel argument may have rebuilt the constructor.
     if m.type_of(node).is_none()
@@ -320,9 +337,36 @@ fn continuous(
             return false;
         }
         // Computed bounds are subject to Uniform's ordinary domain contract.
-        return match (folded_real(m, lo), folded_real(m, hi)) {
+        return match (parameter(m, lo), parameter(m, hi)) {
             (Some(lo), Some(hi)) => lo.is_finite() && hi.is_finite() && lo < hi,
-            (lo, hi) => lo.or(hi).is_none_or(f64::is_finite),
+            (lower, upper) => {
+                let bounds = |arg, value: Option<f64>| match value {
+                    Some(x) => Some((x, x)),
+                    None => match m
+                        .valueset_of(resolve_ref_chain(m, arg).0)
+                        .or_else(|| m.valueset_of(arg))
+                    {
+                        Some(ValueSet::Interval(a, b)) => Some((*a, *b)),
+                        _ => None,
+                    },
+                };
+                if let (Some((a, b)), Some((c, d))) = (bounds(lo, lower), bounds(hi, upper)) {
+                    if a >= d {
+                        return false;
+                    }
+                    if a.is_finite() && d.is_finite() && b < c {
+                        return true;
+                    }
+                }
+                if purpose != Use::Tilt {
+                    guards.extend([
+                        Check::Finite(lo),
+                        Check::Finite(hi),
+                        Check::Increasing(lo, hi),
+                    ]);
+                }
+                lower.or(upper).is_none_or(f64::is_finite)
+            }
         };
     }
     let Some(names) = flatppl_infer::distribution_param_names_of(id) else {
@@ -332,9 +376,21 @@ fn continuous(
     names.len() == args.len()
         && names.iter().enumerate().all(|(i, name)| {
             find_kwarg(m, &args, name).is_some_and(|arg| {
-                folded_real(m, arg).is_none_or(|x| {
-                    x.is_finite() && sets.get(i).and_then(|set| set.contains(x)) != Some(false)
-                })
+                if let Some(x) = parameter(m, arg) {
+                    return x.is_finite()
+                        && sets.get(i).and_then(|set| set.contains(x)) != Some(false);
+                }
+                // A draw integrated out by lawof is not a free parameter.
+                // Reintroducing it here would change the scope of the law.
+                if purpose != Use::Tilt && !measure_reaches_draw(m, arg, &[]) {
+                    // A closed form for the mass erases the density evaluation
+                    // that would otherwise check these scalar parameters.
+                    guards.push(match sets.get(i) {
+                        Some(flatppl_infer::ParamSet::PosReals) => Check::Positive(arg),
+                        _ => Check::Finite(arg),
+                    });
+                }
+                true
             })
         })
 }
@@ -345,7 +401,7 @@ fn log_factorial(m: &mut Module, n: usize) -> NodeId {
 }
 
 /// The n! permutations partition the iid law up to its null tie set.
-pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId) -> Option<NodeId> {
+pub(crate) fn ordered_restriction(m: &mut Module, node: NodeId, purpose: Use) -> Option<SetLaw> {
     let node = resolve_ref_chain(m, node).0;
     let [base, set] = *graph::expect_call(m, node, BuiltinId::Truncate)?.args else {
         return None;
@@ -355,21 +411,35 @@ pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId) -> Option<Node
     let base = resolve_ref_chain(m, base).0;
     let kernel = *graph::expect_call(m, base, BuiltinId::Iid)?.args.first()?;
     let n = iid_static_size(m, base)?;
-    (n > 0
-        && flatppl_infer::fixed_int_value(m, size) == Some(n as i64)
-        && atomless(m, kernel, true, None))
-    .then(|| log_factorial(m, n))
+    let mut checks = Vec::new();
+    if n == 0
+        || flatppl_infer::fixed_int_value(m, size) != Some(n as i64)
+        || !atomless(m, kernel, purpose, &mut checks)
+    {
+        return None;
+    }
+    Some(SetLaw::OrderedIid {
+        source: base,
+        kernel: resolve_ref_chain(m, kernel).0,
+        n,
+        support: set,
+        valid: valid_parameters(m, checks),
+    })
+}
+
+pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId, purpose: Use) -> Option<NodeId> {
+    let SetLaw::OrderedIid { n, valid, .. } = ordered_restriction(m, node, purpose)? else {
+        return None;
+    };
+    let correction = log_factorial(m, n);
+    Some(match valid {
+        Some(valid) => exponential_tilt::guard(m, correction, valid),
+        None => correction,
+    })
 }
 
 pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, RefuseError> {
-    recognize_set(m, node, None)
-}
-
-fn recognize_set(
-    m: &mut Module,
-    node: NodeId,
-    guards: Option<&mut Vec<Check>>,
-) -> Result<Option<SetLaw>, RefuseError> {
+    let mut guards = Vec::new();
     let Some(call) = graph::expect_call(m, node, BuiltinId::Tilt) else {
         return Ok(None);
     };
@@ -420,7 +490,7 @@ fn recognize_set(
         .and_then(|c| c.args.first())
         .copied();
     if let Some(inner) = inner
-        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, false, guards))
+        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, Use::Tilt, &mut guards))
     {
         if let Some((_, parameters)) = normal_ctor(m, inner)
             && let (Some(mu), Some(sigma)) = (
@@ -441,6 +511,7 @@ fn recognize_set(
             return Ok(Some(SetLaw::OrderedIid {
                 source,
                 kernel: inner,
+                valid: valid_parameters(m, guards),
                 n,
                 support,
             }));
@@ -498,32 +569,26 @@ pub(super) fn lower_density(
     if let Some(law) = exponential_tilt::recognize(m, node) {
         return exponential_tilt::density(m, law, point);
     }
-    let mut checks = Vec::new();
-    if let Some(law) = recognize_set(m, node, Some(&mut checks))? {
+    if let Some(law) = on_set(m, node)? {
         return match law {
             SetLaw::IidNormal(normal) => Ok(normal_density(m, normal, point)),
             SetLaw::ZeroSumNormals(normal) => Ok(zerosum_density(m, normal, point)),
             SetLaw::OrderedIid {
-                source, n, support, ..
+                source,
+                n,
+                support,
+                valid,
+                ..
             } => {
                 let density = lower_measure_density(m, source, point)?;
                 let constant = log_factorial(m, n);
                 let density = graph::call(m, BuiltinId::Add, &[density, constant]);
                 let support = graph::call(m, BuiltinId::In, &[point, support]);
-                let mut score = gate_density(m, support, density);
-                for check in checks {
-                    let valid = match check {
-                        Check::Shift(mu) => graph::call(m, BuiltinId::Isfinite, &[mu]),
-                        Check::Scale(scale) => {
-                            let finite = graph::call(m, BuiltinId::Isfinite, &[scale]);
-                            let zero = graph::call(m, BuiltinId::Iszero, &[scale]);
-                            let nonzero = graph::call(m, BuiltinId::Lnot, &[zero]);
-                            graph::call(m, BuiltinId::Land, &[finite, nonzero])
-                        }
-                    };
-                    score = exponential_tilt::guard(m, score, valid);
-                }
-                Ok(score)
+                let score = gate_density(m, support, density);
+                Ok(match valid {
+                    Some(valid) => exponential_tilt::guard(m, score, valid),
+                    None => score,
+                })
             }
         };
     }

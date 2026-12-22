@@ -6,7 +6,7 @@
 //! Explicit boundaries are ordered; inferred boundaries are keyword-only. Call
 //! binding selects the argument shape before simultaneous, scoped substitution.
 
-use flatppl_core::BuiltinId;
+use flatppl_core::{BuiltinId, graph};
 use std::collections::HashMap;
 
 use crate::density::{draw_argument, resolve_ref, resolve_ref_chain};
@@ -367,25 +367,20 @@ pub(crate) fn substitute_admitted(
 ) -> NodeId {
     let map: Vec<(Symbol, NodeId)> = bound
         .iter()
-        .filter(|(target, _)| match mode {
-            Substitute::All | Substitute::Siblings | Substitute::DeclaredDraws => true,
-            Substitute::LocalOnly => target.ns == RefNs::Local,
-        })
+        .filter(|(target, _)| mode != Substitute::LocalOnly || target.ns == RefNs::Local)
         .map(|(target, value)| (target.name, *value))
         .collect();
     match mode {
-        Substitute::All | Substitute::Siblings | Substitute::DeclaredDraws => {
-            substitute_dependencies(
-                m,
-                body,
-                0,
-                absorbed,
-                mode,
-                &mut vec![map],
-                &mut HashMap::new(),
-            )
-        }
         Substitute::LocalOnly => substitute_refs(m, body, &map),
+        _ => substitute_dependencies(
+            m,
+            body,
+            0,
+            absorbed,
+            mode,
+            &mut vec![map],
+            &mut HashMap::new(),
+        ),
     }
 }
 
@@ -417,7 +412,11 @@ fn substitute_dependencies(
         if matches!(ns, RefNs::SelfMod | RefNs::Local)
             && let Some((_, value)) = scopes[scope].iter().find(|(target, _)| *target == name)
         {
-            *value
+            if mode == Substitute::Condition {
+                root
+            } else {
+                *value
+            }
         } else if ns == RefNs::SelfMod
             && let Some(binding) = m.binding_by_name(name)
         {
@@ -467,7 +466,15 @@ fn substitute_dependencies(
                 substitute_dependencies(m, child, child_scope, absorbed, mode, scopes, memo)
             })
             .collect();
-        if changed == children {
+        if mode == Substitute::Condition
+            && draw_argument(m, root).is_some()
+            && let Some(value) = law_value(m, changed[0])
+            && fixed_value(m, value)
+        {
+            // The input has cut every draw feeding this inner law. Drawing
+            // from it returns the value itself, including in a parameter.
+            value
+        } else if changed == children {
             root
         } else {
             let changed = crate::driver::rebuild_with_children(m, root, &changed);
@@ -582,6 +589,9 @@ pub(crate) enum Substitute {
     /// Restore a sample's declared draws, preserving values from explicit `rand`
     /// queries. Those values belong to their own state, not the law being restored.
     DeclaredDraws,
+    /// Trace up to each boundary, keeping its symbolic reference intact while
+    /// reducing inner draws whose laws the boundary has made deterministic.
+    Condition,
     /// `%local` placeholder targets ONLY, leaving every same-module target to the
     /// caller's own finish.
     ///
@@ -633,13 +643,6 @@ pub(crate) fn reduce_kernel_application_bound(
     }
     let absorbed = resolve_kernel(m, callee).is_some();
 
-    let resolved = declared_body(m, kernel.body);
-    let mut body = match draw_argument(m, resolved) {
-        _ if mode == Substitute::All && !absorbed => kernel.body,
-        Some(law) => resolve_ref(m, law).0,
-        None => resolved,
-    };
-
     // Bind the complete boundary before substitution to avoid capturing a
     // sibling's applied value. Auto-traced inputs remain keyword-only.
     let names: Vec<_> = kernel.inputs.iter().map(|(name, _)| *name).collect();
@@ -650,8 +653,64 @@ pub(crate) fn reduce_kernel_application_bound(
         .zip(values)
         .map(|((_, target), value)| (*target, value))
         .collect();
-    body = substitute_admitted(m, body, &bound, mode, absorbed);
+    let value = if absorbed {
+        Some(kernel.body)
+    } else {
+        law_value(m, kernel.body)
+    };
+    let body = if let Some(value) = value {
+        conditioned_law(m, value, &bound)
+    } else if mode == Substitute::All {
+        kernel.body
+    } else {
+        declared_body(m, kernel.body)
+    };
+    let body = substitute_admitted(m, body, &bound, mode, value.is_some());
     Some(AppliedReification { body, bound })
+}
+
+fn law_value(m: &Module, node: NodeId) -> Option<NodeId> {
+    let call = graph::expect_call(m, declared_body(m, node), BuiltinId::Lawof)?;
+    let [value] = *call.args else { return None };
+    Some(value)
+}
+
+fn fixed_value(m: &Module, value: NodeId) -> bool {
+    crate::density::validate_law_argument(m, value).is_ok()
+        && !crate::density::measure_reaches_draw(m, value, &[])
+}
+
+/// Apply the boundary before forming the law (§04). Keep the input references
+/// symbolic so density lowering can check the range over the whole domain,
+/// even if this particular application supplies literals.
+fn conditioned_law(m: &mut Module, value: NodeId, bound: &[(Ref, NodeId)]) -> NodeId {
+    let names: Vec<_> = bound
+        .iter()
+        .filter(|(r, _)| r.ns == RefNs::SelfMod)
+        .map(|(r, _)| r.name)
+        .collect();
+    m.push_conditioned_inputs(&names);
+    let value = substitute_admitted(m, value, bound, Substitute::Condition, true);
+    let resolved = declared_body(m, value);
+    let body = if fixed_value(m, value) {
+        graph::call(m, BuiltinId::Dirac, &[value])
+    } else if let Some(law) = draw_argument(m, resolved) {
+        resolve_ref(m, law).0
+    } else if let Some(mut record) = graph::expect_call(m, resolved, BuiltinId::Record).cloned() {
+        // Product lowering scores each field's draw. A fixed field contributes
+        // equality at its conditional value, never its original marginal.
+        for field in &mut record.named {
+            if fixed_value(m, field.value) {
+                let point = graph::call(m, BuiltinId::Dirac, &[field.value]);
+                field.value = graph::call(m, BuiltinId::Draw, &[point]);
+            }
+        }
+        m.alloc(Node::Call(record))
+    } else {
+        resolved
+    };
+    m.pop_conditioned_inputs(names.len());
+    body
 }
 
 pub(crate) fn contains_graph_request(m: &Module, root: NodeId) -> bool {
@@ -712,7 +771,7 @@ pub(crate) fn declared_body(m: &Module, node: NodeId) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flatppl_core::{Call, Scalar, graph};
+    use flatppl_core::{Call, Scalar};
 
     #[test]
     fn shared_local_is_bound_only_under_its_own_reification() {

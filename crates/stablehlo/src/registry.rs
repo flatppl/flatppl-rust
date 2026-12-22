@@ -1390,6 +1390,7 @@ pub(crate) fn lower_sample(
 ///   are the discrete Tier-3 cases; Poisson and the NegativeBinomial mixtures
 ///   are the Tier-4 cases just admitted.)
 const FANOUT_SAFE: &[&str] = &[
+    "Dirac",
     "BernoulliLogitGLM",
     "BinomialLogitGLM",
     "CategoricalLogitGLM",
@@ -3210,7 +3211,28 @@ fn dirac_score(e: &mut Emitter, eq: &Value) -> Value {
 /// key untouched — the `(value, new_rngstate)` pair threads the RNG state
 /// through unchanged (spec §07 rng ABI: a deterministic draw advances no key).
 fn dirac_sample(e: &mut Emitter, p: &Params) -> Result<Value, EmitError> {
-    p.get(e, "value")
+    let point = p.get(e, "value")?;
+    let Some(batch) = e.batch_shape() else {
+        return Ok(point);
+    };
+    // A broadcast already carries its own points. An iid draw repeats
+    // the same whole event along the new sample axes without using the key.
+    let event: &[_] = match &point.ty {
+        MlirTy::Scalar => &[],
+        MlirTy::Ranked(_) if p.sample_shape.is_some() => return Ok(point),
+        MlirTy::Ranked(shape) => shape,
+        _ => {
+            return Err(EmitError::at(
+                p.kernel_input,
+                "iid point sampling requires a tensor value",
+            ));
+        }
+    };
+    let mut shape: Vec<_> = batch.into_iter().map(Some).collect();
+    let start = shape.len() as u64;
+    shape.extend_from_slice(event);
+    let axes: Vec<_> = (start..shape.len() as u64).collect();
+    Ok(e.broadcast_in_dim(&point, &axes, MlirTy::Ranked(shape)))
 }
 
 /// §08 Geometric, verbatim: `log f = log(p) + k * log(1 - p)` — `k` is the

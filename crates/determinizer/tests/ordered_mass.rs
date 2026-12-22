@@ -69,9 +69,17 @@ fn ordered_mass_and_score_use_reciprocal_permutation_factors() {
 
 #[test]
 fn ordered_mass_accepts_invertible_location_scale_maps() {
-    for scale in ["-2.0", "sc"] {
+    for (set, scale) in [
+        ("posreals", "-2.0"),
+        ("posreals", "exp(-1000.0)"),
+        ("posreals", "sc"),
+        ("interval(0.5, 2.0)", "sc"),
+        ("interval(-2.0,-0.5)", "sc"),
+        ("reals", "softplus(sc)"),
+        ("posreals", "sc^2"),
+    ] {
         let pir = lower(&format!(
-            "sc = elementof(posreals)\nd = locscale(Normal(0.0, 1.0), 2.0, {scale})\n\
+            "sc = elementof({set})\nd = locscale(Normal(0.0, 1.0), 2.0, {scale})\n\
              z = totalmass(truncate(iid(d, 3), ordered(3)))"
         ));
         assert!(pir.contains("(loggamma 4.0)"), "{pir}");
@@ -95,6 +103,22 @@ fn ordered_factorial_requires_an_atomless_probability_law() {
         "Normal(0.0, [0.0, 1.0][1])",
         "Normal(0.0, cos(0.0) - 1.0)",
         "Normal(0.0, abs(-0.0))",
+        "Normal(0.0, prod([0.0, 2.0]))",
+        "Normal(0.0, mean([1.0, -1.0]))",
+        "Normal(0.0, minimum([1.0, 0.0]))",
+        "Normal(0.0, round(0.2))",
+        "Normal(0.0, std([1.0, 1.0]))",
+        "Normal(0.0, l2norm([0.0, 0.0]))",
+        "Normal(0.0, (r -> r - 1.0)(1.0))",
+        "Normal(0.0, record(s = 0.0, t = 1.5).s)",
+        "Normal(0.0, -exp(1.0))",
+        "Normal(0.0, log(0.5))",
+        "Normal(0.0, cos(3.0))",
+        "Normal(sum([inf, 1.0]), 1.0)",
+        "Exponential(log(0.5))",
+        "Gamma(log(0.5), 1.0)",
+        "Uniform(interval(exp(1.0), 1.0))",
+        "Uniform(interval(0.0, log(0.5)))",
         "Uniform(interval(0.2, 0.1 + 0.1))",
         "Uniform(interval(1.0, 0.25 + 0.25))",
         "Beta(1.0, tan(0.0))",

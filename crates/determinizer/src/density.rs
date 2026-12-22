@@ -1817,11 +1817,12 @@ fn lower_measure_density_in_reference(
     // A reified-kernel *application* `k(input)` (a `%call(User(k), [input])`)
     // is not a builtin-named op; β-reduce it to its measure body and recurse.
     // β-reduction does not move the measure, so the position carries over.
-    if let Some(app) = crate::kernel::reduce_kernel_application_bound(
+    if let Some(mut app) = crate::kernel::reduce_kernel_application_bound(
         m,
         measure_node,
         crate::kernel::Substitute::LocalOnly,
     ) {
+        app.body = resolve_product_sizes(m, app.body, &app.bound);
         // A local boundary (a lambda parameter or placeholder) is substituted
         // before lowering, unlike a named one, so type what it rebuilt.
         crate::kernel::annotate_rebuilt(m, app.body);
@@ -2105,7 +2106,7 @@ fn lower_lawof(
     lower_measure_density_in_reference(m, arg, v, origin, atoms)
 }
 
-fn validate_law_argument(m: &Module, arg: NodeId) -> Result<(), RefuseError> {
+pub(crate) fn validate_law_argument(m: &Module, arg: NodeId) -> Result<(), RefuseError> {
     let resolved = resolve_ref_chain(m, arg).0;
     if is_measure_expr_type(m, arg)
         || is_measure_expr_type(m, resolved)
@@ -3036,7 +3037,7 @@ fn lower_value_law(
 /// Reified callables are fixed (§04). A nested likelihood's kernel binds its
 /// own inputs and observations. Walk the supplied point and the application
 /// arguments, since either can still contain a free draw.
-fn measure_reaches_draw(m: &Module, node: NodeId, exempt: &[NodeId]) -> bool {
+pub(crate) fn measure_reaches_draw(m: &Module, node: NodeId, exempt: &[NodeId]) -> bool {
     // Reachability depends only on the node while the query boundary is fixed.
     // The ancestor list used by marginalization also counts repeated occurrences.
     let mut seen = std::collections::HashSet::new();
@@ -3161,9 +3162,6 @@ fn lower_weighted(
     let parameters = crate::extras::bind_extras(m, node, w_node, 2, 1)?;
     let base_density =
         lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
-    if folded_real(m, w_node) == Some(0.) {
-        return Ok(zero_log_density(m, base_density));
-    }
     let (gate, inner_density, point) = split_support_gate(m, m_inner, v, base_density);
     // log w + density; a variate-dependent (function) weight is applied at v: log w(v).
     let w_scored = if !parameters.is_empty() || weight_is_variate_dependent(m, w_node) {
@@ -3171,6 +3169,15 @@ fn lower_weighted(
         crate::canon::inline_expression(m, applied)
     } else {
         w_node
+    };
+    let stable_log = match static_real(m, w_scored) {
+        Some(0.) => return Ok(zero_log_density(m, base_density)),
+        Some(_) => None,
+        None => match crate::canon::folded_weight(m, w_scored) {
+            Some(crate::canon::FoldedWeight::Zero) => return Ok(zero_log_density(m, base_density)),
+            Some(crate::canon::FoldedWeight::Log(log)) => Some(log),
+            None => None,
+        },
     };
     // In a fixed-atom mixture, an absent component contributes zero for every
     // weight. Keep this guard within that proven reference: a density comparison
@@ -3197,7 +3204,7 @@ fn lower_weighted(
         let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
         graph::call(m, BuiltinId::Ifelse, &[absent, one, w_scored])
     };
-    let log_w = graph::call(m, BuiltinId::Log, &[safe_weight]);
+    let log_w = stable_log.unwrap_or_else(|| graph::call(m, BuiltinId::Log, &[safe_weight]));
     let density = graph::call(m, BuiltinId::Add, &[log_w, inner_density]);
     Ok(match gate {
         Some(cond) => gate_density(m, cond, density),
@@ -5202,6 +5209,24 @@ fn polynomial_argument(m: &Module, id: NodeId) -> Option<NodeId> {
     argument
 }
 
+// A boundary may be reached through aliases, and another query may already
+// have replaced its draw with a point. Only the declaration gives its domain.
+fn boundary_draw_type<'a>(m: &'a Module, mut id: NodeId, inputs: &[Ref]) -> Option<&'a Type> {
+    for _ in 0..=m.binding_count() {
+        let Node::Ref(r) = m.node(id) else { break };
+        if inputs.contains(r) {
+            let draw = crate::kernel::declared_body(m, id);
+            graph::draw_argument(m, draw)?;
+            return m.type_of(draw).or_else(|| m.type_of(id));
+        }
+        if r.ns != RefNs::SelfMod {
+            break;
+        }
+        id = m.declared_binding_rhs(m.binding_by_name(r.name)?);
+    }
+    None
+}
+
 // A map with countable fibres cannot take an uncountable set of
 // locations to a countable one. Follow it back to a real input.
 fn spans_reals(m: &Module, mut id: NodeId, inputs: &[Ref]) -> bool {
@@ -5218,13 +5243,8 @@ fn spans_reals(m: &Module, mut id: NodeId, inputs: &[Ref]) -> bool {
             return true;
         }
         let node = resolve_ref(m, id).0;
-        if matches!(m.node(id), Node::Ref(r) if inputs.contains(r))
-            && graph::draw_argument(m, node).is_some()
-        {
-            return matches!(
-                m.type_of(id).or_else(|| m.type_of(node)),
-                Some(Type::Scalar(ScalarType::Real))
-            );
+        if let Some(t) = boundary_draw_type(m, id, inputs) {
+            return reference_measure(t) == Some(Reference::Lebesgue);
         }
         if promoted_input(m, id) {
             return matches!(m.node(node), Node::Lit(Scalar::Real(_)));
@@ -5305,7 +5325,10 @@ fn spans_reals(m: &Module, mut id: NodeId, inputs: &[Ref]) -> bool {
 
 // Failure to prove uncountability does not establish a countable range.
 // A finite choice between countable sets is countable for any selector.
-fn unresolved_location(m: &Module, id: NodeId) -> bool {
+fn unresolved_location(m: &Module, id: NodeId, inputs: &[Ref]) -> bool {
+    if let Some(t) = boundary_draw_type(m, id, inputs) {
+        return reference_measure(t) != Some(Reference::Counting);
+    }
     if promoted_input(m, id) {
         return spans_reals(m, id, &[]);
     }
@@ -5323,12 +5346,17 @@ fn unresolved_location(m: &Module, id: NodeId) -> bool {
             }
             !matches!(
                 input_domain(m, id),
-                Some(BuiltinId::Integers | BuiltinId::Booleans)
+                Some(
+                    BuiltinId::Integers
+                        | BuiltinId::Posintegers
+                        | BuiltinId::Nonnegintegers
+                        | BuiltinId::Booleans
+                )
             )
         }
         (Some(BuiltinId::Ifelse), [cond, left, right]) => match fixed_condition(m, *cond) {
-            Some(b) => unresolved_location(m, if b { *left } else { *right }),
-            None => unresolved_location(m, *left) || unresolved_location(m, *right),
+            Some(b) => unresolved_location(m, if b { *left } else { *right }, inputs),
+            None => unresolved_location(m, *left, inputs) || unresolved_location(m, *right, inputs),
         },
         (Some(BuiltinId::Mul), xs)
             if xs.iter().any(|&x| {
@@ -5344,7 +5372,7 @@ fn unresolved_location(m: &Module, id: NodeId) -> bool {
             .is_none_or(|terms| {
                 terms
                     .iter()
-                    .any(|&(x, weight)| weight != 0. && unresolved_location(m, x))
+                    .any(|&(x, weight)| weight != 0. && unresolved_location(m, x, inputs))
             }),
         (Some(BuiltinId::Pow), [_, c]) if static_real(m, *c) == Some(0.) => false,
         (Some(BuiltinId::Integer | BuiltinId::Floor | BuiltinId::Ceil), _) => false,
@@ -5353,7 +5381,7 @@ fn unresolved_location(m: &Module, id: NodeId) -> bool {
             .iter()
             .copied()
             .chain(call.named.iter().map(|a| a.value))
-            .any(|a| unresolved_location(m, a)),
+            .any(|a| unresolved_location(m, a, inputs)),
     }
 }
 
@@ -5396,7 +5424,7 @@ fn kernel_location_error(m: &Module, id: NodeId, inputs: &[Ref]) -> Option<&'sta
             let value = named_or_positional(m, call, "value")?;
             if spans_reals(m, value, inputs) {
                 Some("no density exists for a kernel with uncountably many point locations")
-            } else if unresolved_location(m, value) {
+            } else if unresolved_location(m, value, inputs) {
                 Some("unsupported reference: cannot determine the kernel's point locations")
             } else {
                 None
@@ -6062,7 +6090,7 @@ fn lower_normalize(
         return lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms);
     }
 
-    if let Some(correction) = tilt::ordered_log_factorial(m, m_inner) {
+    if let Some(correction) = tilt::ordered_log_factorial(m, m_inner, tilt::Use::Restriction) {
         let density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
         return Ok(graph::call(m, BuiltinId::Add, &[density, correction]));
@@ -6401,6 +6429,14 @@ pub(crate) fn normalized_scalar_weight(m: &mut Module, node: NodeId) -> Option<(
         m.alloc(Node::Lit(Scalar::Bool(
             value.is_finite() && (logarithmic || value > 0.0),
         )))
+    } else if !logarithmic
+        && matches!(
+            crate::canon::folded_weight(m, weight),
+            Some(crate::canon::FoldedWeight::Log(_))
+        )
+    {
+        // Forming a strictly positive constant in linear space can underflow.
+        m.alloc(Node::Lit(Scalar::Bool(true)))
     } else {
         let finite = graph::call(m, BuiltinId::Isfinite, &[weight]);
         if logarithmic {
@@ -9492,6 +9528,78 @@ pub(crate) fn trajectory_static_len(m: &Module, chain_node: NodeId) -> Option<us
     }
 }
 
+/// A density in a generic function can need the caller's axes both to
+/// select the reduction and to resolve the product size. Apply that function
+/// before lowering its query, leaving ordinary fixed-shape scores shared.
+pub(crate) fn apply_deferred_score(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    let Node::Call(call) = m.node(id) else {
+        return None;
+    };
+    let CallHead::User(callee) = call.head else {
+        return None;
+    };
+    let callee = resolve_ref_chain(m, callee).0;
+    let function = graph::expect_call(m, callee, BuiltinId::Functionof)?;
+    let body = resolve_ref_chain(m, *function.args.first()?).0;
+    let Node::Call(query) = m.node(body) else {
+        return None;
+    };
+    if !matches!(
+        query.head.builtin(),
+        Some(BuiltinId::Logdensityof | BuiltinId::Densityof)
+    ) {
+        return None;
+    }
+    let [law, point] = *query.args else {
+        return None;
+    };
+    let law = resolve_ref_chain(m, law).0;
+    let open_broadcast = builtin_op(m, law) == Some(BuiltinId::Broadcast)
+        && (matches!(m.type_of(point), None | Some(Type::Any | Type::Deferred))
+            || matches!(m.type_of(law), Some(Type::Measure { domain, .. }) if **domain == Type::Deferred));
+    if dynamic_product(m, law) || open_broadcast {
+        crate::kernel::reduce_kernel_application(m, id)
+    } else {
+        None
+    }
+}
+
+fn dynamic_product(m: &Module, law: NodeId) -> bool {
+    matches!(m.type_of(law), Some(Type::Measure { domain, .. })
+        if matches!(domain.as_ref(), Type::Array { shape, .. } if shape.contains(&Dim::Dynamic)))
+}
+
+/// A named input stays symbolic through lowering to preserve the identity
+/// of shared draws. Infer its application with the caller's types, keeping
+/// those annotations on a private copy for this invocation.
+fn resolve_product_sizes(m: &mut Module, body: NodeId, bound: &[(Ref, NodeId)]) -> NodeId {
+    if !dynamic_product(m, body) {
+        return body;
+    }
+    let seeds: Vec<_> = bound
+        .iter()
+        .filter(|(r, _)| r.ns == RefNs::SelfMod)
+        .filter_map(|(r, value)| {
+            let input = m.binding_by_name(r.name)?;
+            Some((m.binding(input).rhs, m.type_of(*value)?.clone()))
+        })
+        .collect();
+    if seeds.is_empty() {
+        return body;
+    }
+    let (types, _) = flatppl_infer::infer_expression(m, body, &seeds);
+    let mut copies = std::collections::HashMap::new();
+    let applied = crate::graph_calls::clone_body(m, body, &mut copies);
+    for (node, ty) in types {
+        if let Some(&copy) = copies.get(&node)
+            && copy != node
+        {
+            m.set_type(copy, ty);
+        }
+    }
+    applied
+}
+
 /// Static outer product axes, excluding the inner measure's event shape.
 /// Shape inference has already resolved fixed expressions such as lengthof;
 /// genuinely dynamic dimensions and unresolved domains remain unsupported.
@@ -10813,7 +10921,7 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
         return Some(graph::call(m, BuiltinId::Exp, &[log_mass]));
     }
 
-    if let Some(correction) = tilt::ordered_log_factorial(m, node) {
+    if let Some(correction) = tilt::ordered_log_factorial(m, node, tilt::Use::Mass) {
         let log_mass = graph::call(m, BuiltinId::Neg, &[correction]);
         return Some(graph::call(m, BuiltinId::Exp, &[log_mass]));
     }
