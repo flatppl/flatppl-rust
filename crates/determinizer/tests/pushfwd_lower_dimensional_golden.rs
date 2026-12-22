@@ -2146,6 +2146,31 @@ s=densityof(K(2),{x})"
         );
     }
 
+    // At an ordered point the iid score gains log(3!) exactly when the
+    // affine map preserves atomlessness.
+    for (shift, scale, arg, mu, sigma) in [
+        ("t", "1.0", "0.3", 0.3, 1.0),
+        ("0.0", "1.0 + 0.5", "1.0", 0.0, 1.5),
+        ("0.0", "softplus(t)", "0.0", 0.0, 2f64.ln()),
+        ("0.0", "exp(t)", "1.0", 0.0, 1f64.exp()),
+        ("0.0", "t", "0.0", 0.0, 0.0),
+    ] {
+        let scalar = [0.1, 0.2, 0.3]
+            .into_iter()
+            .map(|x| (phi((x - mu) / sigma) / sigma).ln())
+            .sum::<f64>();
+        add(
+            format!(
+                "g(t) = logdensityof(tilt(iid(locscale(Normal(0.0,1.0), {shift}, {scale}),3), Lebesgue(ordered(3))), [0.1,0.2,0.3])\ns = g({arg})"
+            ),
+            if sigma == 0.0 {
+                f64::NAN
+            } else {
+                scalar + 6f64.ln()
+            },
+        );
+    }
+
     // Only the emitted expression crosses this boundary. The oracles above
     // use the base laws and the number of independent coordinates.
     let mut child = Command::new("node")

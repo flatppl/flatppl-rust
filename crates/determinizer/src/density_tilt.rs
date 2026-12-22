@@ -33,11 +33,16 @@ pub(crate) enum SetLaw {
 
 /// Unit mass is required of the whole law. A mixture's summands and a
 /// restriction before normalization need only be absolutely continuous.
-fn atomless(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
+fn atomless(
+    m: &mut Module,
+    node: NodeId,
+    check_mass: bool,
+    guards: Option<&mut Vec<NodeId>>,
+) -> bool {
     let node = resolve_ref_chain(m, node).0;
     matches!(known_type(m, node), Some(Type::Measure { domain, mass: Mass::Normalized })
         if matches!(*domain, Type::Scalar(ScalarType::Real)))
-        && continuous(m, node, check_mass)
+        && continuous(m, node, check_mass, guards)
 }
 
 /// An affine scale can collapse a continuous law to a point. Follow products
@@ -137,12 +142,17 @@ fn finite_mass_positive(m: &mut Module, node: NodeId) -> Option<bool> {
     }
 }
 
-fn continuous(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
+fn continuous(
+    m: &mut Module,
+    node: NodeId,
+    check_mass: bool,
+    mut guards: Option<&mut Vec<NodeId>>,
+) -> bool {
     let node = resolve_ref_chain(m, node).0;
     if let Some(body) = crate::kernel::resolve_closed_reification(m, node)
         .or_else(|| crate::kernel::reduce_kernel_application(m, node))
     {
-        return continuous(m, body, check_mass);
+        return continuous(m, body, check_mass, guards);
     }
     let Node::Call(call) = m.node(node) else {
         return false;
@@ -153,10 +163,10 @@ fn continuous(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
             return !parts.is_empty()
                 && parts
                     .into_iter()
-                    .all(|part| continuous(m, part, check_mass));
+                    .all(|part| continuous(m, part, check_mass, guards.as_deref_mut()));
         }
         (Some(BuiltinId::Pushfwd), &[map, base]) => {
-            if !continuous(m, base, check_mass) {
+            if !continuous(m, base, check_mass, guards) {
                 return false;
             }
             let map = resolve_ref_chain(m, map).0;
@@ -176,12 +186,30 @@ fn continuous(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
             );
         }
         (Some(BuiltinId::Locscale), &[base, shift, scale]) => {
-            return matches!(
+            // Translation preserves atomlessness. An untyped shift in a
+            // function gets its type at application, like a constructor mean.
+            if !matches!(
                 known_type(m, shift),
-                Some(Type::Scalar(ScalarType::Integer | ScalarType::Real))
-            ) && static_real(m, shift).is_none_or(f64::is_finite)
-                && nonzero(m, scale)
-                && continuous(m, base, check_mass);
+                None | Some(
+                    Type::Any | Type::Var(_) | Type::Scalar(ScalarType::Integer | ScalarType::Real)
+                )
+            ) || folded_real(m, shift).is_some_and(|x| !x.is_finite())
+            {
+                return false;
+            }
+            // Only a score can defer the invertibility check to the point
+            // of evaluation. Never sort draws or fold a mass on that basis.
+            match folded_real(m, scale) {
+                Some(x) if x == 0.0 || !x.is_finite() => return false,
+                None if !nonzero(m, scale) => {
+                    let Some(checks) = &mut guards else {
+                        return false;
+                    };
+                    checks.push(scale);
+                }
+                _ => {}
+            }
+            return continuous(m, base, check_mass, guards);
         }
         (Some(BuiltinId::Normalize), [inner]) => {
             let inner = resolve_ref_chain(m, *inner).0;
@@ -190,7 +218,7 @@ fn continuous(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
                 None if check_mass => return false,
                 _ => {}
             }
-            return continuous(m, inner, check_mass);
+            return continuous(m, inner, check_mass, guards);
         }
         (Some(BuiltinId::Weighted), [weight, ..])
             if static_real(m, *weight).is_some_and(|w| w < 0.0 || !w.is_finite()) =>
@@ -200,7 +228,7 @@ fn continuous(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
         _ => {}
     }
     if let Some(base) = reference_base(call) {
-        return continuous(m, base, check_mass);
+        return continuous(m, base, check_mass, guards);
     }
     // Substituting a kernel argument may have rebuilt the constructor.
     if m.type_of(node).is_none()
@@ -246,7 +274,7 @@ fn continuous(m: &mut Module, node: NodeId, check_mass: bool) -> bool {
     names.len() == args.len()
         && names.iter().enumerate().all(|(i, name)| {
             find_kwarg(m, &args, name).is_some_and(|arg| {
-                static_real(m, arg).is_none_or(|x| {
+                folded_real(m, arg).is_none_or(|x| {
                     x.is_finite() && sets.get(i).and_then(|set| set.contains(x)) != Some(false)
                 })
             })
@@ -271,11 +299,19 @@ pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId) -> Option<Node
     let n = iid_static_size(m, base)?;
     (n > 0
         && flatppl_infer::fixed_int_value(m, size) == Some(n as i64)
-        && atomless(m, kernel, true))
+        && atomless(m, kernel, true, None))
     .then(|| log_factorial(m, n))
 }
 
 pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, RefuseError> {
+    recognize_set(m, node, None)
+}
+
+fn recognize_set(
+    m: &mut Module,
+    node: NodeId,
+    guards: Option<&mut Vec<NodeId>>,
+) -> Result<Option<SetLaw>, RefuseError> {
     let Some(call) = graph::expect_call(m, node, BuiltinId::Tilt) else {
         return Ok(None);
     };
@@ -326,7 +362,7 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
         .and_then(|c| c.args.first())
         .copied();
     if let Some(inner) = inner
-        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, false))
+        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, false, guards))
     {
         if let Some((_, parameters)) = normal_ctor(m, inner)
             && let (Some(mu), Some(sigma)) = (
@@ -369,7 +405,9 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
     let law = builtin_op(m, law).map_or("source measure", BuiltinId::name);
     let reason = match kind {
         NormalSet::Ordered => {
-            format!("tilt on ordered requires iid of a continuous scalar law; {law} is unsupported")
+            format!(
+                "tilt on ordered requires iid of a continuous scalar law; cannot prove this for {law}"
+            )
         }
         NormalSet::ZeroSum => format!(
             "tilt on zerosum has no implemented closed-form sum law for {law}; independent Normals are supported"
@@ -398,7 +436,8 @@ pub(super) fn lower_density(
     if let Some(law) = exponential_tilt::recognize(m, node) {
         return exponential_tilt::density(m, law, point);
     }
-    if let Some(law) = on_set(m, node)? {
+    let mut scales = Vec::new();
+    if let Some(law) = recognize_set(m, node, Some(&mut scales))? {
         return match law {
             SetLaw::IidNormal(normal) => Ok(normal_density(m, normal, point)),
             SetLaw::ZeroSumNormals(normal) => Ok(zerosum_density(m, normal, point)),
@@ -409,7 +448,15 @@ pub(super) fn lower_density(
                 let constant = log_factorial(m, n);
                 let density = graph::call(m, BuiltinId::Add, &[density, constant]);
                 let support = graph::call(m, BuiltinId::In, &[point, support]);
-                Ok(gate_density(m, support, density))
+                let mut score = gate_density(m, support, density);
+                for scale in scales {
+                    let finite = graph::call(m, BuiltinId::Isfinite, &[scale]);
+                    let zero = graph::call(m, BuiltinId::Iszero, &[scale]);
+                    let nonzero = graph::call(m, BuiltinId::Lnot, &[zero]);
+                    let valid = graph::call(m, BuiltinId::Land, &[finite, nonzero]);
+                    score = exponential_tilt::guard(m, score, valid);
+                }
+                Ok(score)
             }
         };
     }

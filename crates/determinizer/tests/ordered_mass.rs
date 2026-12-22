@@ -90,10 +90,9 @@ fn ordered_factorial_requires_an_atomless_probability_law() {
         "normalize(superpose(weighted(0.0, Normal(0.0, 1.0)), weighted(0.0, Normal(1.0, 1.0))))",
         "normalize(superpose(Dirac(1.0), Normal(0.0, 1.0)))",
         "pushfwd(fn(0.0 * _), Normal(0.0, 1.0))",
-        "pushfwd(fn(exp(_)), locscale(Normal(0.0, 1.0), 0.0, sc))",
+        "Normal(0.0, sin(0.0))",
         "locscale(Normal(0.0, 1.0), 2.0, 0.0)",
-        "locscale(Normal(0.0, 1.0), 2.0, sc)",
-        "locscale(locscale(Normal(0.0, 1.0), 2.0, sc), 1.0, -2.0)",
+        "locscale(Normal(0.0, 1.0), 2.0, sin(0.0))",
     ] {
         for query in [
             "totalmass(truncate(source_law, s))",
@@ -108,6 +107,38 @@ fn ordered_factorial_requires_an_atomless_probability_law() {
             let _ = flatppl_infer::infer(&mut m);
             assert!(determinize(&m).is_err(), "{source}");
         }
+    }
+}
+
+#[test]
+fn ordered_score_checks_unresolved_scales_before_the_permutation_factor() {
+    for law in [
+        "pushfwd(fn(exp(_)), locscale(Normal(0.0, 1.0), 0.0, sc))",
+        "locscale(Normal(0.0, 1.0), 2.0, sc)",
+        "locscale(locscale(Normal(0.0, 1.0), 2.0, sc), 1.0, -2.0)",
+    ] {
+        let source = format!(
+            "sc = elementof(nonnegreals)\nsource_law = iid({law}, 3)\ns = ordered(3)\nx = [0.1, 0.2, 0.3]\n"
+        );
+        for query in [
+            "totalmass(truncate(source_law, s))",
+            "logdensityof(normalize(truncate(source_law, s)), x)",
+        ] {
+            let mut m = flatppl_syntax::parse(&format!("{source}y = {query}")).unwrap();
+            let _ = flatppl_infer::infer(&mut m);
+            assert!(determinize(&m).is_err(), "{source}{query}");
+        }
+        let pir = lower(&format!(
+            "{source}y = logdensityof(tilt(source_law, Lebesgue(s)), x)"
+        ));
+        let score = call_arg(&pir_binding(&pir, "y"), "%bind", 1);
+        let valid = call_arg(&score, "ifelse", 0);
+        assert!(
+            valid.contains("(isfinite ") && valid.contains("(iszero "),
+            "{score}"
+        );
+        assert!(call_arg(&score, "ifelse", 1).contains("(loggamma 4.0)"));
+        assert!(!call_arg(&score, "ifelse", 2).contains("loggamma"));
     }
 }
 

@@ -3161,7 +3161,7 @@ fn lower_weighted(
     let parameters = crate::extras::bind_extras(m, node, w_node, 2, 1)?;
     let base_density =
         lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
-    if scalar_weight(m, w_node) == Some(0.) {
+    if folded_real(m, w_node) == Some(0.) {
         return Ok(zero_log_density(m, base_density));
     }
     let (gate, inner_density, point) = split_support_gate(m, m_inner, v, base_density);
@@ -3287,7 +3287,7 @@ fn lower_logweighted(
     let parameters = crate::extras::bind_extras(m, node, lw_node, 2, 1)?;
     let inner_density =
         lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
-    if scalar_weight(m, lw_node) == Some(f64::NEG_INFINITY) {
+    if folded_real(m, lw_node) == Some(f64::NEG_INFINITY) {
         return Ok(zero_log_density(m, inner_density));
     }
     let (gate, inner_density, point) = split_support_gate(m, m_inner, v, inner_density);
@@ -5659,7 +5659,7 @@ enum MassCheck {
     At(f64),
 }
 
-fn scalar_weight(m: &mut Module, id: NodeId) -> Option<f64> {
+fn folded_real(m: &mut Module, id: NodeId) -> Option<f64> {
     static_real(m, id).or_else(|| match crate::canon::folded_scalar(m, id)? {
         Scalar::Int(x) => Some(x as f64),
         Scalar::Real(x) => Some(x),
@@ -5668,7 +5668,7 @@ fn scalar_weight(m: &mut Module, id: NodeId) -> Option<f64> {
 }
 
 fn zero_mass(m: &mut Module, id: NodeId, check: MassCheck) -> bool {
-    if let Some(value) = scalar_weight(m, id) {
+    if let Some(value) = folded_real(m, id) {
         return value == 0.;
     }
     let id = resolve_ref_chain(m, id).0;
@@ -5681,7 +5681,7 @@ fn zero_mass(m: &mut Module, id: NodeId, check: MassCheck) -> bool {
             call.args.iter().any(|&x| zero_mass(m, x, check))
                 && (matches!(check, MassCheck::CannotNormalize)
                     || call.args.iter().all(|&x| {
-                        scalar_weight(m, x).is_some_and(f64::is_finite)
+                        folded_real(m, x).is_some_and(f64::is_finite)
                             || matches!(m.type_of(x), Some(Type::Scalar(ScalarType::Integer)))
                     }))
         }
@@ -5699,7 +5699,7 @@ fn zero_measure(m: &mut Module, law: NodeId, check: MassCheck) -> bool {
             zero_mass(m, *w, check) || zero_measure(m, *inner, check)
         }
         (Some(BuiltinId::Logweighted), [w, inner]) => {
-            scalar_weight(m, *w) == Some(f64::NEG_INFINITY) || zero_measure(m, *inner, check)
+            folded_real(m, *w) == Some(f64::NEG_INFINITY) || zero_measure(m, *inner, check)
         }
         (Some(BuiltinId::Superpose), parts) if !parts.is_empty() => {
             parts.iter().all(|&part| zero_measure(m, part, check))
@@ -5838,7 +5838,7 @@ fn check_weight(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
     let [weight, _] = *call.args else {
         return Ok(false);
     };
-    let Some(value) = scalar_weight(m, weight) else {
+    let Some(value) = folded_real(m, weight) else {
         return Ok(false);
     };
     if value.is_nan() {
@@ -5873,7 +5873,7 @@ fn check_weights(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
                 return Err(refuse(node, m, "normalize requires nonzero total mass"));
             }
             valid &= closed_form_totalmass(m, inner)
-                .and_then(|mass| scalar_weight(m, mass))
+                .and_then(|mass| folded_real(m, mass))
                 .is_some_and(|z| z > 0. && z.is_finite());
         }
         let Node::Call(call) = m.node(node) else {
@@ -6120,8 +6120,8 @@ fn lower_normalize(
         return Err(RefuseError {
             node,
             construct: "normalize".to_string(),
-            reason: "normalize(truncate): no closed-form Z for this restriction; expected \
-                     an `interval(lo, hi)` or a matching `ordered(n)` for a continuous iid law"
+            reason: "normalize(truncate): cannot use the interval(lo, hi) formula or establish \
+                     the ordered permutation mass"
                 .to_string(),
         });
     }
