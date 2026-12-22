@@ -2139,7 +2139,14 @@ s=densityof(K(2),{x})"
         );
     }
 
-    for zero in ["log(cos(0.0))", "tan(0.0)", "tanh(0.0)", "sum([1.0, -1.0])"] {
+    for zero in [
+        "log(cos(0.0))",
+        "tan(0.0)",
+        "tanh(0.0)",
+        "sum([1.0, -1.0])",
+        "log(log(2.0)) - log(log(2.0))",
+        "softplus(0.0) - softplus(0.0)",
+    ] {
         add(
             format!(
                 "s=densityof(superpose(weighted({zero}, Beta(0.5, 0.5)), Uniform(unitinterval)), 0.0)"

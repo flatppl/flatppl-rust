@@ -53,9 +53,9 @@ fn fold_roots(
     // This phase only allocates new nodes, so cached values stay valid until
     // replacements are applied below. Rewrites get a fresh cache next sweep.
     let mut scalars = HashMap::new();
-    // A weight proof may know a factor is finite without knowing its
-    // correctly rounded value. Keep that fact out of the rewrite pass.
-    let mut finite = HashSet::new();
+    // A weight proof can establish finiteness without rounding a value.
+    // The flag records whether strict positivity is also proved.
+    let mut finite = HashMap::new();
     let promoted = super::promoted_input_names(m);
     pending.reverse();
     // Nodes pushed as `ready = true` and not yet finished. A node reached again
@@ -86,8 +86,8 @@ fn fold_roots(
             };
             let value = if read_constants && value.is_none() {
                 match self_ref_target(m, id, &promoted) {
-                    Some(rhs) if finite.contains(&rhs) => {
-                        finite.insert(id);
+                    Some(rhs) if finite.contains_key(&rhs) => {
+                        finite.insert(id, finite[&rhs]);
                         None
                     }
                     _ => scalar_limit(m, id, &scalars, &mut finite, &promoted),
@@ -122,7 +122,7 @@ fn scalar_limit(
     m: &Module,
     id: NodeId,
     scalars: &HashMap<NodeId, Option<Scalar>>,
-    finite: &mut HashSet<NodeId>,
+    finite: &mut HashMap<NodeId, bool>,
     promoted: &HashSet<flatppl_core::Symbol>,
 ) -> Option<Scalar> {
     use BuiltinId as B;
@@ -191,17 +191,28 @@ fn scalar_limit(
                 .checked_sub(usize::from(op == B::Get))?;
             scalars.get(vector(*xs)?.get(offset)?)?.clone()
         }
-        (Some(BuiltinId::Log), [x]) => match number(x)? {
+        (Some(B::Log), [x]) if finite.get(x) == Some(&true) => {
+            finite.insert(id, false);
+            None
+        }
+        (Some(B::Log), [x]) => match number(x)? {
             0. => Some(Scalar::Real(f64::NEG_INFINITY)),
             1. => Some(Scalar::Real(0.)),
             v => {
                 if v.is_finite() && v > 0. {
-                    finite.insert(id);
+                    finite.insert(id, v > 1.);
                 }
                 None
             }
         },
-        (Some(BuiltinId::Sub), [x, y]) if finite.contains(x) && m.structural_eq(*x, *y) => {
+        (Some(B::Softplus), [x]) => {
+            let v = number(x)?;
+            if v.is_finite() {
+                finite.insert(id, v >= 0. || v.exp() > 0.);
+            }
+            None
+        }
+        (Some(B::Sub), [x, y]) if finite.contains_key(x) && m.structural_eq(*x, *y) => {
             Some(Scalar::Real(0.))
         }
         (Some(BuiltinId::Exp), [x]) => {
@@ -209,14 +220,15 @@ fn scalar_limit(
             if v == f64::NEG_INFINITY || v == 0. {
                 return Some(Scalar::Real(v.exp()));
             }
-            if v.exp().is_finite() {
-                finite.insert(id);
+            let result = v.exp();
+            if result.is_finite() {
+                finite.insert(id, result > 0.);
             }
             None
         }
         (Some(BuiltinId::Mul), [x, y])
-            if (number(x) == Some(0.) && finite.contains(y))
-                || (number(y) == Some(0.) && finite.contains(x)) =>
+            if (number(x) == Some(0.) && finite.contains_key(y))
+                || (number(y) == Some(0.) && finite.contains_key(x)) =>
         {
             Some(Scalar::Real(0.))
         }
