@@ -457,24 +457,22 @@ draws = rand(lawof(record(d = d)), s)";
     );
 }
 
-// `lawof(c)` where `c` is a plain constant, not a draw: `lawof`'s OWN phase is
-// deterministic (spec §04 "Phase of the reified law" — it absorbs the
-// argument's stochasticity rather than propagating it), so the phase that must
-// be checked is the ARGUMENT's. `c`'s phase is `Fixed`, not `Stochastic`: there
-// is no generative `draw` subgraph for `rand` to re-run, so `rand` must refuse
-// rather than echo the constant back out as a "sample".
+// A constant has a point law (§04). Drawing it consumes no random bits.
 #[test]
-fn sample_lawof_of_nonstochastic_refuses() {
+fn sample_lawof_of_constant_returns_the_point() {
     let src = "\
 s = rnginit(0)
 c = 3.0
 draws = rand(lawof(c), s)";
     let m = parse_infer(src);
-    let err = determinize(&m).expect_err("lawof of a non-stochastic value must refuse");
+    let result = determinize(&m).expect("a fixed value has a point law");
+    let pir = flatppl_flatpir::write(&result);
+    assert!(!pir.contains("builtin_sample"), "{pir}");
     assert!(
-        err.reason.contains("stochastic"),
-        "refusal names the non-stochastic arg: {err:?}"
+        pir.contains("(%ref self c)") || pir.contains("3.0"),
+        "{pir}"
     );
+    assert!(flatppl_determinizer::is_flatpdl(&result).is_ok(), "{pir}");
 }
 
 // `d = draw(truncate(MvNormal(...), S))`: the base is CONFIRMED multivariate

@@ -9164,24 +9164,6 @@ fn determinize_abi_roots_with_options(
     .expect("must determinize, not refuse")
 }
 
-/// The determiniser's refusal reason for a model this emitter's guards used to be the only
-/// gate for. `infer` must still be clean — a refusal that inference had already reported
-/// would not be the determiniser's.
-fn determinize_err(src: &str) -> String {
-    let mut m = flatppl_syntax::parse(src).expect("parse");
-    let diags = flatppl_infer::infer(&mut m);
-    assert!(diags.is_empty(), "infer diagnostics: {diags:?}");
-    let syms: Vec<flatppl_core::Symbol> =
-        ["inputs", "outputs"].iter().map(|r| m.intern(r)).collect();
-    flatppl_determinizer::determinize_with_roots(
-        &m,
-        &flatppl_infer::ModuleBundle::new(),
-        Some(&syms),
-    )
-    .expect_err("must refuse in the determiniser, not reach the emitter")
-    .reason
-}
-
 const ABI_TWO_OUTPUT_SRC: &str = "\
 a = elementof(reals)
 b = elementof(reals)
@@ -11473,7 +11455,7 @@ outputs = lp
 /// divisor, and §06 requires `scale` to be value-compatible with the variate of `m`.
 /// The branch now refuses, so this model no longer reaches the emitter at all.
 #[test]
-fn determinize_refuses_a_scalar_variate_locscale_with_a_vector_scale() {
+fn infer_refuses_a_scalar_variate_locscale_with_a_vector_scale() {
     let src = "\
 sc = elementof(cartpow(posreals, 3))
 m0 = locscale(Normal(mu = 0.0, sigma = 1.0), 1.0, sc)
@@ -11481,7 +11463,7 @@ lp = logdensityof(lawof(record(y = draw(m0))), record(y = 0.5))
 inputs = (sc)
 outputs = lp
 ";
-    let err = determinize_err(src);
+    let err = infer_refusal(src);
     assert!(
         err.contains("locscale over a scalar variate requires a scalar scale")
             && err.contains("a vector"),

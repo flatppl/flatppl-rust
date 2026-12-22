@@ -5358,6 +5358,12 @@ fn unresolved_location(m: &Module, id: NodeId) -> bool {
 }
 
 fn kernel_location_error(m: &Module, id: NodeId, inputs: &[Ref]) -> Option<&'static str> {
+    // A boundary replaces the draw before any inner law is formed (§04).
+    // Its conditional law is a point at that input, not the draw's old law.
+    if matches!(m.node(id), Node::Ref(r) if inputs.contains(r)) {
+        return spans_reals(m, id, inputs)
+            .then_some("no density exists for a kernel with uncountably many point locations");
+    }
     let Node::Call(call) = m.node(resolve_ref(m, id).0) else {
         return None;
     };
@@ -11075,7 +11081,13 @@ fn lower_broadcast_kernel(
     // tag `K` and the zipped (kernel_input, obs) pair; `sum` reduces the array of
     // per-cell log-densities to the scalar joint density.
     let per_cell = family_per_cell(m, ctor_sym, &fields, obs);
-    Ok(graph::call(m, BuiltinId::Sum, &[per_cell]))
+    // A scalar point has no broadcast axes to reduce, even if a parameter
+    // only acquires its shape when the enclosing function is applied.
+    if matches!(known_type(m, obs), Some(Type::Scalar(_))) {
+        Ok(per_cell)
+    } else {
+        Ok(graph::call(m, BuiltinId::Sum, &[per_cell]))
+    }
 }
 
 /// The per-cell log-densities of a kernel broadcast or a mixture family: the kernel `K`

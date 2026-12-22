@@ -90,7 +90,7 @@ fn fold_roots(
                         finite.insert(id);
                         None
                     }
-                    _ => scalar_limit(m, id, &scalars, &mut finite),
+                    _ => scalar_limit(m, id, &scalars, &mut finite, &promoted),
                 }
             } else {
                 value
@@ -123,7 +123,9 @@ fn scalar_limit(
     id: NodeId,
     scalars: &HashMap<NodeId, Option<Scalar>>,
     finite: &mut HashSet<NodeId>,
+    promoted: &HashSet<flatppl_core::Symbol>,
 ) -> Option<Scalar> {
+    use BuiltinId as B;
     let Node::Call(c) = m.node(id) else {
         return None;
     };
@@ -132,9 +134,62 @@ fn scalar_limit(
         Scalar::Int(v) => Some(*v as f64),
         _ => None,
     };
+    let vector = |mut v| {
+        for _ in 0..=m.node_count() {
+            if let Some(rhs) = self_ref_target(m, v, promoted) {
+                v = rhs;
+            } else {
+                return graph::expect_call(m, v, B::Vector).map(|call| call.args.as_ref());
+            }
+        }
+        None
+    };
     match (c.head.builtin(), c.args.as_ref()) {
-        (Some(BuiltinId::Sin | BuiltinId::Log1p | BuiltinId::Expm1), [x]) if number(x)? == 0. => {
-            Some(Scalar::Real(0.))
+        (
+            Some(
+                B::Sin
+                | B::Sinh
+                | B::Tan
+                | B::Tanh
+                | B::Asin
+                | B::Asinh
+                | B::Atan
+                | B::Atanh
+                | B::Log1p
+                | B::Expm1,
+            ),
+            [x],
+        ) if number(x)? == 0. => Some(Scalar::Real(number(x)?)),
+        (Some(B::Cos | B::Cosh), [x]) if number(x)? == 0. => Some(Scalar::Real(1.)),
+        (Some(B::Abs), [x]) => Some(Scalar::Real(number(x)?.abs())),
+        (Some(B::Abs2), [x]) => Some(Scalar::Real(number(x)?.powi(2))),
+        (Some(B::Floor), [x]) => Some(Scalar::Real(number(x)?.floor())),
+        (Some(B::Ceil), [x]) => Some(Scalar::Real(number(x)?.ceil())),
+        (Some(op @ (B::Min | B::Max)), [x, y]) => {
+            let (a, b) = (number(x)?, number(y)?);
+            if a.is_nan() || b.is_nan() {
+                return None;
+            }
+            Some(Scalar::Real(if op == B::Min { a.min(b) } else { a.max(b) }))
+        }
+        (Some(B::Sum), [xs]) => {
+            let total = vector(*xs)?.iter().try_fold(0_f64, |sum, x| {
+                let x = number(x)?;
+                let next = sum + x;
+                let dx = next - sum;
+                // A rounded cancellation is not a proof of zero mass.
+                ((sum - (next - dx)) + (x - dx) == 0.).then_some(next)
+            })?;
+            Some(Scalar::Real(total))
+        }
+        (Some(op @ (B::Get | B::Get0)), [xs, i]) => {
+            let Scalar::Int(index) = scalars.get(i)?.as_ref()? else {
+                return None;
+            };
+            let offset = usize::try_from(*index)
+                .ok()?
+                .checked_sub(usize::from(op == B::Get))?;
+            scalars.get(vector(*xs)?.get(offset)?)?.clone()
         }
         (Some(BuiltinId::Log), [x]) => match number(x)? {
             0. => Some(Scalar::Real(f64::NEG_INFINITY)),

@@ -889,7 +889,32 @@ fn op_rule(
         //   `locscale(M, …)`   — affine pushforward x → scale·x + shift
         // These no longer defer: even before the engine evaluates their mass,
         // the value domain is known, so the type slot carries `(%measure …)`.
-        Some(BuiltinId::Locscale) => fresh_measure(arg_ty(args, 0)),
+        Some(BuiltinId::Locscale) => {
+            if matches!(arg_ty(args, 0), Some(Type::Measure { domain, .. }) if matches!(**domain, Type::Scalar(_)))
+            {
+                for (i, name) in [(1, "shift"), (2, "scale")] {
+                    if let Some(
+                        t @ (Type::Array { .. }
+                        | Type::TVector { .. }
+                        | Type::Table { .. }
+                        | Type::Record(_)),
+                    ) = arg_ty(args, i)
+                    {
+                        let shape = match t {
+                            Type::Array { shape, .. } if shape.len() == 1 => "a vector".to_owned(),
+                            _ => nonscalar_shape_phrase(t),
+                        };
+                        let message = format!(
+                            "locscale over a scalar variate requires a scalar {name}, got {shape} (spec §06)"
+                        );
+                        inf.diags
+                            .push(crate::Diagnostic::error_at(id, message.clone()));
+                        return Ready((Type::Failed(message.into()), joined));
+                    }
+                }
+            }
+            fresh_measure(arg_ty(args, 0))
+        }
         Some(BuiltinId::Restrict) => restrict_type(arg_ty(args, 0), arg_ty(args, 1)),
         // EVERY `superpose` argument must itself be a measure (spec §06: measure
         // addition) — `fresh_measure` otherwise passes a non-measure argument
@@ -7948,22 +7973,21 @@ fn broadcast_type(
         };
         return ordinary_call_type(inf, head_node, &cell_args, &cell_named).map(
             inf,
-            move |_, ty| {
-                if !unknown_shape {
-                    return ty;
-                }
-                match ty {
-                    Type::Measure { mass, .. } => Type::Measure {
-                        domain: Box::new(Type::Deferred),
-                        mass: if distribution_head && mass == Mass::Deferred {
-                            Mass::Normalized
-                        } else {
-                            mass
-                        },
+            move |_, ty| match ty {
+                Type::Measure { domain, mass } => Type::Measure {
+                    domain: if unknown_shape {
+                        Box::new(Type::Deferred)
+                    } else {
+                        domain
                     },
-                    Type::Failed(_) => ty,
-                    _ => Type::Deferred,
-                }
+                    mass: if distribution_head && mass == Mass::Deferred {
+                        Mass::Normalized
+                    } else {
+                        mass
+                    },
+                },
+                _ if !unknown_shape || matches!(ty, Type::Failed(_)) => ty,
+                _ => Type::Deferred,
             },
         );
     };
@@ -11531,6 +11555,13 @@ pub(crate) fn call_valueset(
     // is lowered from the catalogue sig with the call args.
     if let Some((callee_node, _)) = callee {
         let resolved = resolve_binding_refs(inf, *callee_node);
+        if let Some(ConstRef::Builtin(op)) = inf.module.const_ref(resolved) {
+            let direct = Call {
+                head: CallHead::Builtin(op),
+                ..call.clone()
+            };
+            return call_valueset(inf, &direct, None, args, named, ty, targets);
+        }
         if let Node::Call(wrapper) = inf.module.node(resolved)
             && matches!(wrapper.head, CallHead::Builtin(BuiltinId::Broadcasted))
             && let [head] = wrapper.args.as_ref()

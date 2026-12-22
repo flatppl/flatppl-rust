@@ -12,6 +12,12 @@ pub(crate) enum NormalSet {
     ZeroSum,
 }
 
+#[derive(Clone, Copy)]
+enum Check {
+    Shift(NodeId),
+    Scale(NodeId),
+}
+
 pub(crate) struct NormalOnSet {
     pub kind: NormalSet,
     pub n: usize,
@@ -37,7 +43,7 @@ fn atomless(
     m: &mut Module,
     node: NodeId,
     check_mass: bool,
-    guards: Option<&mut Vec<NodeId>>,
+    guards: Option<&mut Vec<Check>>,
 ) -> bool {
     let node = resolve_ref_chain(m, node).0;
     matches!(known_type(m, node), Some(Type::Measure { domain, mass: Mass::Normalized })
@@ -45,20 +51,64 @@ fn atomless(
         && continuous(m, node, check_mass, guards)
 }
 
-/// An affine scale can collapse a continuous law to a point. Follow products
-/// and zero-preserving unary operations even before constant folding.
+/// A sum of nonnegative terms is strictly positive if at least one is.
+/// Track the strict endpoint separately because a closed bound at zero
+/// cannot justify sorting draws.
+fn positive(m: &Module, x: NodeId, strict: bool) -> bool {
+    if let Some(value) = static_real(m, x) {
+        return value.is_finite() && if strict { value > 0. } else { value >= 0. };
+    }
+    let node = resolve_ref_chain(m, x).0;
+    if let Some(set) = m.valueset_of(x).or_else(|| m.valueset_of(node)) {
+        match set {
+            ValueSet::PosReals | ValueSet::PosIntegers => return true,
+            ValueSet::NonNegReals | ValueSet::NonNegIntegers | ValueSet::UnitInterval
+                if !strict =>
+            {
+                return true;
+            }
+            ValueSet::Interval(lo, _) if !promoted_input(m, x) => {
+                return if strict { *lo > 0. } else { *lo >= 0. };
+            }
+            _ => {}
+        }
+    }
+    if promoted_input(m, x) {
+        return false;
+    }
+    let Node::Call(call) = m.node(node) else {
+        return false;
+    };
+    match (call.head.builtin(), call.args.as_ref()) {
+        (Some(BuiltinId::Add), [a, b]) => {
+            positive(m, *a, false)
+                && positive(m, *b, false)
+                && (!strict || positive(m, *a, true) || positive(m, *b, true))
+        }
+        (Some(BuiltinId::Softplus | BuiltinId::Exp | BuiltinId::Cosh), [a]) => {
+            static_real(m, *a).is_none_or(f64::is_finite)
+        }
+        (Some(BuiltinId::Abs | BuiltinId::Abs2), [a]) => !strict || nonzero(m, *a),
+        (Some(BuiltinId::Max), [a, b]) => positive(m, *a, strict) || positive(m, *b, strict),
+        (Some(BuiltinId::Min), [a, b]) => positive(m, *a, strict) && positive(m, *b, strict),
+        _ => false,
+    }
+}
+
+/// An affine scale can collapse a continuous law to a point.
 fn nonzero(m: &Module, scale: NodeId) -> bool {
     if let Some(x) = static_real(m, scale) {
         return x.is_finite() && x != 0.0;
     }
     let resolved = resolve_ref_chain(m, scale).0;
-    match m.valueset_of(resolved) {
-        Some(ValueSet::PosReals | ValueSet::PosIntegers) => return true,
-        Some(ValueSet::Interval(lo, hi)) => return *lo > 0.0 || *hi < 0.0,
-        _ => {}
+    if positive(m, scale, true) {
+        return true;
     }
     if promoted_input(m, scale) {
         return false;
+    }
+    if matches!(m.valueset_of(resolved),Some(ValueSet::Interval(_, hi)) if *hi < 0.) {
+        return true;
     }
     let Node::Call(call) = m.node(resolved) else {
         return false;
@@ -146,7 +196,7 @@ fn continuous(
     m: &mut Module,
     node: NodeId,
     check_mass: bool,
-    mut guards: Option<&mut Vec<NodeId>>,
+    mut guards: Option<&mut Vec<Check>>,
 ) -> bool {
     let node = resolve_ref_chain(m, node).0;
     if let Some(body) = crate::kernel::resolve_closed_reification(m, node)
@@ -193,19 +243,27 @@ fn continuous(
                 None | Some(
                     Type::Any | Type::Var(_) | Type::Scalar(ScalarType::Integer | ScalarType::Real)
                 )
-            ) || folded_real(m, shift).is_some_and(|x| !x.is_finite())
-            {
+            ) {
                 return false;
+            }
+            if let Some(x) = folded_real(m, shift) {
+                if !x.is_finite() {
+                    return false;
+                }
+            } else if let Some(checks) = &mut guards {
+                checks.push(Check::Shift(shift));
             }
             // Only a score can defer the invertibility check to the point
             // of evaluation. Never sort draws or fold a mass on that basis.
             match folded_real(m, scale) {
                 Some(x) if x == 0.0 || !x.is_finite() => return false,
-                None if !nonzero(m, scale) => {
-                    let Some(checks) = &mut guards else {
+                None => {
+                    if let Some(checks) = &mut guards {
+                        // Positive sets still admit infinity (§03).
+                        checks.push(Check::Scale(scale));
+                    } else if !nonzero(m, scale) {
                         return false;
-                    };
-                    checks.push(scale);
+                    }
                 }
                 _ => {}
             }
@@ -262,7 +320,7 @@ fn continuous(
             return false;
         }
         // Computed bounds are subject to Uniform's ordinary domain contract.
-        return match (static_real(m, lo), static_real(m, hi)) {
+        return match (folded_real(m, lo), folded_real(m, hi)) {
             (Some(lo), Some(hi)) => lo.is_finite() && hi.is_finite() && lo < hi,
             (lo, hi) => lo.or(hi).is_none_or(f64::is_finite),
         };
@@ -310,7 +368,7 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
 fn recognize_set(
     m: &mut Module,
     node: NodeId,
-    guards: Option<&mut Vec<NodeId>>,
+    guards: Option<&mut Vec<Check>>,
 ) -> Result<Option<SetLaw>, RefuseError> {
     let Some(call) = graph::expect_call(m, node, BuiltinId::Tilt) else {
         return Ok(None);
@@ -402,8 +460,12 @@ fn recognize_set(
     let law = inner
         .map(|inner| resolve_ref_chain(m, inner).0)
         .unwrap_or(source);
-    let law = builtin_op(m, law).map_or("source measure", BuiltinId::name);
+    let op = builtin_op(m, law);
+    let law = op.map_or("source measure", BuiltinId::name);
     let reason = match kind {
+        NormalSet::Ordered if op == Some(BuiltinId::Locscale) => {
+            "tilt on ordered requires iid of a continuous scalar law; locscale needs a finite shift and a finite nonzero scale on an atomless base".into()
+        }
         NormalSet::Ordered => {
             format!(
                 "tilt on ordered requires iid of a continuous scalar law; cannot prove this for {law}"
@@ -436,8 +498,8 @@ pub(super) fn lower_density(
     if let Some(law) = exponential_tilt::recognize(m, node) {
         return exponential_tilt::density(m, law, point);
     }
-    let mut scales = Vec::new();
-    if let Some(law) = recognize_set(m, node, Some(&mut scales))? {
+    let mut checks = Vec::new();
+    if let Some(law) = recognize_set(m, node, Some(&mut checks))? {
         return match law {
             SetLaw::IidNormal(normal) => Ok(normal_density(m, normal, point)),
             SetLaw::ZeroSumNormals(normal) => Ok(zerosum_density(m, normal, point)),
@@ -449,11 +511,16 @@ pub(super) fn lower_density(
                 let density = graph::call(m, BuiltinId::Add, &[density, constant]);
                 let support = graph::call(m, BuiltinId::In, &[point, support]);
                 let mut score = gate_density(m, support, density);
-                for scale in scales {
-                    let finite = graph::call(m, BuiltinId::Isfinite, &[scale]);
-                    let zero = graph::call(m, BuiltinId::Iszero, &[scale]);
-                    let nonzero = graph::call(m, BuiltinId::Lnot, &[zero]);
-                    let valid = graph::call(m, BuiltinId::Land, &[finite, nonzero]);
+                for check in checks {
+                    let valid = match check {
+                        Check::Shift(mu) => graph::call(m, BuiltinId::Isfinite, &[mu]),
+                        Check::Scale(scale) => {
+                            let finite = graph::call(m, BuiltinId::Isfinite, &[scale]);
+                            let zero = graph::call(m, BuiltinId::Iszero, &[scale]);
+                            let nonzero = graph::call(m, BuiltinId::Lnot, &[zero]);
+                            graph::call(m, BuiltinId::Land, &[finite, nonzero])
+                        }
+                    };
                     score = exponential_tilt::guard(m, score, valid);
                 }
                 Ok(score)

@@ -1128,6 +1128,10 @@ lp=logdensityof(K(0.25),0.25)"
         why.contains("no density exists") && why.contains("uncountably"),
         "{why}"
     );
+    let why = refusal(
+        "m ~ Normal(0.0,1.0)\nz ~ Normal(m,1.0)\nx ~ lawof(z)\nK=kernelof(x,z=z)\ns=logdensityof(K(0.5),0.5)",
+    );
+    assert!(why.contains("uncountably"), "{why}");
     for location in ["sin(mu)^2+cos(mu)^2", "ifelse(mu>0.0,mu,0.0)"] {
         let why = refusal(&format!(
             "mu=elementof(reals)\nK=functionof(Dirac({location}),mu)\nlp=logdensityof(K(0.5),0.75)"
@@ -2134,6 +2138,22 @@ s=densityof(K(2),{x})"
             native,
         );
     }
+
+    for zero in ["log(cos(0.0))", "tan(0.0)", "tanh(0.0)", "sum([1.0, -1.0])"] {
+        add(
+            format!(
+                "s=densityof(superpose(weighted({zero}, Beta(0.5, 0.5)), Uniform(unitinterval)), 0.0)"
+            ),
+            1.0,
+        );
+    }
+    add(
+        "f(t) = logdensityof(Normal.(exp.(t .* t), 1.0), 0.5)\ns = f(1.0)".into(),
+        phi(0.5 - 1_f64.exp()).ln(),
+    );
+    add("pp=elementof(posreals)\nK=functionof(normalize(truncate(iid(locscale(Normal(0.0,1.0),0.0,pp+1.0),3),ordered(3))),pp=pp)\ns=logdensityof(K(0.5),[0.1,0.2,0.3])".into(),
+        6_f64.ln() + [0.1,0.2,0.3].into_iter().map(|x| (phi(x/1.5)/1.5).ln()).sum::<f64>());
+    add("g(mu) = logdensityof(tilt(iid(locscale(Normal(0.0,1.0),mu,1.5),3),Lebesgue(ordered(3))), [0.1,0.2,0.3])\ns=g(inf)".into(), f64::NAN);
 
     // The second scale fixes the width, even before t has a concrete type.
     for (argument, call, sigma) in [

@@ -91,6 +91,13 @@ fn ordered_factorial_requires_an_atomless_probability_law() {
         "normalize(superpose(Dirac(1.0), Normal(0.0, 1.0)))",
         "pushfwd(fn(0.0 * _), Normal(0.0, 1.0))",
         "Normal(0.0, sin(0.0))",
+        "Normal(0.0, sum([1.0, -1.0]))",
+        "Normal(0.0, [0.0, 1.0][1])",
+        "Normal(0.0, cos(0.0) - 1.0)",
+        "Normal(0.0, abs(-0.0))",
+        "Uniform(interval(0.2, 0.1 + 0.1))",
+        "Uniform(interval(1.0, 0.25 + 0.25))",
+        "Beta(1.0, tan(0.0))",
         "locscale(Normal(0.0, 1.0), 2.0, 0.0)",
         "locscale(Normal(0.0, 1.0), 2.0, sin(0.0))",
     ] {

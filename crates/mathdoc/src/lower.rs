@@ -2000,6 +2000,15 @@ impl<'m> Lowerer<'m> {
         if lens.is_empty() {
             return Broadcast::Plain;
         }
+        // A singleton operand cannot fix the length of an axis that an
+        // unresolved argument may expand at application.
+        if let Some(axes) = self.collection_axes(node) {
+            for (len, axis) in lens.iter_mut().zip(axes) {
+                if matches!(len, AxisLen::Static(1)) {
+                    *len = axis;
+                }
+            }
+        }
         let mut indices: Vec<Math> = shared.map(<[Math]>::to_vec).unwrap_or_default();
         while indices.len() < lens.len() {
             indices.push(self.fresh_index());

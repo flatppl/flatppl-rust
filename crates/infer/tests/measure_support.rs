@@ -385,6 +385,23 @@ fn callable_broadcasts_share_the_direct_cell_rule() {
 }
 
 #[test]
+fn aliases_and_axis_free_calls_keep_the_ordinary_result() {
+    let mut m = infer(
+        "A = softmax\nB = A\ny = B([0.0,1.0])\nE = Exponential\nx = E.(1.0)\nz = broadcast(Exponential,rate = 1.0)\nd = Exponential(1.0)",
+    );
+    assert_eq!(support(&mut m, "y"), "stdsimplex(2)");
+    let mut ty = |name| {
+        let name = m.intern(name);
+        m.type_of(m.binding(m.binding_by_name(name).unwrap()).rhs)
+            .unwrap()
+            .clone()
+    };
+    let distribution = ty("d");
+    assert_eq!(ty("x"), distribution);
+    assert_eq!(ty("z"), distribution);
+}
+
+#[test]
 fn a_deferred_broadcast_cell_preserves_the_outer_axes() {
     use flatppl_core::{Dim, Node, Type};
 

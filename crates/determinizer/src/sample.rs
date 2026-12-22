@@ -396,20 +396,17 @@ pub(crate) fn lower_closed_measure_sample(
         Some(BuiltinId::Lawof) => {
             let inner = strip_lawof(m, resolved)
                 .ok_or_else(|| refuse(resolved, m, "lawof expects 1 arg"))?;
-            // Test `?x`'s phase, not `lawof(?x)`'s: §04 "Phase of the reified law"
-            // makes `lawof` absorb its argument's stochasticity, so `lawof(?x)` is
-            // always deterministic-phase. A non-Stochastic `?x` (`lawof(3.0)`) has no
-            // generative `draw` subgraph for `rand` to re-run.
-            //
-            // Belongs to the `lawof` ARM, not to `rand` as a whole: a bare `Normal(…)`
-            // in measure position is deterministic-phase too, so a rand-level phase
-            // check would refuse every composed measure.
+            // A boundary can fix the entire variate. Its law then returns the
+            // supplied point without consuming any random bits.
             if !matches!(m.phase_of(inner), Some(Phase::Stochastic)) {
+                if is_derived_value_field(m, inner) && transitive_draw_bindings(m, inner).is_empty()
+                {
+                    return Ok((inner, rng));
+                }
                 return Err(refuse(
                     inner,
                     m,
-                    "lawof's argument is not stochastic-phase (a Dirac/deterministic point), so it \
-                     has no generative draw for `rand` to sample",
+                    "rand requires a law of a value with a known type",
                 ));
             }
             // A deterministic expression of draws (`z = x * 2 + 1`) samples its latents

@@ -78,6 +78,42 @@ fn ordered_continuous_iid_tilt_adds_the_permutation_normalizer() {
     }
 }
 
+#[test]
+fn supplied_variate_samples_as_a_fixed_point() {
+    let source = "m ~ Normal(0.0,1.0)\nz ~ Normal(m,1.0)\nx ~ lawof(z)\nK=kernelof(x,z=z)\n\
+                  rng=elementof(rngstates)\nd,r=rand(K(0.5),rng)\ninputs=rng\noutputs=(d,r)";
+    let ir = emit_mode(source, flatppl_stablehlo::Mode::Sample);
+    assert!(!ir.contains("rng_bit_generator"));
+    assert!(ir.contains("dense<0.5>"), "{ir}");
+}
+
+#[test]
+fn ordered_draws_use_the_proven_scale_of_the_element_law() {
+    for (prelude, scale, inputs) in [
+        ("p = elementof(posreals)", "p + 1.0", "(rng, p)"),
+        ("a = [0.5, 1.0]", "sum(a)", "rng"),
+        ("p = elementof(reals)", "softplus(p)", "(rng, p)"),
+    ] {
+        let source = format!(
+            "{prelude}\nrng = elementof(rngstates)\n\
+            c, r = rand(tilt(iid(locscale(Normal(0.0,1.0), 0.0, {scale}),3), Lebesgue(ordered(3))), rng)\n\
+            inputs = {inputs}\noutputs = (c, r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert_eq!(ir.matches("\"stablehlo.sort\"").count(), 1);
+    }
+    let source = "th ~ Exponential(1.0)\n\
+        c ~ tilt(iid(locscale(Normal(0.0, 1.0), 0.0, th + 0.1), 3), Lebesgue(ordered(3)))\n\
+        rng = elementof(rngstates)\nd, r = rand(lawof(record(th = th, c = c)), rng)\n\
+        inputs = rng\noutputs = (d.th, d.c, r)";
+    assert_eq!(
+        emit_mode(source, flatppl_stablehlo::Mode::Sample)
+            .matches("\"stablehlo.sort\"")
+            .count(),
+        1
+    );
+}
+
 /// The conditional Gaussian density is -1.6912035042980555 at
 /// mu=[1,-2,0.5], sigma=[1,2,0.5], x=[0.3,-0.5,0.2].
 #[test]
