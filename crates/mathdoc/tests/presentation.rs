@@ -230,5 +230,107 @@ fn reserve_the_indexed_forms_of_new_aliases() {
         json!({}),
     );
     let y = row(&r, "y")["tex"].as_str().unwrap();
-    assert_eq!(y.matches("e_{i}").count(), 1, "{y}");
+    assert!(
+        y.ends_with(r"\mathrm{exposure}_{i} \cdot \mathrm{exposure}_{\mathrm{initial}}"),
+        "{y}"
+    );
+}
+
+fn lhs(r: &Value, name: &str) -> String {
+    let tex = row(r, name)["tex"].as_str().unwrap();
+    tex.split(" = ").next().unwrap().to_string()
+}
+
+fn legend(r: &Value) -> Vec<&str> {
+    let names = r["notation"].as_array().unwrap().iter();
+    names
+        .filter_map(|n| n["name"].as_str().unwrap().strip_prefix("alias:"))
+        .collect()
+}
+
+#[test]
+fn compact_names_keep_their_words() {
+    let src = "counts_data = 1\ncell_depth = 2\nluminosity_pb_inv = [1,2,3]\nobservations = 4\nlog_cell_rate = 5\nmu_data = 6\ntotal = sum(2 .* luminosity_pb_inv)";
+    let r = read(src, json!({}));
+    for (name, tex) in [
+        ("counts_data", r"\mathrm{counts}_{\mathrm{data}}"),
+        ("cell_depth", r"\mathrm{cell}_{\mathrm{depth}}"),
+        ("observations", r"\mathrm{observations}"),
+        ("log_cell_rate", r"\log \mathrm{cell}_{\mathrm{rate}}"),
+        ("mu_data", r"μ_{\mathrm{data}}"),
+    ] {
+        assert_eq!(lhs(&r, name), tex);
+    }
+    let total = row(&r, "total");
+    let element = r"\mathrm{luminosity}_{\mathrm{pb}, \mathrm{inv}, i}";
+    assert!(total["tex"].as_str().unwrap().contains(element), "{total}");
+    let target = "data-flatppl-ref=\"luminosity_pb_inv\"";
+    assert!(total["mathml"].as_str().unwrap().contains(target));
+    assert!(legend(&r).is_empty(), "{:?}", legend(&r));
+}
+
+#[test]
+fn compact_columns_drop_the_table_only_when_the_symbol_stays_unique() {
+    let src = "early = table(exposure = [1,2,3], cell_depth = [1,2,3])\nlate_runs = table(exposure = [1,2,3], live_time = [4,5,6])\nlive_time = 2\ny = early.exposure .* late_runs.exposure .* early.cell_depth\nz = live_time .* late_runs.live_time";
+    let r = read(src, json!({}));
+    let y = row(&r, "y")["tex"].as_str().unwrap();
+    for symbol in [
+        r"\mathrm{exposure}_{\mathrm{early}, i}",
+        r"\mathrm{exposure}_{\mathrm{late}, \mathrm{runs}, i}",
+        r"\mathrm{cell}_{\mathrm{depth}, i}",
+    ] {
+        assert!(y.contains(symbol), "{y}");
+    }
+    let z = row(&r, "z")["tex"].as_str().unwrap();
+    assert!(z.contains(r"\mathrm{live}_{\mathrm{time}} \cdot"), "{z}");
+    assert!(
+        z.contains(r"\mathrm{live}_{\mathrm{time}, \mathrm{late}, \mathrm{runs}, i}"),
+        "{z}"
+    );
+    assert_eq!(
+        legend(&r),
+        [
+            "early.exposure",
+            "early.cell_depth",
+            "late_runs.exposure",
+            "late_runs.live_time"
+        ]
+    );
+    // The field labels of the table itself leave the short symbol free.
+    let src = "n = 3\nruns = table(exposure = [n, 2])\ny = 2 .* runs.exposure";
+    let y = read(src, json!({}));
+    let tex = row(&y, "y")["tex"].as_str().unwrap();
+    assert!(tex.ends_with(r"\mathrm{exposure}_{i}"), "{tex}");
+}
+
+#[test]
+fn two_names_never_meet_in_one_compact_symbol() {
+    let as_written = |name: &str| format!(r"\mathrm{{{}}}", name.replace('_', r"\_"));
+    // The element rate_i, the followed row rate_2 and a gather by column.
+    let r = read("rate = [1,2]\nrate_i = 5\ny = rate .+ rate_i", json!({}));
+    let y = row(&r, "y")["tex"].as_str().unwrap();
+    assert_eq!(y.matches(r"\mathrm{rate}_{i}").count(), 1, "{y}");
+    let src = "rate = [4,5]\nrate_2 = 5\ny = rate .+ rate_2";
+    let r = read(src, json!({}));
+    assert_eq!(lhs(&r, "rate_2"), r"\mathrm{rate}_{2}");
+    let r = read(src, json!({"follow":{"name":"y","index":2}}));
+    assert_eq!(lhs(&r, "rate_2"), as_written("rate_2"));
+    let src = "t = table(group = [1,2,1])\nrate = [4,5]\nrate_group = 5\ny = sum(rate[t.group]) + rate_group";
+    let y = read(src, json!({}));
+    let tex = row(&y, "y")["tex"].as_str().unwrap();
+    let symbol = r"\mathrm{rate}_{\mathrm{group}}";
+    assert!(tex.matches(symbol).count() <= 1, "{tex}");
+    // A suggested symbol wins, and the later name keeps its source form.
+    let src = "# @math depth = cell_rate\ncell_rate = 1\ndepth = 2";
+    let r = read(src, json!({}));
+    assert_eq!(lhs(&r, "depth"), r"\mathrm{cell}_{\mathrm{rate}}");
+    assert_eq!(lhs(&r, "cell_rate"), as_written("cell_rate"));
+    // A marked name and its plain name are two symbols, as log σ and σ are.
+    let r = read(
+        "log_cell_rate = 0.5\ncell_rate = exp(log_cell_rate)",
+        json!({}),
+    );
+    let rate = r"\mathrm{cell}_{\mathrm{rate}}";
+    assert_eq!(lhs(&r, "cell_rate"), rate);
+    assert_eq!(lhs(&r, "log_cell_rate"), format!(r"\log {rate}"));
 }
