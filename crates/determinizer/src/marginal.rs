@@ -157,15 +157,31 @@ pub(crate) fn lower_kchain_marginal(
         .map(|((_, target), value)| (*target, value))
         .collect();
     let absorbed = crate::kernel::resolve_kernel(m, k_arg).is_some();
+    let body = if absorbed {
+        crate::kernel::conditioned_law(m, kernel.body, &bound)
+    } else {
+        kernel.body
+    };
     let body = crate::kernel::substitute_admitted(
         m,
-        kernel.body,
+        body,
         &bound,
         crate::kernel::Substitute::All,
         absorbed,
     );
     let body = crate::canon::inline_expression(m, body);
     let label = m.intern("latent");
+    // A deterministic transition pushes the prior forward. It does not
+    // require a density for the family of conditional point measures.
+    if let Some(atom) = crate::density::point_mass_atom(m, body) {
+        let law = if atom == point || m.structural_eq(atom, point) {
+            m_arg
+        } else {
+            let map = crate::invert::wrap_functionof(m, label, reference.name, atom);
+            graph::call(m, BuiltinId::Pushfwd, &[map, latent.dist])
+        };
+        return lower_measure_density(m, law, v);
+    }
     let kernel = Kernel {
         body,
         inputs: vec![(label, reference)],

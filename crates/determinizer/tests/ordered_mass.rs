@@ -155,9 +155,12 @@ fn ordered_score_checks_unresolved_scales_before_the_permutation_factor() {
             "totalmass(truncate(source_law, s))",
             "logdensityof(normalize(truncate(source_law, s)), x)",
         ] {
-            let mut m = flatppl_syntax::parse(&format!("{source}y = {query}")).unwrap();
-            let _ = flatppl_infer::infer(&mut m);
-            assert!(determinize(&m).is_err(), "{source}{query}");
+            let pir = lower(&format!("{source}y = {query}"));
+            let score = pir_binding(&pir, "y");
+            assert!(
+                score.contains("isfinite") && score.contains("iszero"),
+                "{score}"
+            );
         }
         let pir = lower(&format!(
             "{source}y = logdensityof(tilt(source_law, Lebesgue(s)), x)"

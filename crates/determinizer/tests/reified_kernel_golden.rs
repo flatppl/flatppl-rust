@@ -206,3 +206,131 @@ fn conditional_sampling_keeps_only_the_remaining_draws() {
         lowered("lp = logdensityof(Normal(0.5, 1.0), 0.7)")
     );
 }
+
+// Compare only the requested score. A named draw can also leave its
+// binding pinned to the observation, unlike a bare constructor.
+fn lowered_score(src: &str) -> String {
+    let mut m = parse_infer(src);
+    let lp = m.intern("lp");
+    let out = flatppl_determinizer::determinize_with_roots(
+        &m,
+        &flatppl_infer::ModuleBundle::new(),
+        Some(&[lp]),
+    )
+    .unwrap_or_else(|e| panic!("{src}\n{e:?}"));
+    flatppl_syntax::print(&out)
+}
+
+#[test]
+fn marginalizing_a_point_transition_scores_the_input_law() {
+    for (prior, point) in [("Normal(0.0, 2.0)", "0.5"), ("Poisson(1.0)", "2")] {
+        let model = format!("z ~ {prior}\nx ~ lawof(z)\nK = kernelof(x, z = z)");
+        let direct = format!("lp = logdensityof({prior}, {point})");
+        for query in [
+            format!("v ~ {prior}\nu ~ K(v)\nlp = logdensityof(lawof(u), {point})"),
+            format!("lp = logdensityof(kchain({prior}, K), {point})"),
+        ] {
+            assert_eq!(
+                lowered_score(&format!("{model}\n{query}")),
+                lowered_score(&direct)
+            );
+        }
+        let draw = lowered(&format!(
+            "{model}\nv ~ {prior}\nu ~ K(v)\nd = rand(lawof(u), rnginit(0))"
+        ));
+        let ctor = prior.split('(').next().unwrap();
+        assert_eq!(draw.matches(ctor).count(), 1, "{draw}");
+    }
+
+    let model = "z ~ Normal(0.0, 1.0)\nx ~ lawof(z)\nK = kernelof(x * 2.0, z = z)\n\
+                 v ~ Normal(0.0, 2.0)\nu ~ K(v)\nlp = logdensityof(lawof(u), 0.5)";
+    let direct = "v ~ Normal(0.0, 2.0)\nlp = logdensityof(lawof(v * 2.0), 0.5)";
+    assert_eq!(lowered_score(model), lowered_score(direct));
+}
+
+#[test]
+fn retained_draws_are_shared_in_records_and_integrated_in_marginals() {
+    let model = "m ~ Normal(0.0, 1.0)\nz ~ Normal(m, 1.0)\nx ~ lawof(z)\n\
+                 y ~ Normal(x, 1.0)\nw ~ Normal(y, 1.0)";
+    for kernel in ["kernelof(w, z = z)", "kernelof(y, m = m)"] {
+        let actual = format!("{model}\nK = {kernel}\nlp = logdensityof(K(0.5), 0.1)");
+        let direct = "a ~ Normal(0.5, 1.0)\nb ~ Normal(a, 1.0)\nlp = logdensityof(lawof(b), 0.1)";
+        assert_eq!(lowered_score(&actual), lowered_score(direct), "{actual}");
+    }
+    let joint = lowered(&format!(
+        "{model}\nK = kernelof(record(y = y, w = w), z = z)\n\
+         lp = logdensityof(K(0.5), record(y = 0.7, w = 0.1))"
+    ));
+    assert_eq!(joint.matches("Normal").count(), 2, "{joint}");
+    assert!(joint.contains("0.5") && joint.contains("0.7"), "{joint}");
+    let draw = lowered(&format!(
+        "{model}\nK = kernelof(y, m = m)\nd = rand(K(0.5), rnginit(0))"
+    ));
+    assert_eq!(draw.matches("Normal").count(), 2, "{draw}");
+}
+
+#[test]
+fn countable_fields_score_against_the_conditional_point() {
+    let model = "z ~ Poisson(3.0)\nx ~ lawof(z)\nK = kernelof(x, z = z)";
+    for query in [
+        "lp = logdensityof(jointchain(Poisson(1.0), K), [2, 2])",
+        "v ~ Poisson(1.0)\nlp = logdensityof(lawof(record(v = v, u = v + 1)), record(v = 2, u = 3))",
+    ] {
+        let score = lowered(&format!("{model}\n{query}"));
+        assert_eq!(score.matches("Poisson").count(), 1, "{score}");
+        assert!(score.contains("Dirac"), "{score}");
+    }
+    let vector = lowered(
+        "z ~ Poisson(3.0)\ny ~ Normal(1.0 * z, 1.0)\nK = kernelof([1.0 * z, y], z = z)\n\
+         lp = logdensityof(K(2), [2.0, 0.5])",
+    );
+    assert!(
+        vector.contains("Dirac") && vector.contains("Normal"),
+        "{vector}"
+    );
+    assert!(!vector.contains("Poisson"), "{vector}");
+    let rounded =
+        "z ~ Exponential(1.0)\nK = kernelof(round(z), z = z)\nlp = logdensityof(K(1.6), 2.0)";
+    assert_eq!(
+        lowered(rounded),
+        lowered("lp = logdensityof(Dirac(round(1.6)), 2.0)")
+    );
+    for input in [2, 5] {
+        let cut = format!("{model}\ns = totalmass(truncate(K({input}), interval(0, 3)))");
+        let direct = format!("s = totalmass(truncate(Dirac({input}), interval(0, 3)))");
+        assert_eq!(lowered(&cut), lowered(&direct));
+    }
+}
+
+#[test]
+fn broadcast_points_return_the_input_without_advancing_the_key() {
+    let model = "z ~ Normal(0.0, 1.0)\nx ~ lawof(z)\nK = kernelof(x, z = z)\n\
+                 t = elementof(cartpow(reals, 2))\nrng = elementof(rngstates)";
+    for kernel in ["Dirac", "K"] {
+        let actual = lowered(&format!(
+            "{model}\nc, r = rand(broadcast({kernel}, t), rng)\noutputs = (c, r)"
+        ));
+        assert!(actual.contains("Dirac"), "{actual}");
+        assert!(actual.contains("rng") && actual.contains("t"), "{actual}");
+    }
+}
+
+#[test]
+fn nested_point_samples_repeat_the_whole_event() {
+    let repeated = "t = elementof(reals)\nd = rand(iid(iid(Dirac(t), 2), 3), rnginit(0))";
+    let direct = "t = elementof(reals)\nd = rand(Dirac(fill(fill(t, 2), 3)), rnginit(0))";
+    assert_eq!(lowered(repeated), lowered(direct));
+}
+
+#[test]
+fn a_kernel_returning_its_random_input_keeps_the_joint_law() {
+    let model = "z ~ Normal(0.0, 1.0)\ny ~ Normal(z, 1.0)\n\
+                 K = kernelof(record(z = z, y = y), z = z)\n\
+                 v ~ Normal(0.0, 2.0)\nu ~ K(v)";
+    let direct = "v ~ Normal(0.0, 2.0)\ny ~ Normal(v, 1.0)\nu = record(z = v, y = y)";
+    let query = "lp = logdensityof(lawof(u), record(z = 0.5, y = 0.2))";
+    assert_eq!(
+        lowered_score(&format!("{model}\n{query}")),
+        lowered_score(&format!("{direct}\n{query}"))
+    );
+}

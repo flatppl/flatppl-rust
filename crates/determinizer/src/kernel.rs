@@ -474,11 +474,21 @@ fn substitute_dependencies(
             // The input has cut every draw feeding this inner law. Drawing
             // from it returns the value itself, including in a parameter.
             value
+        } else if mode == Substitute::Condition
+            && graph::expect_call(m, root, BuiltinId::Lawof).is_some()
+            && let [value] = changed.as_slice()
+            && !fixed_value(m, *value)
+            && let Some(law) = draw_argument(m, declared_body(m, *value))
+            && !crate::density::measure_reaches_draw(m, law, &[])
+        {
+            // With its parameters given, the law of this draw is its own
+            // constructor. The enclosing draw still has a fresh identity.
+            law
         } else if changed == children {
             root
         } else {
             let changed = crate::driver::rebuild_with_children(m, root, &changed);
-            if mode == Substitute::All
+            if matches!(mode, Substitute::All | Substitute::Condition)
                 && absorbed
                 && draw_argument(m, root).is_some()
                 && !has_free_local(m, changed)
@@ -486,25 +496,7 @@ fn substitute_dependencies(
                 // A shared ancestor must remain a named draw after application.
                 // Memoization then gives every consumer this same binding, while
                 // separate applications instantiate distinct draw identities.
-                let mut index = m.binding_count();
-                let name = loop {
-                    let name = m.intern(&format!("__kernel_draw_{index}"));
-                    if m.binding_by_name(name).is_none() {
-                        break name;
-                    }
-                    index += 1;
-                };
-                m.add_binding(Binding {
-                    name,
-                    rhs: changed,
-                    doc: None,
-                    public: false,
-                    synthetic: true,
-                });
-                m.alloc(Node::Ref(Ref {
-                    ns: RefNs::SelfMod,
-                    name,
-                }))
+                named_draw(m, changed)
             } else {
                 changed
             }
@@ -512,6 +504,28 @@ fn substitute_dependencies(
     };
     memo.insert(key, result);
     result
+}
+
+pub(crate) fn named_draw(m: &mut Module, draw: NodeId) -> NodeId {
+    let mut index = m.binding_count();
+    let name = loop {
+        let name = m.intern(&format!("__kernel_draw_{index}"));
+        if m.binding_by_name(name).is_none() {
+            break name;
+        }
+        index += 1;
+    };
+    m.add_binding(Binding {
+        name,
+        rhs: draw,
+        doc: None,
+        public: false,
+        synthetic: true,
+    });
+    m.alloc(Node::Ref(Ref {
+        ns: RefNs::SelfMod,
+        name,
+    }))
 }
 
 /// True iff `id` is a reification (`functionof`/`kernelof`) whose OWN
@@ -659,7 +673,8 @@ pub(crate) fn reduce_kernel_application_bound(
         law_value(m, kernel.body)
     };
     let body = if let Some(value) = value {
-        conditioned_law(m, value, &bound)
+        let body = conditioned_law(m, value, &bound);
+        draw_argument(m, body).map_or(body, |law| resolve_ref(m, law).0)
     } else if mode == Substitute::All {
         kernel.body
     } else {
@@ -683,7 +698,7 @@ fn fixed_value(m: &Module, value: NodeId) -> bool {
 /// Apply the boundary before forming the law (§04). Keep the input references
 /// symbolic so density lowering can check the range over the whole domain,
 /// even if this particular application supplies literals.
-fn conditioned_law(m: &mut Module, value: NodeId, bound: &[(Ref, NodeId)]) -> NodeId {
+pub(crate) fn conditioned_law(m: &mut Module, value: NodeId, bound: &[(Ref, NodeId)]) -> NodeId {
     let names: Vec<_> = bound
         .iter()
         .filter(|(r, _)| r.ns == RefNs::SelfMod)
@@ -694,15 +709,22 @@ fn conditioned_law(m: &mut Module, value: NodeId, bound: &[(Ref, NodeId)]) -> No
     let resolved = declared_body(m, value);
     let body = if fixed_value(m, value) {
         graph::call(m, BuiltinId::Dirac, &[value])
-    } else if let Some(law) = draw_argument(m, resolved) {
-        resolve_ref(m, law).0
-    } else if let Some(mut record) = graph::expect_call(m, resolved, BuiltinId::Record).cloned() {
+    } else if let Node::Call(mut record) = m.node(resolved).clone()
+        && matches!(
+            record.head.builtin(),
+            Some(BuiltinId::Record | BuiltinId::Vector)
+        )
+    {
         // Product lowering scores each field's draw. A fixed field contributes
         // equality at its conditional value, never its original marginal.
-        for field in &mut record.named {
-            if fixed_value(m, field.value) {
-                let point = graph::call(m, BuiltinId::Dirac, &[field.value]);
-                field.value = graph::call(m, BuiltinId::Draw, &[point]);
+        for field in record
+            .args
+            .iter_mut()
+            .chain(record.named.iter_mut().map(|f| &mut f.value))
+        {
+            if fixed_value(m, *field) {
+                let point = graph::call(m, BuiltinId::Dirac, &[*field]);
+                *field = graph::call(m, BuiltinId::Draw, &[point]);
             }
         }
         m.alloc(Node::Call(record))

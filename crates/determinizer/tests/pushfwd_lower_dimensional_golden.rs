@@ -388,17 +388,17 @@ lp = logdensityof(d, {point})"
             "`{src}`: {reason}"
         );
     }
-    // A draw whose measure has a stochastic ancestor: its law marginalises the
-    // ancestor (`lawof(x)` of `x ~ Dirac(mu)`, `mu ~ Normal` is Normal), so the walk
-    // keeps the value set and the marginal refuses as on main.
-    let reason = refusal(
+    // Marginalizing the random location gives a Normal. Its image has
+    // the same preimage score and volume correction as the direct map.
+    let marginal = lp(
         "mu ~ Normal(0.0, 1.0)\nx ~ Dirac(mu)\nd = pushfwd(fn(2.0 * _), lawof(x))\n\
          lp = logdensityof(d, 1.0)",
     );
-    assert!(
-        reason.contains("no closed form covers this marginal"),
-        "{reason}"
-    );
+    let direct = lp("d = pushfwd(fn(2.0 * _), Normal(0.0, 1.0))\nlp = logdensityof(d, 1.0)");
+    assert_eq!(marginal, direct);
+    assert!(marginal.contains("Normal"), "{marginal}");
+    assert_eq!(eval(&call_arg(&marginal, "builtin_logdensityof", 2)), 0.5);
+    assert_eq!(eval(&call_arg(&marginal, "sub", 1)), 2.0_f64.ln());
     // The joint law of such a draw and its ancestor is a point mass in the draw
     // given the ancestor, beside a continuous part.
     let reason = refusal(
@@ -2140,6 +2140,18 @@ s=densityof(K(2),{x})"
     }
 
     for zero in [
+        "(1.0e-200 * 1.0e-200) - (1.0e-200 * 1.0e-200)",
+        "(1.0e-200 / 1.0e200) - (1.0e-200 / 1.0e200)",
+        "1.0e-200 ^ 2 - 1.0e-200 ^ 2",
+        "abs2(1.0e-200) - abs2(1.0e-200)",
+        "0.0 * (1.0e-200 * 1.0e-200)",
+        "(1.0e-200 * 1.0e-200) * 0.0",
+        "log(2.0) * 3.0 - log(2.0) * 3.0",
+        "prod([0.0, exp(1.0)])",
+        "sum([log(2.0), -log(2.0)])",
+        "(q -> q - q)(log(3.0))",
+        "l1norm([0.0, 0.0])",
+        "cumsum([1.0, -1.0])[2]",
         "maximum([0.0, -1.0])",
         "minimum([0.0, 1.0])",
         "round(0.5)",
@@ -2166,6 +2178,43 @@ s=densityof(K(2),{x})"
         "a=2.0\nb=log(a)\nc=log(a)\ns=densityof(superpose(weighted(b-c,Beta(0.5,0.5)),Uniform(unitinterval)),0.0)".into(),
         1.,
     );
+    for zero in ["a-a", "a-b", "r.a"] {
+        add(
+            format!(
+                "a=1.0e-200 * 1.0e-200\nb=1.0e-200 * 1.0e-200\nr=record(a=0.0)\ns=densityof(superpose(weighted({zero},Beta(0.5,0.5)),Uniform(unitinterval)),0.0)"
+            ),
+            1.,
+        );
+    }
+    // A common positive factor cancels even when the factor and the
+    // normalizer would both round to zero in linear space.
+    for factor in [
+        "exp(-1000.0)",
+        "abs2(1.0e-200)",
+        "1.0e-200 / 1.0e200",
+        "x*x",
+    ] {
+        for ratio in [1.0, 3.0] {
+            add(
+                format!(
+                    "x=1.0e-200\nw={factor}\ns=logdensityof(normalize(superpose(weighted(w,Normal(0.0,1.0)),weighted({ratio} * w,Normal(1.0,1.0)))),0.0)"
+                ),
+                ((phi(0.) + ratio * phi(1.)) / (1. + ratio)).ln(),
+            );
+        }
+    }
+    add(
+        "s=logdensityof(normalize(weighted(2.0,weighted(1.0e-200 * 1.0e-200,Normal(0.0,1.0)))),0.0)".into(),
+        phi(0.).ln(),
+    );
+    add(
+        "s=logdensityof(normalize(truncate(weighted(1.0e-200 * 1.0e-200,Normal(0.0,1.0)),interval(0.0,inf))),0.5)".into(),
+        (2. * phi(0.5)).ln(),
+    );
+    add(
+        "s=logdensityof(weighted(1.0e200 * 1.0e200,Normal(0.0,1.0)),0.0)".into(),
+        2. * 1.0e200_f64.ln() + phi(0.).ln(),
+    );
     // The beta density diverges at zero. Every strictly positive weight
     // preserves this pole, even below the smallest floating-point number.
     for (weight, log_mass) in [
@@ -2174,6 +2223,26 @@ s=densityof(K(2),{x})"
         ("abs2(-1.0e-200)", 2. * 1.0e-200_f64.ln()),
         ("1.0e-200 / 1.0e200", 2. * 1.0e-200_f64.ln()),
         ("1.0e-200 ^ 2", 2. * 1.0e-200_f64.ln()),
+        ("2.0 * exp(-1000.0)", 2_f64.ln() - 1000.),
+        ("exp(-1000.0) + exp(-1000.0)", 2_f64.ln() - 1000.),
+        (
+            "exp(-1000.0) - exp(-1001.0)",
+            (-(-1_f64).exp()).ln_1p() - 1000.,
+        ),
+        ("exp(-1000.0) / 2.0", -1000. - 2_f64.ln()),
+        ("sqrt(exp(-2000.0))", -1000.),
+        ("exp(-500.0) * exp(-500.0)", -1000.),
+        ("exp(-1000.0) ^ 2", -2000.),
+        ("invlogit(-1000.0)", -1000.),
+        ("1.0 - tanh(100.0)", 2_f64.ln() - 200.),
+        ("1.0e-200 * 1.0e-200 * 1.0e300 * 1.0e300", 1.0e200_f64.ln()),
+        (
+            "mean([1.0e-200 * 1.0e-200, 0.0])",
+            2. * 1.0e-200_f64.ln() - 2_f64.ln(),
+        ),
+        ("mean([1.0, 1.0e-20, -1.0])", (1.0e-20_f64 / 3.).ln()),
+        ("max(exp(-1000.0), 0.0)", -1000.),
+        ("ifelse(true, exp(-1000.0), 1.0)", -1000.),
         ("exp(-1000.0)", -1000.),
         ("softplus(-1000.0)", -1000.),
         ("sum([1.0e16, 1.0, -1.0e16])", 0.),
@@ -2199,6 +2268,7 @@ s=densityof(K(2),{x})"
             .contains("weight cannot be NaN")
     );
     for invalid in [
+        "(exp(709.0) + exp(709.7)) - (exp(709.0) + exp(709.7))",
         "exp(1000.0) - exp(1000.0)",
         "prod([0.0, inf])",
         "sum([inf, -inf])",
@@ -2231,6 +2301,37 @@ s=densityof(K(2),{x})"
         "f(t) = logdensityof(broadcast((m, s) -> Normal(m, s), t, 1.0), 0.5)\ns = f(1.0)".into(),
         phi(0.5).ln(),
     );
+    let single = phi(0.5).ln();
+    for (body, expected) in [
+        ("1.0 + logdensityof(Normal.(t,1.0),x)", 1.0 + single),
+        ("-logdensityof(Normal.(t,1.0),x)", -single),
+        (
+            "logdensityof(weighted(2.0,Normal.(t,1.0)),x)",
+            single + 2.0_f64.ln(),
+        ),
+        ("record(a=logdensityof(Normal.(t,1.0),x)).a", single),
+    ] {
+        add(format!("f(t,x) = {body}\ns = f(1.0,0.5)"), expected);
+    }
+    add(
+        "f(t,x) = logdensityof(Normal.(t,1.0),x)\ns = sum(broadcast(f,[1.0,2.0],[0.5,0.6]))".into(),
+        single + phi(1.4).ln(),
+    );
+    add(
+        "s = totalmass(broadcast(x -> weighted(2.0,Normal(x,1.0)),1.0))".into(),
+        2.0,
+    );
+    add("a = elementof(reals)\nK = functionof(truncate(iid(locscale(Normal(0.0,1.0),0.0,a),3),ordered(3)),a=a)\ns = totalmass(K(1.5))".into(), 1.0/6.0);
+    for law in [
+        "Normal(0.0,exp(-1000.0))",
+        "Uniform(interval(0.0,1.0e-200*1.0e-150))",
+        "locscale(Normal(0.0,1.0),0.0,true)",
+    ] {
+        add(
+            format!("s = totalmass(truncate(iid({law},3),ordered(3)))"),
+            1.0 / 6.0,
+        );
+    }
     // The application fixes the length of U .* t. One draw needs no
     // ordering correction, while three ordered draws gain log(3!).
     let product = "iid(Normal(sum(U .* t),1.0),lengthof(U .* t))";

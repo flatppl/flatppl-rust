@@ -286,6 +286,24 @@ fn closed_ordered_sampling_uses_one_sort_and_one_rng_draw() {
     );
 }
 
+#[test]
+fn ordered_samples_check_the_element_law_before_returning_the_sorted_vector() {
+    for law in ["Normal(0.0, a)", "Exponential(a)", "Beta(a, 1.0)"] {
+        let source = format!(
+            "a = elementof(reals)\nrng = elementof(rngstates)\n\
+             c, r = rand(tilt(iid({law},3),Lebesgue(ordered(3))),rng)\n\
+             inputs = (rng,a)\noutputs = (c,r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert!(ir.contains("dense<0x7FC00000>"), "{law}");
+        assert!(
+            ir.lines()
+                .any(|line| line.contains("stablehlo.select") && line.contains("tensor<3xf32>")),
+            "{law}"
+        );
+    }
+}
+
 /// A captured scale is drawn once before its vector, including when the vector
 /// is returned twice and consumed by a derived field. The exported successor
 /// state must agree with explicit sequential draws.

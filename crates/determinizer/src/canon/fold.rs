@@ -19,7 +19,7 @@ use crate::driver::{map_tree, rebuild_with_children, referenced_binding_names};
 pub(crate) fn const_fold(m: &mut Module) -> bool {
     let mut replacements: HashMap<NodeId, NodeId> = HashMap::new();
     let roots = m.bindings().map(|(_, b)| (b.rhs, false)).collect();
-    fold_roots(m, roots, &mut replacements, false);
+    fold_roots(m, roots, &mut replacements, None);
     if replacements.is_empty() {
         return false;
     }
@@ -41,7 +41,13 @@ pub(crate) fn const_fold(m: &mut Module) -> bool {
 
 /// Read a constant expression without rewriting the surrounding bindings.
 pub(crate) fn folded_scalar(m: &mut Module, root: NodeId) -> Option<Scalar> {
-    fold_roots(m, vec![(root, false)], &mut HashMap::new(), true).remove(&root)?
+    fold_roots(
+        m,
+        vec![(root, false)],
+        &mut HashMap::new(),
+        Some(&mut HashMap::new()),
+    )
+    .remove(&root)?
 }
 
 pub(crate) enum FoldedWeight {
@@ -49,89 +55,253 @@ pub(crate) enum FoldedWeight {
     Log(NodeId),
 }
 
-/// Preserve the logarithm when forming the scalar weight first would
-/// discard its magnitude. Keep this local to density lowering: ordinary
-/// arithmetic still has its floating-point semantics.
-pub(crate) fn folded_weight(m: &mut Module, root: NodeId) -> Option<FoldedWeight> {
+// A logarithm is used only to recover a lost magnitude. In particular,
+// rounded logarithms are never compared for equality to prove cancellation.
+#[derive(Clone, Copy)]
+struct Magnitude {
+    log: f64,
+    negative: bool,
+    restore: bool,
+}
+
+impl Magnitude {
+    fn new(log: f64, negative: bool, restore: bool) -> Option<Self> {
+        log.is_finite().then_some(Self {
+            log,
+            negative,
+            restore: restore || log < f64::MIN_POSITIVE.ln() || log > f64::MAX.ln(),
+        })
+    }
+
+    fn scalar(x: f64) -> Option<Self> {
+        x.is_finite().then_some(Self {
+            log: x.abs().ln(),
+            negative: x < 0.,
+            restore: false,
+        })
+    }
+
+    fn product(self, rhs: Self) -> Option<Self> {
+        if self.log > f64::MAX.ln() || rhs.log > f64::MAX.ln() {
+            return None;
+        }
+        if self.log == f64::NEG_INFINITY || rhs.log == f64::NEG_INFINITY {
+            return Self::scalar(0.);
+        }
+        Self::new(
+            self.log + rhs.log,
+            self.negative != rhs.negative,
+            self.restore || rhs.restore,
+        )
+    }
+
+    fn sum(self, rhs: Self) -> Option<Self> {
+        if self.log == f64::NEG_INFINITY {
+            return Some(rhs);
+        }
+        if rhs.log == f64::NEG_INFINITY {
+            return Some(self);
+        }
+        let (large, small) = if self.log >= rhs.log {
+            (self, rhs)
+        } else {
+            (rhs, self)
+        };
+        let delta = small.log - large.log;
+        let correction = if self.negative == rhs.negative {
+            delta.exp().ln_1p()
+        } else {
+            // Equal rounded magnitudes are inconclusive. An exact
+            // cancellation must have been established by the scalar pass.
+            (-delta.exp_m1()).ln()
+        };
+        Self::new(
+            large.log + correction,
+            large.negative,
+            self.restore || rhs.restore,
+        )
+    }
+}
+
+fn weight_magnitude(
+    m: &Module,
+    id: NodeId,
+    scalars: &HashMap<NodeId, Option<Scalar>>,
+    weights: &HashMap<NodeId, Magnitude>,
+    promoted: &HashSet<flatppl_core::Symbol>,
+) -> Option<Magnitude> {
     use BuiltinId as B;
-    let values = fold_roots(m, vec![(root, false)], &mut HashMap::new(), true);
-    let number = |x: &NodeId| match values.get(x)?.as_ref()? {
+    let number = |x: &NodeId| match scalars.get(x)?.as_ref()? {
         Scalar::Real(v) if v.is_finite() => Some(*v),
         Scalar::Int(v) => Some(*v as f64),
         _ => None,
     };
-    if number(&root) == Some(0.) {
-        return Some(FoldedWeight::Zero);
+    if let Some(rhs) = self_ref_target(m, id, promoted) {
+        return weights.get(&rhs).copied();
     }
-    let promoted = super::promoted_input_names(m);
-    let id = constant_target(m, root, &promoted)?;
-    let Node::Call(call) = m.node(id).clone() else {
-        return None;
+    // A positive product may overflow before taking its logarithm.
+    // Its log can still score the weight itself, but an overflowing
+    // operand must never turn 0 * inf or inf - inf into a proven zero.
+    let get = |x: &NodeId| weights.get(x).copied().filter(|v| v.log <= f64::MAX.ln());
+    let Node::Call(call) = m.node(id) else {
+        return Magnitude::scalar(number(&id)?);
     };
-    let log_abs = |m: &mut Module, x: f64| {
-        let value = m.alloc(Node::Lit(Scalar::Real(x.abs())));
-        graph::call(m, B::Log, &[value])
-    };
-    let log = match (call.head.builtin()?, call.args.as_ref()) {
-        (B::Sum | B::Mean, [_]) if number(&root)? > 0. => log_abs(m, number(&root)?),
-        (B::Prod, [xs]) => {
-            let vector = constant_target(m, *xs, &promoted)?;
-            let factors = graph::expect_call(m, vector, B::Vector)?
-                .args
-                .iter()
-                .map(number)
-                .collect::<Option<Vec<_>>>()?;
-            let product = factors.iter().product::<f64>();
-            if product != 0. || product.is_sign_negative() || factors.contains(&0.) {
-                return None;
-            }
-            let terms: Vec<_> = factors.into_iter().map(|x| log_abs(m, x)).collect();
-            graph::fold_add(m, &terms)
-        }
-        // log(log1p(exp(x))) rounds to x once exp(x) underflows.
-        (B::Exp | B::Softplus, [x]) if number(x)?.exp() == 0. => *x,
-        (B::Abs2, [x]) if number(x)? != 0. && number(x)?.powi(2) == 0. => {
-            let a = log_abs(m, number(x)?);
-            graph::call(m, B::Add, &[a, a])
-        }
-        (op @ (B::Mul | B::Divide), [x, y]) => {
-            let (a, b) = (number(x)?, number(y)?);
-            if a == 0. || b == 0. || a.is_sign_negative() != b.is_sign_negative() {
-                return None;
-            }
-            let (value, combine) = if op == B::Mul {
-                (a * b, B::Add)
-            } else {
-                (a / b, B::Sub)
+    let op = call.head.builtin()?;
+    if let Some(value) = number(&id) {
+        let mut result = Magnitude::scalar(value)?;
+        result.restore = matches!(op, B::Sum | B::Mean)
+            || call.args.iter().any(|x| get(x).is_some_and(|v| v.restore));
+        return Some(result);
+    }
+    match (op, call.args.as_ref()) {
+        (B::Exp | B::Softplus | B::Invlogit, [x]) => {
+            let x = number(x)?;
+            let softplus = |t: f64| t.max(0.) + (-t.abs()).exp().ln_1p();
+            let log = match op {
+                B::Exp => x,
+                B::Invlogit => -softplus(-x),
+                _ if x.exp() == 0. => x,
+                _ => softplus(x).ln(),
             };
-            if value != 0. {
-                return None;
+            Magnitude::new(log, false, false)
+        }
+        (B::Neg | B::Abs | B::Abs2 | B::Sqrt, [x]) => {
+            let a = get(x)?;
+            match op {
+                B::Neg => Some(Magnitude {
+                    negative: !a.negative,
+                    ..a
+                }),
+                B::Abs => Some(Magnitude {
+                    negative: false,
+                    ..a
+                }),
+                B::Abs2 => Magnitude::new(2. * a.log, false, a.restore),
+                _ if !a.negative => Magnitude::new(0.5 * a.log, false, a.restore),
+                _ => None,
             }
-            let left = log_abs(m, a);
-            let right = log_abs(m, b);
-            graph::call(m, combine, &[left, right])
+        }
+        (B::Mul, [x, y]) => get(x)?.product(get(y)?),
+        (B::Divide, [x, y]) => {
+            let (a, b) = (get(x)?, get(y)?);
+            Magnitude::new(
+                a.log - b.log,
+                a.negative != b.negative,
+                a.restore || b.restore,
+            )
         }
         (B::Pow, [x, y]) => {
-            let (a, b) = (number(x)?, number(y)?);
-            if a == 0. || (a < 0. && b % 2. != 0.) || a.abs().powf(b) != 0. {
+            let (a, p) = (get(x)?, number(y)?);
+            if a.negative && p.fract() != 0. {
                 return None;
             }
-            let base = log_abs(m, a);
-            graph::call(m, B::Mul, &[base, *y])
+            Magnitude::new(a.log * p, a.negative && p % 2. != 0., a.restore)
         }
-        _ => return None,
-    };
-    Some(FoldedWeight::Log(log))
+        (B::Add, [x, y]) => get(x)?.sum(get(y)?),
+        (B::Sub, [x, y]) => {
+            if number(x) == Some(1.)
+                && let Some(tanh) =
+                    graph::expect_call(m, constant_target(m, *y, promoted)?, B::Tanh)
+                && let [t] = tanh.args.as_ref()
+            {
+                // 1 - tanh(t) = 2 / (1 + exp(2t)).
+                let t = 2. * number(t)?;
+                return Magnitude::new(
+                    std::f64::consts::LN_2 - t.max(0.) - (-t.abs()).exp().ln_1p(),
+                    false,
+                    true,
+                );
+            }
+            let mut rhs = get(y)?;
+            rhs.negative = !rhs.negative;
+            get(x)?.sum(rhs)
+        }
+        (B::Min | B::Max, [x, y]) => {
+            let (a, b) = (get(x)?, get(y)?);
+            let less = match (a.negative, b.negative) {
+                (true, true) => a.log > b.log,
+                (false, false) => a.log < b.log,
+                _ => a.negative,
+            };
+            Some(if less == (op == B::Min) { a } else { b })
+        }
+        (B::Ifelse, [cond, x, y]) => {
+            let Scalar::Bool(take) = scalars.get(cond)?.as_ref()? else {
+                return None;
+            };
+            get(if *take { x } else { y })
+        }
+        (B::Sum | B::Mean | B::Prod, [xs]) => {
+            let vector = constant_target(m, *xs, promoted)?;
+            let args = &graph::expect_call(m, vector, B::Vector)?.args;
+            if op == B::Prod {
+                return args
+                    .iter()
+                    .try_fold(Magnitude::scalar(1.)?, |a, b| a.product(get(b)?));
+            }
+            // A nonrepresentable total may still have a definite sign.
+            // Keep its rounded magnitude out of further scalar folds.
+            let sum = if let Some(values) = args.iter().map(number).collect::<Option<Vec<_>>>() {
+                let mut sum = Magnitude::scalar(*sum_parts(&values)?.last()?)?;
+                sum.restore = true;
+                sum
+            } else {
+                args.iter()
+                    .try_fold(Magnitude::scalar(0.)?, |a, b| a.sum(get(b)?))?
+            };
+            if op == B::Mean {
+                Magnitude::new(
+                    sum.log - (args.len() as f64).ln(),
+                    sum.negative,
+                    sum.restore,
+                )
+            } else {
+                Some(sum)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fixed_weight(m: &mut Module, root: NodeId) -> Option<Magnitude> {
+    let root = constant_target(m, root, &super::promoted_input_names(m))?;
+    let root = super::inline_expression(m, root);
+    let mut weights = HashMap::new();
+    fold_roots(
+        m,
+        vec![(root, false)],
+        &mut HashMap::new(),
+        Some(&mut weights),
+    );
+    weights.remove(&root)
+}
+
+pub(crate) fn positive_tiny(m: &mut Module, root: NodeId) -> bool {
+    fixed_weight(m, root).is_some_and(|x| !x.negative && x.log.is_finite() && x.log.exp() == 0.)
+}
+
+pub(crate) fn folded_weight(m: &mut Module, root: NodeId) -> Option<FoldedWeight> {
+    let value = fixed_weight(m, root)?;
+    if value.log == f64::NEG_INFINITY {
+        return Some(FoldedWeight::Zero);
+    }
+    // A sampler may lower to single precision even when the source
+    // scalar fits in a double. Keep its ratio in log space in that case.
+    let portable =
+        (f64::from(f32::MIN_POSITIVE).ln()..=f64::from(f32::MAX).ln()).contains(&value.log);
+    ((value.restore || !portable) && !value.negative)
+        .then(|| FoldedWeight::Log(alloc_real_result(m, value.log)))
 }
 
 fn fold_roots(
     m: &mut Module,
     mut pending: Vec<(NodeId, bool)>,
     replacements: &mut HashMap<NodeId, NodeId>,
-    read_constants: bool,
+    mut weights: Option<&mut HashMap<NodeId, Magnitude>>,
 ) -> HashMap<NodeId, Option<Scalar>> {
     // This phase only allocates new nodes, so cached values stay valid until
     // replacements are applied below. Rewrites get a fresh cache next sweep.
+    let read_constants = weights.is_some();
     let mut scalars = HashMap::new();
     // A weight proof can establish finiteness without rounding a value.
     // Track a magnitude bound and whether strict positivity is proved.
@@ -176,6 +346,14 @@ fn fold_roots(
                 value
             };
             scalars.insert(id, value);
+            if let Some(weights) = weights.as_deref_mut()
+                && let Some(w) = weight_magnitude(m, id, &scalars, weights, &promoted)
+            {
+                if w.restore && w.log.exp() == 0. {
+                    finite.insert(id, (0., false));
+                }
+                weights.insert(id, w);
+            }
         } else if open.contains(&id) {
             continue;
         } else {
@@ -199,7 +377,7 @@ fn fold_roots(
 // Keep roundoff as nonoverlapping partials until cancellation is complete.
 // A single remaining component is exactly representable. Several components
 // cannot be collapsed to a scalar for use in subsequent equality proofs.
-fn exact_sum(values: &[f64]) -> Option<f64> {
+fn sum_parts(values: &[f64]) -> Option<Vec<f64>> {
     let mut parts = Vec::<f64>::new();
     for &value in values {
         let mut x = value;
@@ -225,7 +403,11 @@ fn exact_sum(values: &[f64]) -> Option<f64> {
             parts.push(x);
         }
     }
-    match parts.as_slice() {
+    Some(parts)
+}
+
+fn exact_sum(values: &[f64]) -> Option<f64> {
+    match sum_parts(values)?.as_slice() {
         [] => Some(0.),
         [x] => Some(*x),
         _ => None,
@@ -250,7 +432,7 @@ fn exact_reduction(op: BuiltinId, values: &[f64]) -> Option<f64> {
             (product != 0. && p.mul_add(x, -product) == 0.).then_some(product)
         }),
         B::Var | B::Std if values.len() > 1 && values.iter().all(|&x| x == values[0]) => Some(0.),
-        B::L2norm if values.iter().all(|&x| x == 0.) => Some(0.),
+        B::L1norm | B::L2norm if values.iter().all(|&x| x == 0.) => Some(0.),
         _ => None,
     }
 }
@@ -323,11 +505,31 @@ fn scalar_limit(
                 | B::Minimum
                 | B::Std
                 | B::Var
+                | B::L1norm
                 | B::L2norm),
             ),
             [xs],
         ) => {
-            let values = vector(*xs)?
+            let items = vector(*xs)?;
+            if op == B::Prod
+                && items.iter().any(|x| number(x) == Some(0.))
+                && items.iter().all(|x| magnitude(x).is_some())
+            {
+                return Some(Scalar::Real(0.));
+            }
+            if matches!(op, B::Sum | B::Mean)
+                && let [x, y] = items
+                && magnitude(x).is_some()
+                && magnitude(y).is_some()
+                && [(*x, *y), (*y, *x)].into_iter().any(|(a, b)| {
+                    resolve(b)
+                        .and_then(|b| graph::expect_call(m, b, B::Neg))
+                        .is_some_and(|c| matches!(c.args.as_ref(), [t] if m.structural_eq(a, *t)))
+                })
+            {
+                return Some(Scalar::Real(0.));
+            }
+            let values = items
                 .iter()
                 .map(|x| number(x).filter(|v| v.is_finite()))
                 .collect::<Option<Vec<_>>>()?;
@@ -340,6 +542,11 @@ fn scalar_limit(
             let offset = usize::try_from(*index)
                 .ok()?
                 .checked_sub(usize::from(op == B::Get))?;
+            if let Some(prefix) = graph::expect_call(m, resolve(*xs)?, B::Cumsum) {
+                let items = vector(*prefix.args.first()?)?.get(..=offset)?;
+                let values = items.iter().map(number).collect::<Option<Vec<_>>>()?;
+                return exact_sum(&values).map(Scalar::Real);
+            }
             scalars.get(vector(*xs)?.get(offset)?)?.clone()
         }
         (Some(B::Log), [x]) if finite.get(x).is_some_and(|p| p.1) => {
@@ -372,6 +579,21 @@ fn scalar_limit(
         {
             Some(Scalar::Real(0.))
         }
+        (Some(B::Neg), [x]) => {
+            let bound = magnitude(x)?;
+            finite.insert(id, (bound, false));
+            None
+        }
+        (Some(B::Mul), [x, y]) => {
+            let bound = magnitude(x)? * magnitude(y)?;
+            if number(x) == Some(0.) || number(y) == Some(0.) {
+                return Some(Scalar::Real(0.));
+            }
+            if bound.is_finite() {
+                finite.insert(id, (bound, false));
+            }
+            None
+        }
         (Some(B::Add | B::Sub), [x, y]) => {
             let bound = magnitude(x)? + magnitude(y)?;
             if bound.is_finite() {
@@ -389,12 +611,6 @@ fn scalar_limit(
                 finite.insert(id, (result, result > 0.));
             }
             None
-        }
-        (Some(BuiltinId::Mul), [x, y])
-            if (number(x) == Some(0.) && finite.contains_key(y))
-                || (number(y) == Some(0.) && finite.contains_key(x)) =>
-        {
-            Some(Scalar::Real(0.))
         }
         _ => None,
     }

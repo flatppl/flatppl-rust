@@ -384,6 +384,16 @@ pub(crate) fn lower_closed_measure_sample(
 ) -> Result<(NodeId, NodeId), RefuseError> {
     let (resolved, _) = resolve_ref(m, measure);
     if let Some(body) = crate::kernel::reduce_kernel_application(m, resolved) {
+        // A retained parent must be drawn before the conditional leaf.
+        // Reuse the shared law sampler so every dependency is sampled once.
+        if split_kernel_constructor(m, body).is_some()
+            && !transitive_draw_bindings(m, body).is_empty()
+        {
+            let draw = graph::call(m, BuiltinId::Draw, &[body]);
+            let value = crate::kernel::named_draw(m, draw);
+            let law = graph::call(m, BuiltinId::Lawof, &[value]);
+            return lower_closed_measure_sample(m, law, rng);
+        }
         return lower_closed_measure_sample(m, body, rng);
     }
     if let Some(law) = crate::density::exponential_tilt::recognize(m, resolved) {
@@ -513,6 +523,17 @@ fn lower_normalized_weight_sample(
     rng: NodeId,
     sample_name: Option<Symbol>,
 ) -> Result<(NodeId, NodeId), RefuseError> {
+    if let Some((base, negative)) = restricted::symmetric_half(m, measure) {
+        let draw = graph::call(m, BuiltinId::Draw, &[base]);
+        let (point, next) = lower_draw(m, draw, rng, sample_name)?;
+        let value = graph::call(m, BuiltinId::Abs, &[point]);
+        let value = if negative {
+            graph::call(m, BuiltinId::Neg, &[value])
+        } else {
+            value
+        };
+        return Ok((value, next));
+    }
     if let Some((tag, params)) = restricted::parameters(m, measure) {
         let ctor = m.alloc(Node::Const(tag));
         let input = build_record(m, &params);
@@ -645,16 +666,31 @@ fn lower_normalized_superpose_sample(
     };
     let inner = resolve_ref(m, inner).0;
     graph::expect_call(m, inner, BuiltinId::Superpose)?;
+    if let Err(err) = crate::density::check_normalization(m, measure, inner) {
+        return Some(Err(err));
+    }
     let mut components = Vec::new();
     crate::density::collect_superposition_components(m, inner, &mut components);
     let mut weights = Vec::with_capacity(components.len());
     let mut bases = Vec::with_capacity(components.len());
     for component in components {
-        let resolved = resolve_ref(m, component).0;
-        let (weight, base) = match graph::expect_call(m, resolved, BuiltinId::Weighted) {
-            Some(c) if c.args.len() == 2 => (c.args[0], c.args[1]),
-            _ => (m.alloc(Node::Lit(Scalar::Real(1.0))), component),
-        };
+        let mut base = component;
+        let mut weight = None;
+        for _ in 0..=m.node_count() {
+            let resolved = resolve_ref(m, base).0;
+            let Some(c) = graph::expect_call(m, resolved, BuiltinId::Weighted) else {
+                break;
+            };
+            let [factor, inner] = *c.args else { break };
+            if crate::density::weight_is_variate_dependent(m, factor) {
+                break;
+            }
+            weight = Some(match weight {
+                None => factor,
+                Some(previous) => graph::call(m, BuiltinId::Mul, &[previous, factor]),
+            });
+            base = inner;
+        }
         let probability = matches!(
             crate::density::known_type(m, resolve_ref(m, base).0),
             Some(Type::Measure {
@@ -662,19 +698,23 @@ fn lower_normalized_superpose_sample(
                 ..
             })
         );
-        if !probability || crate::density::weight_is_variate_dependent(m, weight) {
+        if !probability {
             return Some(Err(refuse(
                 measure,
                 m,
                 "superpose sampling requires probability components with constant weights",
             )));
         }
-        weights.push(weight);
+        weights.push(weight.unwrap_or_else(|| m.alloc(Node::Lit(Scalar::Real(1.0)))));
         bases.push(base);
     }
-    let weights = graph::call(m, BuiltinId::Vector, &weights);
-    let total = graph::call(m, BuiltinId::Sum, &[weights]);
-    let probabilities = crate::density::tilt::elementwise(m, BuiltinId::Divide, &[weights, total]);
+    let probabilities = if let Some(logs) = crate::density::stable_component_logs(m, &weights) {
+        graph::call(m, BuiltinId::Softmax, &[logs])
+    } else {
+        let weights = graph::call(m, BuiltinId::Vector, &weights);
+        let total = graph::call(m, BuiltinId::Sum, &[weights]);
+        crate::density::tilt::elementwise(m, BuiltinId::Divide, &[weights, total])
+    };
     let p = m.intern("p");
     let input = build_record(m, &[(p, probabilities)]);
     let categorical = m.intern("Categorical0");
@@ -1082,7 +1122,7 @@ fn lower_tilt_sample(
     if let Some(law) = crate::density::exponential_tilt::recognize(m, measure) {
         return sample_exponential_tilt(m, law, rng, sample_name);
     }
-    let law = crate::density::tilt::on_set(m, measure)?.ok_or_else(|| {
+    let law = crate::density::tilt::on_set(m, measure,crate::density::tilt::Use::Sample)?.ok_or_else(|| {
         refuse(
             measure,
             m,
@@ -1235,6 +1275,13 @@ fn lower_iid_sample(
     if let Some(body) = crate::kernel::reduce_kernel_application(m, kernel) {
         return lower_iid_sample(m, body, iid_node, rng, sample_name);
     }
+    if matches!(
+        builtin_op(m, kernel),
+        Some(BuiltinId::Iid | BuiltinId::Broadcast)
+    ) && let Some(point) = repeated_point(m, iid_node)
+    {
+        return sample_point(m, point, rng, sample_name);
+    }
     if builtin_op(m, kernel) == Some(BuiltinId::Jointchain) {
         let size =
             graph::expect_call(m, iid_node, BuiltinId::Iid).and_then(|c| c.args.get(1).copied());
@@ -1339,6 +1386,16 @@ fn lower_iid_sample(
         ));
     }
     if builtin_op(m, kernel) == Some(BuiltinId::Normalize) {
+        if let Some((base, negative)) = restricted::symmetric_half(m, kernel) {
+            let (point, next) = lower_iid_sample(m, base, iid_node, rng, sample_name)?;
+            let value = crate::density::tilt::elementwise(m, BuiltinId::Abs, &[point]);
+            let value = if negative {
+                graph::call(m, BuiltinId::Neg, &[value])
+            } else {
+                value
+            };
+            return Ok((value, next));
+        }
         if let Some((tag, params)) = restricted::parameters(m, kernel) {
             let ctor = m.alloc(Node::Const(tag));
             let input = build_record(m, &params);
@@ -1376,6 +1433,33 @@ fn lower_iid_sample(
         rng,
         sample_name,
     ))
+}
+
+// Each iid axis repeats the entire point, preserving nested event shapes.
+// Keep one Dirac primitive so the sample ABI threads the original RNG key.
+fn repeated_point(m: &mut Module, law: NodeId) -> Option<NodeId> {
+    let law = resolve_ref(m, law).0;
+    let law = crate::kernel::reduce_kernel_application(m, law).unwrap_or(law);
+    if let Some(iid) = graph::expect_call(m, law, BuiltinId::Iid) {
+        let [base, size] = *iid.args else { return None };
+        let point = repeated_point(m, base)?;
+        return Some(graph::call(m, BuiltinId::Fill, &[point, size]));
+    }
+    if builtin_op(m, law) == Some(BuiltinId::Broadcast) {
+        return broadcast::point(m, law);
+    }
+    crate::density::point_mass_atom(m, law)
+}
+
+fn sample_point(
+    m: &mut Module,
+    point: NodeId,
+    rng: NodeId,
+    sample_name: Option<Symbol>,
+) -> Result<(NodeId, NodeId), RefuseError> {
+    let law = graph::call(m, BuiltinId::Dirac, &[point]);
+    let draw = graph::call(m, BuiltinId::Draw, &[law]);
+    lower_draw(m, draw, rng, sample_name)
 }
 
 fn reshape_events(m: &mut Module, values: NodeId, dims: &[usize]) -> NodeId {
@@ -1732,6 +1816,14 @@ fn transitive_draw_bindings(m: &Module, root: NodeId) -> Vec<BindingId> {
             } else {
                 queue.push(m.binding(bid).rhs);
             }
+        }
+        // A reification's internal draws belong to its own law. Follow
+        // the application arguments, leaving the callable body closed.
+        if matches!(
+            builtin_op(m, id),
+            Some(BuiltinId::Kernelof | BuiltinId::Lawof)
+        ) {
+            continue;
         }
         m.for_each_child(id, |c| queue.push(c));
     }

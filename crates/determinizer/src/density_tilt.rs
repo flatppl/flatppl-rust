@@ -43,6 +43,7 @@ pub(crate) enum SetLaw {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
     Tilt,
+    Sample,
     Restriction,
     Mass,
 }
@@ -65,6 +66,9 @@ fn parameter(m: &mut Module, id: NodeId) -> Option<f64> {
     }
     if promoted_input(m, id) {
         return None;
+    }
+    if let Some(Scalar::Bool(value)) = crate::canon::folded_scalar(m, id) {
+        return Some(u8::from(value) as f64);
     }
     let id = crate::canon::inline_expression(m, id);
     let id = resolve_ref_chain(m, id).0;
@@ -106,6 +110,14 @@ fn valid_parameters(m: &mut Module, checks: Vec<Check>) -> Option<NodeId> {
     let mut valid = None;
     for check in checks {
         let term = match check {
+            Check::Finite(x) if matches!(m.type_of(x), Some(Type::Scalar(ScalarType::Boolean))) => {
+                continue;
+            }
+            Check::Positive(x) | Check::Scale(x)
+                if matches!(m.type_of(x), Some(Type::Scalar(ScalarType::Boolean))) =>
+            {
+                x
+            }
             Check::Finite(x) => graph::call(m, B::Isfinite, &[x]),
             Check::Increasing(lo, hi) => graph::call(m, B::Gt, &[hi, lo]),
             Check::Scale(x) | Check::Positive(x) => {
@@ -174,8 +186,8 @@ fn finite_mass_positive(m: &mut Module, node: NodeId) -> Option<bool> {
             // Use the support of the interval integral. An arbitrary inferred
             // value set can be wider than the region of positive density.
             let bounds = if let Some([_, lo, hi]) = integral::stable_interval(m, node) {
-                let lo = static_real(m, lo)?;
-                let hi = static_real(m, hi)?;
+                let lo = parameter(m, lo)?;
+                let hi = parameter(m, hi)?;
                 match measure_domain_and_support(m, base).1 {
                     ValueSet::Reals => (lo, hi),
                     ValueSet::NonNegReals | ValueSet::PosReals => (lo.max(0.0), hi),
@@ -241,7 +253,11 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
             if !matches!(
                 known_type(m, shift),
                 None | Some(
-                    Type::Any | Type::Var(_) | Type::Scalar(ScalarType::Integer | ScalarType::Real)
+                    Type::Any
+                        | Type::Var(_)
+                        | Type::Scalar(
+                            ScalarType::Boolean | ScalarType::Integer | ScalarType::Real
+                        )
                 )
             ) {
                 return false;
@@ -255,34 +271,12 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
             }
             // The scale can depend on a caller or an earlier draw. Check its
             // actual value at use, including the result of a composed map.
-            match parameter(m, scale) {
-                // The permutation probability is independent of scale. A
-                // positive scale may underflow before we can draw or score it.
-                Some(0.)
-                    if purpose == Use::Mass
-                        && matches!(
-                            crate::canon::folded_weight(m, scale),
-                            Some(crate::canon::FoldedWeight::Log(_))
-                        ) => {}
-                Some(x) if x == 0.0 || !x.is_finite() => return false,
-                None => {
-                    let source = resolve_ref_chain(m, scale).0;
-                    if purpose != Use::Tilt
-                        && matches!(
-                            builtin_op(m, source),
-                            Some(BuiltinId::Elementof | BuiltinId::External)
-                        )
-                    {
-                        // A free scale ranging over zero admits an atom.
-                        match m.valueset_of(source).or_else(|| m.valueset_of(scale)) {
-                            Some(ValueSet::PosReals | ValueSet::PosIntegers) => (),
-                            Some(ValueSet::Interval(lo, hi)) if *lo > 0. || *hi < 0. => (),
-                            _ => return false,
-                        }
-                    }
-                    guards.push(Check::Scale(scale));
+            if purpose != Use::Mass || !crate::canon::positive_tiny(m, scale) {
+                match parameter(m, scale) {
+                    Some(x) if x == 0.0 || !x.is_finite() => return false,
+                    None => guards.push(Check::Scale(scale)),
+                    _ => {}
                 }
-                _ => {}
             }
             return continuous(m, base, purpose, guards);
         }
@@ -290,7 +284,7 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
             let inner = resolve_ref_chain(m, *inner).0;
             match finite_mass_positive(m, inner) {
                 Some(false) => return false,
-                None if purpose != Use::Tilt => return false,
+                None if matches!(purpose, Use::Restriction | Use::Mass) => return false,
                 _ => {}
             }
             return continuous(m, inner, purpose, guards);
@@ -336,6 +330,13 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
         if m.structural_eq(lo, hi) {
             return false;
         }
+        // For mass alone a positive width need not fit in a machine scalar.
+        if purpose == Use::Mass
+            && parameter(m, lo) == Some(0.)
+            && crate::canon::positive_tiny(m, hi)
+        {
+            return true;
+        }
         // Computed bounds are subject to Uniform's ordinary domain contract.
         return match (parameter(m, lo), parameter(m, hi)) {
             (Some(lo), Some(hi)) => lo.is_finite() && hi.is_finite() && lo < hi,
@@ -376,13 +377,21 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
     names.len() == args.len()
         && names.iter().enumerate().all(|(i, name)| {
             find_kwarg(m, &args, name).is_some_and(|arg| {
+                if purpose == Use::Mass
+                    && matches!(sets.get(i), Some(flatppl_infer::ParamSet::PosReals))
+                    && crate::canon::positive_tiny(m, arg)
+                {
+                    return true;
+                }
                 if let Some(x) = parameter(m, arg) {
                     return x.is_finite()
                         && sets.get(i).and_then(|set| set.contains(x)) != Some(false);
                 }
-                // A draw integrated out by lawof is not a free parameter.
-                // Reintroducing it here would change the scope of the law.
-                if purpose != Use::Tilt && !measure_reaches_draw(m, arg, &[]) {
+                // A sampler binds earlier draws before it uses them. A mass
+                // query must not reintroduce a draw integrated out by lawof.
+                if purpose == Use::Sample
+                    || (purpose != Use::Tilt && !measure_reaches_draw(m, arg, &[]))
+                {
                     // A closed form for the mass erases the density evaluation
                     // that would otherwise check these scalar parameters.
                     guards.push(match sets.get(i) {
@@ -438,7 +447,11 @@ pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId, purpose: Use) 
     })
 }
 
-pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, RefuseError> {
+pub(crate) fn on_set(
+    m: &mut Module,
+    node: NodeId,
+    purpose: Use,
+) -> Result<Option<SetLaw>, RefuseError> {
     let mut guards = Vec::new();
     let Some(call) = graph::expect_call(m, node, BuiltinId::Tilt) else {
         return Ok(None);
@@ -490,9 +503,10 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
         .and_then(|c| c.args.first())
         .copied();
     if let Some(inner) = inner
-        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, Use::Tilt, &mut guards))
+        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, purpose, &mut guards))
     {
-        if let Some((_, parameters)) = normal_ctor(m, inner)
+        if guards.is_empty()
+            && let Some((_, parameters)) = normal_ctor(m, inner)
             && let (Some(mu), Some(sigma)) = (
                 find_kwarg(m, &parameters, "mu"),
                 find_kwarg(m, &parameters, "sigma"),
@@ -569,7 +583,7 @@ pub(super) fn lower_density(
     if let Some(law) = exponential_tilt::recognize(m, node) {
         return exponential_tilt::density(m, law, point);
     }
-    if let Some(law) = on_set(m, node)? {
+    if let Some(law) = on_set(m, node, Use::Tilt)? {
         return match law {
             SetLaw::IidNormal(normal) => Ok(normal_density(m, normal, point)),
             SetLaw::ZeroSumNormals(normal) => Ok(zerosum_density(m, normal, point)),

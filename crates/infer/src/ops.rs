@@ -394,7 +394,7 @@ fn op_rule(
         Some(BuiltinId::Qr) => qr_type(inf, id, args),
         Some(BuiltinId::Cross) => cross_type(inf, id, args),
         Some(BuiltinId::Pow) => promote2(arg_ty(args, 0), arg_ty(args, 1)),
-        Some(BuiltinId::Neg) => args.first().map_or(Type::Deferred, |(_, t, _)| t.clone()),
+        Some(BuiltinId::Neg) => arg_ty(args, 0).map_or(Type::Deferred, neg_type),
         Some(BuiltinId::Min | BuiltinId::Max | BuiltinId::Atan2) => {
             promote2(arg_ty(args, 0), arg_ty(args, 1))
         }
@@ -2156,6 +2156,20 @@ fn promote2(a: Option<&Type>, b: Option<&Type>) -> Type {
         },
         _ => Type::Deferred,
     }
+}
+
+// §03 permits Boolean arithmetic. Negating true gives the integer -1,
+// including when the operand is an array or a broadcast cell.
+fn neg_type(input: &Type) -> Type {
+    let mut result = input.clone();
+    let mut leaf = &mut result;
+    while let Type::Array { elem, .. } | Type::TVector { elem, .. } = leaf {
+        leaf = elem;
+    }
+    if *leaf == Type::Scalar(ScalarType::Boolean) {
+        *leaf = Type::Scalar(ScalarType::Integer);
+    }
+    result
 }
 
 /// `divide(a, b) = a / b` (spec §07): true division over scalars that are real
@@ -8285,7 +8299,7 @@ fn broadcast_type(
         ("add" | "sub" | "mul" | "pow" | "min" | "max", [a, b]) => promote2(Some(a), Some(b)),
         // §07 `divide` is `a / b`: integers divide as reals, cell by cell too.
         ("divide", [a, b]) => divide_type(Some(a), Some(b)),
-        ("neg", [a]) => a.clone(),
+        ("neg", [a]) => neg_type(a),
         // The comparisons and the logical connectives, whose per-cell result is a
         // boolean whatever the cell kinds were (their catalogue rows all declare
         // `result: Scalar(Boolean)`). This is the ONLY route §07 gives an
@@ -11395,6 +11409,17 @@ fn kernel_variate(
         Node::Const(sym) => inf.module.resolve(*sym).to_string(),
         _ => return None,
     };
+    // Dirac is a fundamental measure, outside the distribution catalogue.
+    // Its event type is the whole atom, before any iid axes are prepended.
+    if name == "Dirac" {
+        let input = resolve_binding_refs(inf, kernel_input_node?);
+        let Type::Record(fields) = inf.lookup_type(input)? else {
+            return None;
+        };
+        return fields
+            .iter()
+            .find_map(|(name, ty)| (inf.module.resolve(*name) == "value").then(|| ty.clone()));
+    }
     let name = flatppl_core::RestrictedSample::from_tag(&name)
         .map_or(name.as_str(), |sample| sample.constructor());
     let sig = crate::catalogue::builtin().distribution(name)?;

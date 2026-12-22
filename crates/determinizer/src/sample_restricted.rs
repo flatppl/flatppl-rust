@@ -43,7 +43,32 @@ fn normalized_inner(m: &Module, measure: NodeId) -> Option<NodeId> {
     Some(resolve_ref(m, inner).0)
 }
 
-fn restriction(m: &Module, measure: NodeId) -> Option<(RestrictedSample, NodeId, NodeId, NodeId)> {
+/// Reflect a centered, symmetric continuous law onto either half-line.
+/// Symmetry gives each half mass 1/2, so folding the sample normalizes it.
+pub(super) fn symmetric_half(m: &mut Module, measure: NodeId) -> Option<(NodeId, bool)> {
+    let inner = normalized_inner(m, measure)?;
+    let (base, lo, hi) = interval_restriction(m, inner)?;
+    let lower = crate::density::static_real(m, lo)?;
+    let upper = crate::density::static_real(m, hi)?;
+    let negative = if lower == 0.0 && upper == f64::INFINITY {
+        false
+    } else if lower == f64::NEG_INFINITY && upper == 0.0 {
+        true
+    } else {
+        return None;
+    };
+    let location = match builtin_op(m, base)? {
+        BuiltinId::Dist(DistId::Cauchy | DistId::Laplace) => "location",
+        BuiltinId::Dist(DistId::Logistic) => "mu",
+        BuiltinId::Dist(DistId::StudentT) => return Some((base, negative)),
+        _ => return None,
+    };
+    let (_, args) = split_kernel_constructor(m, base)?;
+    let center = flatppl_infer::constructors::find_parameter(m, &args, location)?;
+    (crate::density::static_real(m, center) == Some(0.0)).then_some((base, negative))
+}
+
+fn interval_restriction(m: &Module, measure: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
     let [base, support] = *graph::expect_call(m, measure, BuiltinId::Truncate)?.args else {
         return None;
     };
@@ -51,7 +76,11 @@ fn restriction(m: &Module, measure: NodeId) -> Option<(RestrictedSample, NodeId,
     else {
         return None;
     };
-    let base = resolve_ref(m, base).0;
+    Some((resolve_ref(m, base).0, lo, hi))
+}
+
+fn restriction(m: &Module, measure: NodeId) -> Option<(RestrictedSample, NodeId, NodeId, NodeId)> {
+    let (base, lo, hi) = interval_restriction(m, measure)?;
     let positive = || {
         crate::density::static_real(m, lo) == Some(1.0)
             && crate::density::static_real(m, hi) == Some(f64::INFINITY)

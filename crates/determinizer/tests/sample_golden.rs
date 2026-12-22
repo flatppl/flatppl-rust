@@ -961,6 +961,27 @@ fn a_normalized_superpose_draws_a_component_by_mass() {
 }
 
 #[test]
+fn tiny_component_masses_are_normalized_before_sampling() {
+    for weight in [
+        "1.0e-200",
+        "1.0e-200 * 1.0e-200",
+        "exp(-1000.0)",
+        "2.0 * exp(-1000.0)",
+    ] {
+        let src = format!(
+            "w = {weight}\nm = superpose(weighted(w, Normal(-5.0,1.0)), weighted(w, Normal(5.0,1.0)))\ns = rnginit(0)\nd, s2 = rand(normalize(m), s)\ninputs = s\noutputs = (d, s2)"
+        );
+        let out = determinize(&parse_infer(&src)).expect("a positive mixture samples");
+        let pir = flatppl_flatpir::write(&out);
+        assert!(flatppl_determinizer::is_flatpdl(&out).is_ok(), "{pir}");
+        assert!(
+            pir.contains("Categorical0") && pir.contains("(softmax "),
+            "{pir}"
+        );
+    }
+}
+
+#[test]
 fn broadcast_zero_atom_mixture_lowers_portably() {
     let model = "p = external(cartpow(unitinterval, 4))\n\
                  row(h) = normalize(superpose(weighted(h, Dirac(0.0)),\n\
@@ -1000,4 +1021,28 @@ fn posterior_analysis_declines_unobserved_nuisance_draws() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn symmetric_half_lines_fold_one_draw_from_the_unrestricted_law() {
+    for base in ["Cauchy(0.0, 2.0)", "Laplace(0.0, 1.0)", "StudentT(3.0)"] {
+        for (lo, hi, negative) in [("0.0", "inf", false), ("-inf", "0.0", true)] {
+            let restricted =
+                format!("d = rand(normalize(truncate({base}, interval({lo}, {hi}))), rnginit(0))");
+            let direct = format!("d = rand({base}, rnginit(0))");
+            let lower = |src: &str| {
+                let out = determinize(&parse_infer(src)).unwrap_or_else(|e| panic!("{src}\n{e:?}"));
+                flatppl_flatpir::write(&out)
+            };
+            let actual = lower(&restricted);
+            assert_eq!(
+                first_sample_term(&actual),
+                first_sample_term(&lower(&direct))
+            );
+            assert!(actual.contains("(abs "), "{actual}");
+            assert_eq!(actual.contains("(neg "), negative, "{actual}");
+        }
+    }
+    let shifted = "d = rand(normalize(truncate(Cauchy(1.0, 1.0), interval(0.0, inf))), rnginit(0))";
+    assert!(determinize(&parse_infer(shifted)).is_err());
 }
