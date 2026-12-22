@@ -250,6 +250,8 @@ enum ChainOp {
     MulBy(NodeId),
     /// `z/c`: inverse `mul(acc, c)`; local logvol `neg(log(abs(c)))`.
     DivBy(NodeId),
+    /// `c/z` on a positive input. The inverse is `c/y`.
+    Reciprocal(NodeId),
     /// `z+c`: inverse `sub(acc, c)`; local logvol `0`.
     AddConstant(NodeId),
     /// `z−c`: inverse `add(acc, c)`; local logvol `0`.
@@ -712,7 +714,9 @@ fn derive_array_affine(
             ChainOp::Registry {
                 op: BuiltinId::Neg, ..
             } => continue,
-            ChainOp::Registry { .. } | ChainOp::OddPow(_) => return Ok(None),
+            ChainOp::Registry { .. } | ChainOp::OddPow(_) | ChainOp::Reciprocal(_) => {
+                return Ok(None);
+            }
         };
         match m.type_of(c) {
             Some(Type::Scalar(_)) if is_scale => {}
@@ -1046,7 +1050,7 @@ pub(crate) fn map_locations(m: &mut Module, f: NodeId, locations: &mut [f64]) ->
 fn map_point(ops: &[ImageOp], mut x: f64) -> Result<f64, &'static str> {
     for op in ops.iter().rev() {
         if op.domain.is_some_and(|d| !d.contains(x)) {
-            return Err("pushfwd: the map is undefined at a point mass");
+            return Err("pushfwd: a point mass lies outside the supported domain of the map");
         }
         x = op.map.at(x);
         if !x.is_finite() {
@@ -1076,6 +1080,26 @@ fn image_extent(ops: &[ImageOp], support: &ValueSet) -> Option<Extent> {
         ext = Some(push_extent(ext, op)?);
     }
     ext
+}
+
+// A discrete endpoint can carry mass. A closed zero endpoint does
+// not establish positivity, even though its continuous hull would.
+pub(crate) fn positive_image(m: &mut Module, call: &Call, support: &ValueSet) -> Option<bool> {
+    let extent = match (call.head.builtin()?, call.args.as_ref()) {
+        (BuiltinId::Pushfwd, &[f, _]) => {
+            let f = resolve_ref(m, f).0;
+            image_extent(&image_ops(m, f)?, support)?
+        }
+        (BuiltinId::Locscale, &[_, shift, scale]) => Extent::of_support(support)?
+            .map(EndpointMap::Scale(static_real(m, scale)?))
+            .map(EndpointMap::Shift(static_real(m, shift)?)),
+        _ => return None,
+    };
+    Some(match extent.lo {
+        Bound::Closed(x) => x > 0.,
+        Bound::Open(x) => x >= 0.,
+        Bound::Unbounded => false,
+    })
 }
 
 /// Push `ext` through ONE op: intersect the op's §06 domain, map the endpoints, and
@@ -1200,6 +1224,15 @@ impl ImageOp {
                 BuiltinId::Divide,
                 false,
             ),
+            ChainOp::Reciprocal(c) => Some(ImageOp {
+                domain: Some(Domain::PosReals),
+                map: EndpointMap::Reciprocal(crate::density::static_real(m, *c)?),
+                build: Build::WithLit {
+                    op: BuiltinId::Divide,
+                    c: *c,
+                    literal_first: true,
+                },
+            }),
             ChainOp::AddConstant(c) => affine(
                 *c,
                 EndpointMap::Shift(literal_real(m, *c)?),
@@ -1274,6 +1307,7 @@ enum EndpointMap {
     /// `x/c` — `divide` by a literal, kept a division so the endpoint is the value
     /// the emitted map produces (`x·(1/c)` is not `x/c`).
     Divide(f64),
+    Reciprocal(f64),
     /// `x + c` — `add` a literal, and `sub` one at `−c`.
     Shift(f64),
     /// `c − x` — `sub` FROM a literal.
@@ -1293,6 +1327,7 @@ impl EndpointMap {
             EndpointMap::Atan => x.atan(),
             EndpointMap::Scale(c) => x * c,
             EndpointMap::Divide(c) => x / c,
+            EndpointMap::Reciprocal(c) => c / x,
             EndpointMap::Shift(c) => x + c,
             EndpointMap::Reflect(c) => c - x,
             EndpointMap::Pow(k) => x.powf(k),
@@ -1305,6 +1340,7 @@ impl EndpointMap {
             EndpointMap::Unary(_) | EndpointMap::Atan | EndpointMap::Shift(_) => false,
             EndpointMap::Scale(c) | EndpointMap::Divide(c) => c < 0.0,
             EndpointMap::Reflect(_) => true,
+            EndpointMap::Reciprocal(c) => c > 0.,
             EndpointMap::Pow(k) => k < 0.0,
         }
     }
@@ -2478,9 +2514,12 @@ fn derive_chain(
         _ => false,
     });
     if symbolic_affine
-        && ops
-            .iter()
-            .any(|op| matches!(op, ChainOp::Registry { .. } | ChainOp::OddPow(_)))
+        && ops.iter().any(|op| {
+            matches!(
+                op,
+                ChainOp::Registry { .. } | ChainOp::OddPow(_) | ChainOp::Reciprocal(_)
+            )
+        })
     {
         return Err(refuse(
             body,
@@ -2504,10 +2543,21 @@ fn derive_chain(
     // keeps `x -> log(neg(x))` refusing. Read a refusal here as "not proven", NOT as
     // "unsound".
     for (i, op) in ops.iter().enumerate() {
-        let ChainOp::Registry { op: name, entry } = op else {
-            continue;
+        let (name, domain) = match op {
+            ChainOp::Registry { op, entry } => (op.name(), entry.domain),
+            ChainOp::Reciprocal(_) => {
+                if i + 1 != ops.len() || !Domain::PosReals.admits(support) {
+                    return Err(refuse(
+                        body,
+                        m,
+                        "unsupported reciprocal: cannot prove positive input apart from a null boundary",
+                    ));
+                }
+                continue;
+            }
+            _ => continue,
         };
-        let Some(domain) = entry.domain else { continue };
+        let Some(domain) = domain else { continue };
         if i + 1 != ops.len() {
             return Err(refuse(
                 body,
@@ -2639,15 +2689,19 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
                 )),
             }
         }
-        // Affine divide: only `u / c` (independent denominator) is affine; `c / u`
-        // (reciprocal) is out of the grammar. The denominator must also
-        // be nonzero — `u / 0.0` is undefined everywhere (refuse rather than
-        // synthesize a degenerate `f_inv = mul(acc, 0.0)`).
+        // A fixed nonzero scale can occur on either side of division.
         Some(BuiltinId::Divide) if args.len() == 2 => match (
             !refs_placeholder(m, args[0], ph),
             is_nonzero_coefficient(m, args[1], ph),
         ) {
             (false, true) => Ok(Some((ChainOp::DivBy(args[1]), args[0]))),
+            (true, false)
+                if crate::density::static_real(m, args[0])
+                    .is_some_and(|x| x.is_finite() && x != 0.)
+                    && refs_placeholder(m, args[1], ph) =>
+            {
+                Ok(Some((ChainOp::Reciprocal(args[0]), args[1])))
+            }
             _ => Err(refuse(
                 cur,
                 m,
@@ -2716,6 +2770,7 @@ fn apply_inverse(m: &mut Module, op: &ChainOp, acc: NodeId) -> NodeId {
         ChainOp::Registry { entry, .. } => entry.inverse.at(m, acc),
         ChainOp::MulBy(c) => graph::call(m, BuiltinId::Divide, &[acc, *c]),
         ChainOp::DivBy(c) => graph::call(m, BuiltinId::Mul, &[acc, *c]),
+        ChainOp::Reciprocal(c) => graph::call(m, BuiltinId::Divide, &[*c, acc]),
         ChainOp::AddConstant(c) => graph::call(m, BuiltinId::Sub, &[acc, *c]),
         ChainOp::SubConstant(c) => graph::call(m, BuiltinId::Add, &[acc, *c]),
         ChainOp::RSubConstant(c) => graph::call(m, BuiltinId::Sub, &[*c, acc]),
@@ -2744,6 +2799,15 @@ fn local_logvol(m: &mut Module, op: &ChainOp, out: NodeId) -> Option<NodeId> {
             let absc = graph::call(m, BuiltinId::Abs, &[*c]);
             let logabs = graph::call(m, BuiltinId::Log, &[absc]);
             Some(graph::call(m, BuiltinId::Neg, &[logabs]))
+        }
+        // At x = c/y the forward derivative has magnitude y²/|c|.
+        ChainOp::Reciprocal(c) => {
+            let y = graph::call(m, BuiltinId::Abs, &[out]);
+            let log_y = graph::call(m, BuiltinId::Log, &[y]);
+            let twice = graph::call(m, BuiltinId::Add, &[log_y, log_y]);
+            let scale = graph::call(m, BuiltinId::Abs, &[*c]);
+            let log_scale = graph::call(m, BuiltinId::Log, &[scale]);
+            Some(graph::call(m, BuiltinId::Sub, &[twice, log_scale]))
         }
         // Derivative ±1 ⇒ log|g'| = 0: contributes nothing to the sum.
         ChainOp::AddConstant(_) | ChainOp::SubConstant(_) | ChainOp::RSubConstant(_) => None,
