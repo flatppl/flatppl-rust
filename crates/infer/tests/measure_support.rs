@@ -385,6 +385,53 @@ fn callable_broadcasts_share_the_direct_cell_rule() {
 }
 
 #[test]
+fn a_deferred_broadcast_cell_preserves_the_outer_axes() {
+    use flatppl_core::{Dim, Node, Type};
+
+    for expr in [
+        "exp.(B ./ (t .* t))",
+        "broadcast(exp, B ./ (t .* t))",
+        "broadcasted(exp)(B ./ (t .* t))",
+        "sqrt.(B ./ (t .* t))",
+        "F.(B ./ (t .* t))",
+    ] {
+        let m = infer(&format!(
+            "A = addaxes([1.0,2.0],0,1)
+             B = rowstack([[1.0,2.0],[3.0,4.0]])
+             F = exp
+             f(t) = (A ./ t) .* {expr}
+             y = f(1.0)"
+        ));
+        let (_, f) = m
+            .bindings()
+            .find(|(_, b)| m.resolve(b.name) == "f")
+            .unwrap();
+        let Node::Call(call) = m.node(f.rhs) else {
+            panic!("expected a reified function");
+        };
+        assert!(
+            matches!(m.type_of(call.args[0]), Some(Type::Array { shape, .. })
+            if **shape == [Dim::Static(2), Dim::Static(2)]),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn a_singleton_axis_can_expand_at_application() {
+    for scale in ["t", "sqrt.([1.0, 2.0] .* (t .* t))"] {
+        let arg = if scale == "t" { "[1.0, 2.0]" } else { "1.0" };
+        let mut m = infer(&format!(
+            "K(t) = Normal.([0.0], {scale})
+             law = K({arg})
+             s = logdensityof(law, [0.5, 1.5])"
+        ));
+        assert_eq!(support(&mut m, "law"), "cartpow(reals, 2)");
+    }
+    infer("f(t) = logdensityof(Normal.([0.0], t), [0.5, 1.5])\ns = f([1.0, 2.0])");
+}
+
+#[test]
 fn unresolved_broadcast_axes_do_not_imply_a_single_cell() {
     for source in ["y = external(anything)", "y ~ Dirac.([1.0, 5.0])"] {
         let mut m = infer(&format!(

@@ -7885,6 +7885,18 @@ fn broadcast_type(
             other => elems.push(other.clone()),
         }
     }
+    // A caller can expand a singleton axis, but cannot change a known
+    // non-singleton extent. Keep that distinction in a reified body.
+    if let Some(axes) = &mut shape
+        && axes.contains(&Dim::Static(1))
+        && unresolved_broadcast_axes(inf, &args[1..], named)
+    {
+        for axis in axes.iter_mut() {
+            if *axis == Dim::Static(1) {
+                *axis = Dim::Dynamic;
+            }
+        }
+    }
     if let Some(ConstRef::Builtin(op @ (BuiltinId::Div | BuiltinId::Mod))) =
         inf.module.const_ref(head_node)
     {
@@ -8268,10 +8280,10 @@ fn broadcast_type(
         // The cell is the common type of the branches, as for a direct call.
         ("ifelse", [Type::Scalar(ScalarType::Boolean), a, b]) if a == b => a.clone(),
         ("ifelse", [Type::Scalar(ScalarType::Boolean), a, b]) => promote2(Some(a), Some(b)),
-        // Use the ordinary catalogue result for any other function cell.
+        // A deferred cell type does not discard the collection axes.
         _ => match op_id.and_then(|op| function_result(inf, op, &cells)) {
-            Some(cell) if !matches!(cell, Type::Deferred | Type::Failed(_)) => cell,
-            Some(cell) => return Ready(cell),
+            Some(failed @ Type::Failed(_)) => return Ready(failed),
+            Some(cell) => cell,
             None => return Ready(Type::Deferred),
         },
     };
@@ -8282,8 +8294,8 @@ fn broadcast_type(
 }
 
 /// Join the equal-rank collection shapes accepted by §04 broadcasting.
-/// A singleton extent contributes no size constraint, while a dynamic extent
-/// keeps the joined extent dynamic.  Two distinct fixed non-singleton extents,
+/// A singleton or unknown extent cannot override a fixed non-singleton extent.
+/// Two distinct fixed non-singleton extents,
 /// or different ranks, have no common broadcast shape.
 fn broadcast_shape_join(left: &[Dim], right: &[Dim]) -> Option<Box<[Dim]>> {
     if left.len() != right.len() {
@@ -8294,7 +8306,7 @@ fn broadcast_shape_join(left: &[Dim], right: &[Dim]) -> Option<Box<[Dim]>> {
         .map(|(&a, &b)| match (a, b) {
             (x, y) if x == y => Some(x),
             (Dim::Static(1), x) | (x, Dim::Static(1)) => Some(x),
-            (Dim::Dynamic, _) | (_, Dim::Dynamic) => Some(Dim::Dynamic),
+            (Dim::Dynamic, x) | (x, Dim::Dynamic) => Some(x),
             (Dim::Static(_), Dim::Static(_)) => None,
         })
         .collect::<Option<Vec<_>>>()

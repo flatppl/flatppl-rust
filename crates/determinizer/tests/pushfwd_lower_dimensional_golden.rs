@@ -2135,6 +2135,17 @@ s=densityof(K(2),{x})"
         );
     }
 
+    // The second scale fixes the width, even before t has a concrete type.
+    for (argument, call, sigma) in [
+        ("sqrt.([1.0, 2.0] .* (t .* t))", "1.0", 2f64.sqrt()),
+        ("t", "[1.0, 2.0]", 2.0),
+    ] {
+        add(
+            format!("f(t) = logdensityof(Normal.([0.0], {argument}), [0.5, 1.5])\ns = f({call})"),
+            -(2.0 * PI).ln() - sigma.ln() - 0.5 * (0.25 + (1.5 / sigma).powi(2)),
+        );
+    }
+
     // Only the emitted expression crosses this boundary. The oracles above
     // use the base laws and the number of independent coordinates.
     let mut child = Command::new("node")
