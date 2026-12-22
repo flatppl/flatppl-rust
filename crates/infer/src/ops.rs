@@ -11760,9 +11760,7 @@ pub(crate) fn call_valueset(
             match (inner, ty) {
                 (ValueSet::Unknown, _) => ValueSet::Unknown,
                 (inner, Type::Measure { domain, .. }) => match domain.as_ref() {
-                    Type::Array { shape, .. } if shape.len() == 1 => {
-                        ValueSet::CartPow(Box::new(inner), shape[0])
-                    }
+                    Type::Array { shape, .. } => flatppl_core::ty::cartpow_over(inner, shape),
                     Type::Table { nrows, .. } => ValueSet::CartPow(Box::new(inner), *nrows),
                     _ => ValueSet::Unknown,
                 },
