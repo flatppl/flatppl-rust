@@ -7,19 +7,56 @@ mod cbor;
 use canonical::Row;
 pub use canonical::{Encoding, Port, digest_bytes};
 use flatppl_core::{
-    BuiltinId, Call, CallHead, Inputs, Module, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Symbol,
-    Type, calling, graph,
+    BuiltinId, Call, CallHead, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs,
+    Scalar, Symbol, Type, calling, graph,
 };
 use flatppl_infer::ModuleBundle;
 use std::collections::{HashMap, HashSet};
 
 type Key = (usize, NodeId);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Operand {
+    key: Key,
+    reference: bool,
+}
+
+struct Slots<'a> {
+    names: Vec<&'a str>,
+    auto: bool,
+}
+
+fn is_tuple(m: &Module, arg: NodeId) -> bool {
+    matches!(m.type_of(arg), Some(Type::Tuple(_)))
+        || graph::expect_call(m, graph::resolve_ref(m, arg).0, BuiltinId::Tuple).is_some()
+}
+
+impl Slots<'_> {
+    fn catalogue(head: CallHead) -> Option<Self> {
+        let catalogue = flatppl_infer::builtin_catalogue();
+        let names = match head {
+            CallHead::Builtin(op) => catalogue.base_param_names_of(op)?,
+            CallHead::Member(id) => {
+                catalogue.module_param_names(id.module().name(), id.member())?
+            }
+            _ => return None,
+        };
+        Some(Self {
+            names: names.iter().map(String::as_str).collect(),
+            auto: false,
+        })
+    }
+
+    fn splats(&self) -> bool {
+        self.auto || self.names.len() != 1
+    }
+}
+
 struct Instance<'a> {
     path: &'a str,
     module: &'a Module,
     source: &'a str,
-    assignments: HashMap<Symbol, Key>,
+    assignments: HashMap<Symbol, Operand>,
 }
 
 pub struct Graph<'a> {
@@ -27,6 +64,7 @@ pub struct Graph<'a> {
     sources: &'a HashMap<String, String>,
     modules: Vec<Instance<'a>>,
     imports: HashMap<Key, usize>,
+    inferred: HashMap<&'a str, Module>,
     ids: HashMap<Key, usize>,
     bound: HashMap<Key, usize>,
     active: HashSet<Key>,
@@ -66,6 +104,7 @@ impl<'a> Graph<'a> {
                 assignments: HashMap::new(),
             }],
             imports: HashMap::new(),
+            inferred: HashMap::new(),
             bound: HashMap::new(),
             ids: HashMap::new(),
             active: HashSet::new(),
@@ -76,6 +115,9 @@ impl<'a> Graph<'a> {
     }
 
     pub fn target(&mut self, names: &[&str]) -> Result<Encoding, String> {
+        if names.is_empty() {
+            return Err("select at least one target".into());
+        }
         let m = self.modules[0].module;
         let mut roots = vec![];
         for name in names {
@@ -108,19 +150,31 @@ impl<'a> Graph<'a> {
     // An alias at a root selects its referent. Only a literal used as an
     // operand needs the extra boundary distinguishing it from inline data.
     fn root(&mut self, id: NodeId) -> Result<usize, String> {
-        let mut key = (0, id);
+        let target = self.resolve((0, id))?;
+        self.visit(target.key)
+    }
+
+    // Follow references across module boundaries. A substitution replaces
+    // the whole operand, including whether it was an inline literal.
+    fn resolve(&mut self, key: Key) -> Result<Operand, String> {
+        let mut operand = Operand {
+            key,
+            reference: false,
+        };
         let mut seen = HashSet::new();
         loop {
+            let key = operand.key;
             let m = self.modules[key.0].module;
             if let Node::Ref(r) = m.node(key.1)
                 && m.member_of(key.1).is_none()
+                && r.ns != RefNs::Local
             {
                 if !seen.insert(key) {
                     return Err("cyclic alias".into());
                 }
-                key = self.binding(key.0, *r)?;
+                operand = self.binding(key.0, *r)?;
             } else {
-                return self.visit(key);
+                return Ok(operand);
             }
         }
     }
@@ -146,7 +200,13 @@ impl<'a> Graph<'a> {
             let dest = module
                 .symbol(m.resolve(arg.name))
                 .ok_or("missing substitution target")?;
-            assignments.insert(dest, (owner, graph::resolve_ref(m, arg.value).0));
+            let key = (owner, arg.value);
+            if self.active.len() > 512 || !self.active.insert(key) {
+                return Err("cyclic or deeply nested substitution".into());
+            }
+            let operand = self.resolve(key);
+            self.active.remove(&key);
+            assignments.insert(dest, operand?);
         }
         // Repeated loads with the same resolved source and substitutions
         // share one instance. A second draw in another module stays distinct.
@@ -169,7 +229,7 @@ impl<'a> Graph<'a> {
         Ok(id)
     }
 
-    fn binding(&mut self, owner: usize, r: Ref) -> Result<Key, String> {
+    fn binding(&mut self, owner: usize, r: Ref) -> Result<Operand, String> {
         let (owner, sym) = match r.ns {
             RefNs::Local => return Err("unbound placeholder".into()),
             RefNs::SelfMod => (owner, r.name),
@@ -193,7 +253,10 @@ impl<'a> Graph<'a> {
         let id = m
             .binding_by_name(sym)
             .ok_or_else(|| format!("unknown binding {}", m.resolve(sym)))?;
-        Ok((owner, m.binding(id).rhs))
+        Ok(Operand {
+            key: (owner, m.binding(id).rhs),
+            reference: true,
+        })
     }
 
     fn visit(&mut self, key: Key) -> Result<usize, String> {
@@ -246,9 +309,9 @@ impl<'a> Graph<'a> {
                 }
             }
             Node::Ref(r) => {
-                let key = self.binding(owner, *r)?;
+                let Operand { key, reference } = self.binding(owner, *r)?;
                 let target = self.visit(key)?;
-                if !matches!(self.modules[key.0].module.node(key.1), Node::Lit(_)) {
+                if !reference || !matches!(self.modules[key.0].module.node(key.1), Node::Lit(_)) {
                     return Ok(target);
                 }
                 // A reference to a constant is a possible differentiation boundary.
@@ -317,6 +380,8 @@ impl<'a> Graph<'a> {
         let mut row = Row::default();
         let mut labels = Vec::new();
         let mut start = 0;
+        let mut positional = &*call.args;
+        let mut named = &*call.named;
         let op = match call.head {
             CallHead::Builtin(op) => {
                 if op == BuiltinId::Get
@@ -343,24 +408,50 @@ impl<'a> Graph<'a> {
             }
             CallHead::Unresolved(_) => return Err("unresolved operation".into()),
             CallHead::User(head) => {
-                let callee = self.visit((owner, head))?;
-                if let Some(args) = self.bound_args(owner, head, call, callee)? {
-                    row.children.push(callee);
-                    row.children.extend(args);
-                    return Ok(Row::plain("%call", row.children));
-                }
-                if !call.named.is_empty()
-                    || matches!(&*call.args,[arg] if calling::is_splattable(m,*arg))
-                {
-                    return Err("unresolved callable argument wiring".into());
-                }
-                row.children.push(callee);
-                "%call"
+                return self.application(owner, "%call", head, &[], positional, named);
             }
         };
-        for &arg in &call.args[start..] {
-            row.children.push(self.visit((owner, arg))?);
+        if let CallHead::Builtin(kind @ (BuiltinId::Broadcast | BuiltinId::Ksuperpose)) = call.head
+        {
+            let prefix = if kind == BuiltinId::Broadcast { 1 } else { 2 };
+            let (fixed, args) = positional
+                .split_at_checked(prefix)
+                .ok_or("missing callback")?;
+            return self.application(owner, op, fixed[0], &fixed[1..], args, named);
         }
+        // Most builtin calls are already positional. Normalize ordinary
+        // keyword calls and splats, leaving structural entries ordered.
+        if start == 0
+            && (!named.is_empty() || positional.len() == 1)
+            && let Some(slots) = Slots::catalogue(call.head)
+            && (!named.is_empty() || slots.splats())
+        {
+            row.children = self.bound_args(owner, slots, positional, named)?;
+            positional = &[];
+            named = &[];
+        }
+        for (i, &arg) in positional.iter().enumerate().skip(start) {
+            let value = self.visit((owner, arg))?;
+            row.children.push(value);
+            if let CallHead::Builtin(kind) = call.head {
+                let implicit_call = match kind {
+                    BuiltinId::Likelihoodof => i == 0,
+                    BuiltinId::Joint | BuiltinId::Superpose => true,
+                    BuiltinId::Fchain => i > 0 && !self.returns_tuple(owner, positional[i - 1])?,
+                    BuiltinId::Kchain | BuiltinId::Jointchain => i > 0,
+                    BuiltinId::Pushfwd
+                    | BuiltinId::Weighted
+                    | BuiltinId::Logweighted
+                    | BuiltinId::Filter => i == 0 && positional.len() == 2,
+                    BuiltinId::Markovchain => i == 0 && positional.len() == 3,
+                    _ => false,
+                };
+                if implicit_call {
+                    self.callback_fields(owner, arg, value, kind, i, &mut labels)?;
+                }
+            }
+        }
+        let positional_count = row.children.len();
         if let Some(inputs) = &call.inputs {
             match inputs {
                 Inputs::Auto => labels.push("%auto".to_string()),
@@ -375,7 +466,7 @@ impl<'a> Graph<'a> {
                             labels.push("%local".into());
                         } else {
                             labels.push("%boundary".into());
-                            let key = self.binding(owner, *r)?;
+                            let key = self.binding(owner, *r)?.key;
                             row.children.push(self.visit(key)?);
                         }
                     }
@@ -383,7 +474,7 @@ impl<'a> Graph<'a> {
             }
         }
         let mut args = Vec::new();
-        for arg in &call.named {
+        for arg in named {
             let label = match arg.kind {
                 NamedKind::Field => format!("field:{}", m.resolve(arg.name)),
                 NamedKind::Assign => format!("assign:{}", m.resolve(arg.name)),
@@ -391,19 +482,25 @@ impl<'a> Graph<'a> {
             };
             args.push((label, arg.value));
         }
-        if call.named.iter().all(|arg| arg.kind != NamedKind::Field) {
+        if named.iter().all(|arg| arg.kind != NamedKind::Field) {
             args.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         }
-        for (label, node) in args {
+        for (i, (label, node)) in args.into_iter().enumerate() {
             labels.push(label);
-            row.children.push(self.visit((owner, node))?);
+            let value = self.visit((owner, node))?;
+            row.children.push(value);
+            if let CallHead::Builtin(kind) = call.head
+                && (kind == BuiltinId::Joint || kind == BuiltinId::Jointchain && i > 0)
+            {
+                self.callback_fields(owner, node, value, kind, i, &mut labels)?;
+            }
         }
         let h = &mut row.header;
         cbor::array(h, if labels.is_empty() { 2 } else { 3 });
         cbor::text(h, op);
         if !labels.is_empty() {
             cbor::array(h, labels.len() + 1);
-            cbor::index(h, call.args.len() - start);
+            cbor::index(h, positional_count);
             for label in labels {
                 cbor::text(h, &label);
             }
@@ -412,39 +509,188 @@ impl<'a> Graph<'a> {
         Ok(row)
     }
 
-    // Resolve in the defining module. Symbols from different modules
-    // are comparable only after looking up their spellings.
-    fn bound_args(
+    fn application(
+        &mut self,
+        owner: usize,
+        op: &str,
+        head: NodeId,
+        fixed: &[NodeId],
+        args: &[NodeId],
+        named: &[NamedArg],
+    ) -> Result<Row, String> {
+        let callee = self.visit((owner, head))?;
+        let mut children = vec![callee];
+        for &arg in fixed {
+            children.push(self.visit((owner, arg))?);
+        }
+        let (module, base) = self.interface((owner, head))?;
+        if let Some(slots) = self.slots(module, base, callee)? {
+            children.extend(self.bound_args(owner, slots, args, named)?);
+        } else {
+            // A higher-order callback can receive a record or table through
+            // an untyped placeholder. Its field-to-slot mapping is unknown.
+            let m = self.modules[owner].module;
+            if !named.is_empty()
+                || matches!(args, [arg] if calling::is_splattable(m,*arg)
+                || matches!(m.type_of(*arg), None | Some(Type::Any | Type::Var(_) | Type::Deferred)))
+            {
+                return Err("unresolved callable argument wiring".into());
+            }
+            for &arg in args {
+                children.push(self.visit((owner, arg))?);
+            }
+        }
+        Ok(Row::plain(op, children))
+    }
+
+    fn returns_tuple(&mut self, owner: usize, head: NodeId) -> Result<bool, String> {
+        let (child, id) = self.resolve((owner, head))?.key;
+        let m = self.modules[child].module;
+        Ok(graph::expect_call(m, id, BuiltinId::Functionof)
+            .and_then(|f| f.args.first())
+            .is_some_and(|&body| is_tuple(m, body)))
+    }
+
+    // The bundle stores the parsed dependencies. Infer a dependency only
+    // when an operation needs to distinguish a measure from a callback.
+    fn operand_type(&mut self, child: usize, id: NodeId) -> Option<&Type> {
+        let instance = &self.modules[child];
+        if child == 0 || instance.module.type_of(id).is_some() {
+            return instance.module.type_of(id);
+        }
+        let module = self.inferred.entry(instance.path).or_insert_with(|| {
+            let mut module = instance.module.clone();
+            let mut bundle = self.bundle.clone();
+            bundle.set_root(instance.path);
+            flatppl_infer::infer_module(&mut module, &bundle, flatppl_infer::Level::Type);
+            module
+        });
+        module.type_of(id)
+    }
+
+    // Likelihood points and joint kernel inputs bind by name even for
+    // one input. Ordinary callbacks only bind fields when they splat.
+    fn callback_fields(
         &mut self,
         owner: usize,
         head: NodeId,
-        call: &Call,
         callee: usize,
-    ) -> Result<Option<Vec<usize>>, String> {
-        let caller = self.modules[owner].module;
-        let (mut child, mut base) = (owner, head);
-        let m = loop {
-            let m = self.modules[child].module;
-            if let Node::Ref(r) = m.node(base)
-                && r.ns != RefNs::Local
-                && m.member_of(base).is_none()
-            {
-                (child, base) = self.binding(child, *r)?;
-            } else if let Some(get) = graph::expect_call(m, base, BuiltinId::Get)
-                && let [value, selector] = *get.args
-                && let Node::Lit(Scalar::Str(name)) = m.node(selector)
-                && let Some(record) =
-                    graph::expect_call(m, graph::resolve_ref(m, value).0, BuiltinId::Record)
-                && let Some(field) = record
-                    .named
-                    .iter()
-                    .find(|field| m.resolve(field.name) == &**name)
-            {
-                base = field.value;
-            } else {
-                break m;
+        kind: BuiltinId,
+        index: usize,
+        labels: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let (child, id) = self.interface((owner, head))?;
+        let source = self.modules[child].module;
+        // Builtins already identify their signature. A joint kernel
+        // records each component's field mapping at the joint itself.
+        if matches!(source.node(id), Node::Const(_))
+            || graph::expect_call(source, id, BuiltinId::Joint).is_some()
+        {
+            return Ok(());
+        }
+        let Some(slots) = self.slots(child, id, callee)? else {
+            // A wrapped kernel may itself be typed as a measure. Only
+            // trust the operand at the end of the forwarding chain.
+            if !matches!(
+                source.node(id),
+                Node::Ref(_)
+                    | Node::Call(Call {
+                        head: CallHead::User(_),
+                        ..
+                    })
+            ) && matches!(
+                (kind, self.operand_type(child, id)),
+                (
+                    BuiltinId::Joint | BuiltinId::Superpose,
+                    Some(Type::Measure { .. })
+                ) | (
+                    BuiltinId::Weighted | BuiltinId::Logweighted,
+                    Some(Type::Scalar(_))
+                )
+            ) {
+                return Ok(());
             }
+            return Err("unresolved callback argument wiring".into());
         };
+        if matches!(
+            kind,
+            BuiltinId::Likelihoodof | BuiltinId::Joint | BuiltinId::Superpose
+        ) || slots.splats()
+        {
+            labels.extend(
+                slots
+                    .names
+                    .into_iter()
+                    .map(|name| format!("input:{index}:{name}")),
+            );
+        }
+        Ok(())
+    }
+
+    // Follow the operand whose input interface is forwarded, including
+    // the uniform kernel extension (§06) and the first link of a chain.
+    fn interface(&mut self, mut key: Key) -> Result<Key, String> {
+        loop {
+            let (owner, id) = self.resolve(key)?.key;
+            let m = self.modules[owner].module;
+            let Node::Call(call) = m.node(id) else {
+                return Ok((owner, id));
+            };
+            // A helper can return a wrapped kernel. Follow its body, but
+            // never guess what a local callable parameter denotes.
+            if let CallHead::User(head) = call.head {
+                let (def, f) = self.resolve((owner, head))?.key;
+                if let Some(function) =
+                    graph::expect_call(self.modules[def].module, f, BuiltinId::Functionof)
+                    && let Some(&body) = function.args.first()
+                {
+                    key = (def, body);
+                    continue;
+                }
+            }
+            let CallHead::Builtin(op) = call.head else {
+                return Ok((owner, id));
+            };
+            let next = match op {
+                BuiltinId::Jointchain => call
+                    .args
+                    .first()
+                    .copied()
+                    .or_else(|| call.named.first().map(|arg| arg.value)),
+                BuiltinId::Fchain
+                | BuiltinId::Kchain
+                | BuiltinId::Broadcasted
+                | BuiltinId::Relabel
+                | BuiltinId::Bijection
+                | BuiltinId::Likelihoodof
+                | BuiltinId::Normalize
+                | BuiltinId::Iid
+                | BuiltinId::Truncate
+                | BuiltinId::Locscale => call.args.first().copied(),
+                BuiltinId::Pushfwd
+                | BuiltinId::Weighted
+                | BuiltinId::Logweighted
+                | BuiltinId::Filter => call.args.get(1).copied(),
+                _ => return Ok((owner, id)),
+            };
+            key = (owner, next.ok_or("unresolved callable interface")?);
+        }
+    }
+
+    // Symbols from different modules are comparable only after looking up their spellings.
+    fn slots(
+        &mut self,
+        child: usize,
+        base: NodeId,
+        callee: usize,
+    ) -> Result<Option<Slots<'a>>, String> {
+        let m = self.modules[child].module;
+        if let Node::Const(sym) = m.node(base) {
+            return Ok(Slots::catalogue(CallHead::of_symbol(m, *sym)));
+        }
+        if let Some(member) = m.member_of(base) {
+            return Ok(Slots::catalogue(CallHead::Member(member)));
+        }
         let Node::Call(f) = m.node(base) else {
             return Ok(None);
         };
@@ -452,12 +698,14 @@ impl<'a> Graph<'a> {
             return Ok(None);
         }
         let inputs = f.inputs.as_ref().unwrap();
-        let args = calling::reified_inputs(m, base, inputs).ok_or("missing callable inputs")?;
+        let args = calling::reified_inputs(m, base, inputs)
+            .or_else(|| self.bundle.auto_inputs_of(self.modules[child].path, base))
+            .ok_or("missing callable inputs")?;
         let auto = matches!(inputs, Inputs::Auto);
         let mut slots = Vec::new();
         for (i, (name, r)) in args.iter().enumerate() {
             let index = if auto {
-                let key = self.binding(child, *r)?;
+                let key = self.binding(child, *r)?.key;
                 let boundary = self.visit(key)?;
                 self.position(callee, boundary)
                     .ok_or("ambiguous argument")?
@@ -470,22 +718,33 @@ impl<'a> Graph<'a> {
         if slots.windows(2).any(|s| s[0].0 == s[1].0) {
             return Err("ambiguous argument".into());
         }
+        Ok(Some(Slots {
+            names: slots.into_iter().map(|(_, name)| name).collect(),
+            auto,
+        }))
+    }
 
+    fn bound_args(
+        &mut self,
+        owner: usize,
+        slots: Slots<'a>,
+        args: &[NodeId],
+        named: &[NamedArg],
+    ) -> Result<Vec<usize>, String> {
+        let caller = self.modules[owner].module;
         // A splat reads projections of a single shared value, even when
         // the argument is a literal record or tuple.
-        if (auto || slots.len() != 1)
-            && call.named.is_empty()
-            && let [arg] = *call.args
+        if slots.splats()
+            && named.is_empty()
+            && let [arg] = *args
         {
-            let tuple = matches!(caller.type_of(arg), Some(Type::Tuple(_)))
-                || graph::expect_call(caller, graph::resolve_ref(caller, arg).0, BuiltinId::Tuple)
-                    .is_some();
-            if !tuple && !calling::is_splattable(caller, arg) {
+            let tuple = is_tuple(caller, arg);
+            if tuple && slots.auto || !tuple && !calling::is_splattable(caller, arg) {
                 return Err("unresolved argument projection".into());
             }
             let input = self.visit((owner, arg))?;
             let mut values = Vec::new();
-            for (i, (_, name)) in slots.into_iter().enumerate() {
+            for (i, name) in slots.names.into_iter().enumerate() {
                 let selector = if tuple {
                     Scalar::Int(i as i64 + 1)
                 } else {
@@ -503,16 +762,15 @@ impl<'a> Graph<'a> {
                 values.push(self.rows.len());
                 self.rows.push(get);
             }
-            return Ok(Some(values));
+            return Ok(values);
         }
         let mut values = Vec::new();
-        for (i, (_, name)) in slots.into_iter().enumerate() {
-            let node = call
-                .args
+        for (i, name) in slots.names.into_iter().enumerate() {
+            let node = args
                 .get(i)
                 .copied()
                 .or_else(|| {
-                    call.named
+                    named
                         .iter()
                         .find(|a| caller.resolve(a.name) == name)
                         .map(|a| a.value)
@@ -520,10 +778,10 @@ impl<'a> Graph<'a> {
                 .ok_or("unbound argument")?;
             values.push(self.visit((owner, node))?);
         }
-        if values.len() != call.args.len() + call.named.len() {
+        if values.len() != args.len() + named.len() {
             return Err("invalid argument count".into());
         }
-        Ok(Some(values))
+        Ok(values)
     }
 
     fn position(&self, root: usize, needle: usize) -> Option<usize> {

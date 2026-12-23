@@ -5,7 +5,7 @@ use std::collections::HashMap;
 fn hash(src: &str, targets: &[&str]) -> String {
     let mut m = flatppl_syntax::parse(src).unwrap();
     let bundle = ModuleBundle::new();
-    infer_module(&mut m, &bundle, Level::Phase);
+    infer_module(&mut m, &bundle, Level::Type);
     let sources = HashMap::new();
     let mut graph = Graph::new(&m, src, &bundle, &sources);
     if targets.is_empty() {
@@ -108,7 +108,7 @@ fn a_port_tracks_only_the_requested_columns() {
     let src = "x = load_data(\"a.csv\",cartpow(cartprod(x=reals,y=reals),2))\na=x.x\nb=x.y";
     let mut m = flatppl_syntax::parse(src).unwrap();
     let bundle = ModuleBundle::new();
-    infer_module(&mut m, &bundle, Level::Phase);
+    infer_module(&mut m, &bundle, Level::Type);
     let sources = HashMap::new();
     let mut graph = Graph::new(&m, src, &bundle, &sources);
     let one = graph.target(&["a"]).unwrap();
@@ -139,9 +139,8 @@ fn splats_preserve_the_projection_and_its_wiring() {
     assert_eq!(y(f, "t"), y(f, "t[1],t[2]"));
     assert_eq!(y(f, "1,2"), y(f, "b=2,a=1"));
     assert_ne!(y(f, "r"), y(f, "1,2"));
-    let projected =
-        |params: &str| hash(&format!("{params}\nr=record(g=f)\ny=r.g(a=1,b=2)"), &["y"]);
-    assert_ne!(projected(f), projected("f(b,a)=b-a"));
+    let aliased = |params: &str| hash(&format!("{params}\ng=f\ny=g(a=1,b=2)"), &["y"]);
+    assert_ne!(aliased(f), aliased("f(b,a)=b-a"));
 }
 
 #[test]
@@ -153,4 +152,75 @@ fn alias_roots_and_observable_derivative_labels() {
         hash(grad, &["y"]),
         hash(&grad.replace("a=x,b=z", "b=x,a=z"), &["y"])
     );
+}
+
+#[test]
+fn callbacks_preserve_formal_wiring() {
+    let y = |f: &str, body: &str| hash(&format!("{f}\ny={body}"), &["y"]);
+    let f = "f(a,b)=a-b";
+    let reversed = "f(b,a)=b-a";
+    let named = "f.(a=[5.0],b=[2.0])";
+    assert_ne!(y(f, named), y(reversed, named));
+    assert_eq!(y(f, named), y("f(x,b)=x-b", "f.(b=[2.0],x=[5.0])"));
+    assert_eq!(y(f, named), y(f, "broadcast(f,[5.0],[2.0])"));
+    let table = "broadcast(f,table(a=[5.0],b=[2.0]))";
+    assert_ne!(y(f, table), y(reversed, table));
+    let chain = "fchain(x -> record(a=x,b=2.0),f)(5.0)";
+    assert_ne!(y(f, chain), y(reversed, chain));
+    let tuple = "fchain(x -> (x,2.0),f)(5.0)";
+    assert_eq!(y(f, tuple), y(reversed, tuple));
+    let inferred = "a=elementof(reals)\nb=elementof(reals)\nf=functionof(a-b)";
+    let renamed = "z=elementof(reals)\nb=elementof(reals)\nf=functionof(z-b)";
+    assert_eq!(y(inferred, named), y(renamed, "f.(b=[2.0],z=[5.0])"));
+}
+
+#[test]
+fn builtin_calls_use_formal_slots() {
+    let y = |expr: &str| hash(&format!("r=record(a=2,b=3)\ny={expr}"), &["y"]);
+    assert_eq!(y("add(b=3,a=2)"), y("2+3"));
+    assert_eq!(y("add(r)"), y("add(r.a,r.b)"));
+    assert_eq!(y("Normal(mu=0.0,sigma=1.0)"), y("Normal(0.0,1.0)"));
+}
+
+#[test]
+fn likelihood_points_bind_fields_even_for_one_input() {
+    let y = |kernel: &str, query: &str| {
+        hash(
+            &format!("{kernel}\nL=likelihoodof(f,2.0)\ny={query}"),
+            &["y"],
+        )
+    };
+    let score = "logdensityof(L,record(a=5.0,b=2.0))";
+    let posterior = "bayesupdate(L,joint(a=Normal(0.0,1.0),b=Normal(0.0,1.0)))";
+    for query in [score, posterior] {
+        assert_ne!(
+            y("f(a,b)=Normal(a-b,1.0)", query),
+            y("f(b,a)=Normal(b-a,1.0)", query)
+        );
+        let inferred = "a=elementof(reals)\nb=elementof(reals)\nf=functionof(Normal(a-b,1.0))";
+        assert_ne!(
+            y(inferred, query),
+            y(&inferred.replace("a-b", "b-a"), query)
+        );
+    }
+    let joint = "logdensityof(joint_likelihood(L,likelihoodof((a,b)->Normal(a+b,1.0),2.0)),record(a=5.0,b=2.0))";
+    assert_ne!(
+        y("f(a)=Normal(a,1.0)", joint),
+        y("f(b)=Normal(b,1.0)", joint)
+    );
+    for expr in [
+        "joint(f,f)",
+        "joint(x=f,y=f)",
+        "joint(pushfwd(exp,f),pushfwd(exp,f))",
+        "joint(kchain(f,x -> Normal(x,1.0)),f)",
+        "joint(jointchain(f,x -> Normal(x,1.0)),f)",
+        "joint(x=jointchain(p=f,q=x -> Normal(x.p,1.0)),z=f)",
+        "joint(iid(f,2),f)",
+    ] {
+        let query = |f: &str| hash(&format!("{f}\nK={expr}"), &["K"]);
+        assert_ne!(
+            query("f(a,b)=Normal(a-b,1.0)"),
+            query("f(b,a)=Normal(b-a,1.0)")
+        );
+    }
 }
