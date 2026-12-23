@@ -5,7 +5,7 @@
 
 use flatppl_data::safetensors::{self, TensorValues};
 use flatppl_data::{ColumnValues, Table};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// A decoded source, before the declared value set selects from it.
 #[derive(Clone, Debug)]
@@ -17,7 +17,7 @@ pub(crate) enum Datum {
     Real(f64),
     /// A JSON number written with a fraction or an exponent. JSON has one
     /// number type, so its value, not its spelling, decides its set.
-    Number(f64),
+    Number(String),
     /// A binary32 (or narrower) value, kept at its source precision.
     Real32(f32),
     /// A delimited cell, parsed only once its scalar set is known.
@@ -87,10 +87,9 @@ pub(crate) fn format(source: &str) -> Result<Format, String> {
 /// Decode `bytes` in `format`.
 pub(crate) fn decode(format: Format, bytes: &[u8]) -> Result<Datum, String> {
     match format {
-        Format::Json => {
-            let json: Value = serde_json::from_slice(bytes).map_err(|e| format!("JSON: {e}"))?;
-            json_datum(&json)
-        }
+        Format::Json => serde_json::from_slice(bytes)
+            .and_then(|v| json_datum(v, 0))
+            .map_err(|e| format!("JSON: {e}")),
         Format::Csv => flatppl_data::read_csv(bytes)
             .map(text_columns)
             .map_err(|e| e.0),
@@ -106,26 +105,35 @@ pub(crate) fn decode(format: Format, bytes: &[u8]) -> Result<Datum, String> {
     }
 }
 
-fn json_datum(json: &Value) -> Result<Datum, String> {
-    Ok(match json {
-        Value::Null => Datum::Null,
-        Value::Bool(b) => Datum::Bool(*b),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => Datum::Int(i),
-            None if n.is_u64() => Datum::Unreadable(format!("integer {n} exceeds int64")),
-            None => Datum::Number(n.as_f64().ok_or("number is not representable")?),
-        },
-        // JSON types its values, and a string is not a number.
-        Value::String(s) => {
-            Datum::Unreadable(format!("JSON string {s:?} is not a number or a boolean"))
-        }
-        Value::Array(items) => Datum::List(items.iter().map(json_datum).collect::<Result<_, _>>()?),
-        Value::Object(fields) => Datum::Map(
-            fields
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), json_datum(v)?)))
-                .collect::<Result<_, String>>()?,
+// Keep numeric tokens intact until selection. In particular JSON -0 must
+// survive when the requested column holds reals.
+fn json_datum(json: &RawValue, depth: usize) -> serde_json::Result<Datum> {
+    use serde::de::Error;
+    if depth >= 128 {
+        return Err(serde_json::Error::custom("recursion limit exceeded"));
+    }
+    let text = json.get();
+    Ok(match text.as_bytes()[0] {
+        b'n' => Datum::Null,
+        b't' | b'f' => Datum::Bool(text == "true"),
+        b'"' => Datum::Unreadable(format!("JSON string {text} is not a number or a boolean")),
+        b'[' => Datum::List(
+            serde_json::from_str::<Vec<&RawValue>>(text)?
+                .into_iter()
+                .map(|v| json_datum(v, depth + 1))
+                .collect::<Result<_, _>>()?,
         ),
+        b'{' => Datum::Map(
+            serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(text)?
+                .into_iter()
+                .map(|(k, v)| Ok((k, json_datum(v, depth + 1)?)))
+                .collect::<serde_json::Result<_>>()?,
+        ),
+        _ if text == "-0" || text.contains(['.', 'e', 'E']) => Datum::Number(text.into()),
+        _ => match text.parse() {
+            Ok(i) => Datum::Int(i),
+            Err(_) => Datum::Unreadable(format!("integer {text} exceeds int64")),
+        },
     })
 }
 

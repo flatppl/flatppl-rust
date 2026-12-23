@@ -27,7 +27,7 @@ pub use compiler::{
     PreparedLikelihood,
 };
 pub use constants::Constant;
-pub use data::{DataError, load_fixed_data, resolve_data_sources};
+pub use data::{DataError, load_fixed_data, load_fixed_data_for_dtype, resolve_data_sources};
 pub use export::{Export, Field, RuntimeStatus, Schema};
 pub use flatppl_determinizer::PreparationOptions;
 pub use flatppl_determinizer::{
