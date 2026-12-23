@@ -161,10 +161,11 @@ impl Module {
 
     /// Allocate an expression node, returning its handle.
     pub fn alloc(&mut self, node: Node) -> NodeId {
-        // Numeric passes share the same literal representation, irrespective of
-        // how many digits the author wrote. Exchange and exact proofs need both.
+        // Keep the spelling for exchange and exact proofs. Only project a
+        // decimal when folding it cannot mistake overflow for explicit infinity.
         if let Node::Lit(crate::Scalar::Decimal(text)) = &node
             && let Ok(value) = text.parse::<f64>()
+            && value.is_finite()
         {
             let id = self.nodes.alloc(Node::Lit(crate::Scalar::Real(value)));
             self.authored_literals.insert(id, node);

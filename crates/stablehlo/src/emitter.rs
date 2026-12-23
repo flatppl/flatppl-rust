@@ -4298,9 +4298,8 @@ impl<'m> Emitter<'m> {
         ))
     }
 
-    /// The integer a literal `neg(Lit(Int(p)))` spells, when `p` alone does not
-    /// fit the width. The parser writes `-2147483648` this way, and only the
-    /// negated value has to fit.
+    /// The magnitude of the minimum signed integer exceeds the positive
+    /// range. Only the negated value has to fit.
     fn negated_wide_literal(&self, id: NodeId) -> Option<i64> {
         let Node::Call(call) = self.m.node(id) else {
             return None;
@@ -4316,6 +4315,7 @@ impl<'m> Emitter<'m> {
         }
         match self.m.node(arg) {
             Node::Lit(Scalar::Int(p)) if !self.int_fits(*p) => p.checked_neg(),
+            Node::Lit(Scalar::BigInt(p)) => p.parse::<i128>().ok()?.checked_neg()?.try_into().ok(),
             _ => None,
         }
     }
@@ -5873,12 +5873,7 @@ impl<'m> Emitter<'m> {
             Node::Lit(Scalar::BigInt(i)) => {
                 Err(EmitError::at(id, format!("integer {i} exceeds i64")))
             }
-            Node::Lit(Scalar::Decimal(text)) => {
-                let value = text
-                    .parse::<f64>()
-                    .map_err(|_| EmitError::at(id, "invalid decimal literal"))?;
-                Ok(self.constant(value, MlirTy::Scalar))
-            }
+            Node::Lit(Scalar::Decimal(_)) => Err(EmitError::at(id, "real literal overflows f64")),
             Node::Lit(Scalar::Int(i)) if !self.int_fits(*i) => Err(wide_integer(id, *i)),
             Node::Lit(Scalar::Int(i)) => Ok(self.int_value_const(*i)),
             Node::Lit(Scalar::Real(x)) => Ok(self.constant(*x, MlirTy::Scalar)),
