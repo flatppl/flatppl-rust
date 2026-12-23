@@ -5900,6 +5900,9 @@ fn reification_type(
             Type::Failed("kernelof of a measure-layer argument".into())
         }
         _ if inputs.is_empty() => {
+            if let Some(failed) = body_ty.and_then(first_failed) {
+                return (failed, Phase::Fixed);
+            }
             inf.diags.push(crate::Diagnostic::error_at(
                 id,
                 format!(

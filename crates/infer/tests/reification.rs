@@ -597,3 +597,21 @@ fn closed_reifications_cannot_infer_an_empty_boundary() {
         assert!(module.auto_inputs_of(rhs).is_none());
     }
 }
+
+#[test]
+fn failed_bodies_do_not_report_an_empty_boundary() {
+    for op in ["functionof", "kernelof"] {
+        let source = format!("f = {op}(undefined_name + 1)");
+        let mut module = flatppl_syntax::parse(&source).unwrap();
+        let errors = infer_module(&mut module, &ModuleBundle::new(), Level::Type)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0]
+                .message
+                .contains("unresolvable name `undefined_name`")
+        );
+    }
+}

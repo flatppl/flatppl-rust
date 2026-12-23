@@ -112,7 +112,7 @@ fn continuous_kchain_is_never() {
         "rate = elementof(posreals)\n\
          z = draw(Gamma(shape = 2.0, rate = rate))\n\
          k = kernelof(record(y = draw(Poisson(z))), z = z)\n\
-         L = likelihoodof(functionof(kchain(lawof(z), k)), record(y = 4))\n",
+         L = likelihoodof(functionof(kchain(lawof(z), k), rate = rate), record(y = 4))\n",
         Some("L"),
     );
     assert_eq!(r.kind, RefusalKind::KchainMarginal, "{r}");
@@ -133,7 +133,8 @@ fn multi_dimensional_normalizer_is_never() {
 #[test]
 fn projection_pushforward_is_never() {
     let r = refuse_with(
-        "m = relabel(iid(Normal(mu = 0.0, sigma = 1.0), 3), [\"a\", \"b\", \"c\"])\n\
+        "mu = elementof(reals)\n\
+         m = relabel(iid(Normal(mu = mu, sigma = 1.0), 3), [\"a\", \"b\", \"c\"])\n\
          L = likelihoodof(functionof(pushfwd(fn(get(_, [\"a\", \"c\"])), m)), record(a = 0.1, c = 0.3))\n",
         Some("L"),
     );
