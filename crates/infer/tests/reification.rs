@@ -584,6 +584,49 @@ y = h(z)";
 }
 
 #[test]
+fn law_phase_tracks_named_arguments_and_record_fields() {
+    let src = r#"
+rate = elementof(posreals)
+mu = elementof(reals)
+z ~ Gamma(shape = 2.0, rate = rate)
+obs ~ iid(Normal(mu = 5.0 * mu, sigma = rate), 10)
+y ~ Normal(mu, 1.0)
+w = y + 1.0
+G = functionof(lawof(z))
+score = logdensityof(G(rate = 1.5), 0.7)
+W = functionof(lawof(record(w = w)))
+L = lawof(record(obs = obs))
+F = functionof(L)
+K = kernelof(record(obs = obs))
+fixed = lawof(record(x = draw(Normal(mu = 0.0, sigma = 1.0))))
+"#;
+    let module = infer_src(src, Level::Shape);
+    for (name, expected) in [
+        ("G", &["rate"][..]),
+        ("W", &["mu"]),
+        ("F", &["mu", "rate"]),
+        ("K", &["mu", "rate"]),
+    ] {
+        match binding_ty(&module, name) {
+            Some(Type::Kernel { inputs, .. }) => {
+                assert_eq!(input_names(&module, inputs), expected, "{name}")
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    for (name, phase) in [
+        ("L", flatppl_core::Phase::Parametric),
+        ("fixed", flatppl_core::Phase::Fixed),
+    ] {
+        let (_, binding) = module
+            .bindings()
+            .find(|(_, b)| module.resolve(b.name) == name)
+            .unwrap();
+        assert_eq!(module.phase_of(binding.rhs), Some(phase), "{name}");
+    }
+}
+
+#[test]
 fn closed_reifications_cannot_infer_an_empty_boundary() {
     for op in ["functionof", "kernelof"] {
         let source = format!("a = 5.0\nb = 2.0\nf = {op}(a - b)");

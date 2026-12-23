@@ -5113,17 +5113,16 @@ fn law_phase(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> Phase {
                 "elementof" => Phase::Parametric,
                 // Closed-over fixed leaves.
                 "external" | "load_data" | "load_module" | "standard_module" => Phase::Fixed,
-                // Absorb: the draw's stochasticity collapses into the law of
-                // the measure it draws from.
-                "draw" => c
+                // A draw contributes only its measure's law-phase. Follow both
+                // positional inputs and named inputs, including record fields.
+                _ => c
                     .args
-                    .first()
-                    .map_or(Phase::Fixed, |&m| law_phase(inf, m, depth + 1)),
-                // Any other node (measure constructor, container, arithmetic,
-                // nested `lawof`, …): join the law-phases of its inputs.
-                _ => c.args.iter().fold(Phase::Fixed, |acc, &a| {
-                    join_phase(acc, law_phase(inf, a, depth + 1))
-                }),
+                    .iter()
+                    .copied()
+                    .chain(c.named.iter().map(|arg| arg.value))
+                    .fold(Phase::Fixed, |acc, a| {
+                        join_phase(acc, law_phase(inf, a, depth + 1))
+                    }),
             },
             // User-callable application within a law: conservatively
             // parametric (deterministic, may depend on inputs).

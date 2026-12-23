@@ -112,7 +112,7 @@ fn continuous_kchain_is_never() {
         "rate = elementof(posreals)\n\
          z = draw(Gamma(shape = 2.0, rate = rate))\n\
          k = kernelof(record(y = draw(Poisson(z))), z = z)\n\
-         L = likelihoodof(functionof(kchain(lawof(z), k), rate = rate), record(y = 4))\n",
+         L = likelihoodof(functionof(kchain(lawof(z), k)), record(y = 4))\n",
         Some("L"),
     );
     assert_eq!(r.kind, RefusalKind::KchainMarginal, "{r}");
