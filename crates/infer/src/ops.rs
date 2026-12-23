@@ -1135,12 +1135,24 @@ fn op_rule(
 
         // ---- set constructors (spec §03) — set objects have no first-class
         // type; consumers (`elementof`, `truncate`, …) read them structurally.
+        Some(BuiltinId::Interval) => {
+            // An unrepresentable bound must not turn a declared interval
+            // into an unknown set and disable validation of loaded data.
+            if let Some(node) = args
+                .iter()
+                .map(|a| a.0)
+                .chain(named.iter().map(|a| a.1))
+                .find_map(|node| checked_written_scalar(inf, node)?.err())
+            {
+                let message = "interval bound exceeds the finite f64 range";
+                inf.diags.push(crate::Diagnostic::error_at(node, message));
+                Type::Failed(message.into())
+            } else {
+                Type::Any
+            }
+        }
         Some(
-            BuiltinId::Interval
-            | BuiltinId::Cartprod
-            | BuiltinId::Stdsimplex
-            | BuiltinId::Ordered
-            | BuiltinId::Zerosum,
+            BuiltinId::Cartprod | BuiltinId::Stdsimplex | BuiltinId::Ordered | BuiltinId::Zerosum,
         ) => Type::Any,
         // `cartpow(S, size)` takes exactly a set and a size; the size is an
         // integer (1-D) or a vector of positive integers (multi-axis), §03
@@ -9991,6 +10003,11 @@ fn describe_seed(ty: &Type) -> String {
 /// self-referential binding is a well-formed parse whose cycle a later pass
 /// reports, and this runs before that.
 fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
+    checked_written_scalar(inf, node)?.ok()
+}
+
+/// Distinguish an unknown value from a finite literal outside binary64.
+fn checked_written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<Result<f64, NodeId>> {
     /// Alias hops to follow before giving up. Any real chain is far shorter.
     const MAX_ALIAS_HOPS: usize = 64;
     let mut node = node;
@@ -10002,6 +10019,13 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
         }
         let v = match inf.module.node(node) {
             Node::Lit(Scalar::Int(n)) => Some(*n as f64),
+            Node::Lit(Scalar::BigInt(text) | Scalar::Decimal(text)) => {
+                let value = text.parse::<f64>().ok()?;
+                if !value.is_finite() {
+                    return Some(Err(node));
+                }
+                Some(value)
+            }
             Node::Lit(Scalar::Real(x)) => Some(*x),
             Node::Lit(Scalar::Bool(b)) => Some(f64::from(*b)),
             Node::Const(c) => match inf.module.const_of(*c) {
@@ -10033,7 +10057,7 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
             }
             _ => return None,
         };
-        return v.map(|v| if negate { -v } else { v });
+        return v.map(|v| Ok(if negate { -v } else { v }));
     }
     None
 }

@@ -74,6 +74,30 @@ fn a_long_decimal_bound_still_checks_the_loaded_value() -> Result<(), Box<dyn st
 }
 
 #[test]
+fn wide_bounds_do_not_erase_the_input_interval() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("wide-bound");
+    let path = dir.join("query.flatppl");
+    std::fs::write(dir.join("d.json"), "[5.0]")?;
+    for (bounds, reason) in [
+        ("lo, 1e310", "interval bound exceeds"),
+        ("-1e310, -lo", "interval bound exceeds"),
+        ("9223372036854775808, 18446744073709551616", "outside"),
+    ] {
+        let src = format!(
+            "lo = 1e309\ndata = load_data(\"d.json\", cartpow(interval({bounds}), 1))\noutputs = data"
+        );
+        let err = Context::default()
+            .parse(&src, None, path.to_str())
+            .and_then(|module| module.compile(&EmitOptions::default()))
+            .err()
+            .expect("the interval excludes 5");
+        assert!(err.message.contains(reason), "{err:?}");
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn fixed_data_is_a_context_snapshot() -> Result<(), Box<dyn std::error::Error>> {
     let dir = directory("snapshot");
     let file = dir.join("data.json");
