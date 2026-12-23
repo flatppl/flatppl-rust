@@ -582,3 +582,18 @@ y = h(z)";
         }
     }
 }
+
+#[test]
+fn closed_reifications_cannot_infer_an_empty_boundary() {
+    for op in ["functionof", "kernelof"] {
+        let source = format!("a = 5.0\nb = 2.0\nf = {op}(a - b)");
+        let mut module = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = infer_module(&mut module, &ModuleBundle::new(), Level::Type);
+        assert!(
+            diagnostics.iter().any(|d| d.severity == Severity::Error
+                && d.message.contains("requires at least one input"))
+        );
+        let rhs = module.bindings().last().unwrap().1.rhs;
+        assert!(module.auto_inputs_of(rhs).is_none());
+    }
+}

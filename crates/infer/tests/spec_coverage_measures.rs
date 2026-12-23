@@ -426,7 +426,7 @@ z = kernelof(k, mu = mu)";
 fn kernelof_of_a_value_and_functionof_of_a_measure_stay_legal() {
     for src in [
         "mu = elementof(reals)\ny ~ Normal(mu = mu, sigma = 1.0)\nz = kernelof(record(y = y), mu = mu)",
-        "a = draw(Normal(mu = 0.0, sigma = 1.0))\nz = kernelof(a)",
+        "mu = elementof(reals)\na = draw(Normal(mu = mu, sigma = 1.0))\nz = kernelof(a)",
         "mu = elementof(reals)\nz = functionof(Normal(mu = mu, sigma = 1.0), mu = mu)",
     ] {
         assert!(

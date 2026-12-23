@@ -5754,7 +5754,9 @@ fn reification_type(
                         .filter(|(_, r)| r.ns == RefNs::SelfMod)
                         .map(|(_, r)| r.name),
                 );
-                inf.set_auto_inputs(id, entries.into());
+                if !entries.is_empty() {
+                    inf.set_auto_inputs(id, entries.into());
+                }
                 names
             }
         },
@@ -5896,6 +5898,16 @@ fn reification_type(
                 ),
             ));
             Type::Failed("kernelof of a measure-layer argument".into())
+        }
+        _ if inputs.is_empty() => {
+            inf.diags.push(crate::Diagnostic::error_at(
+                id,
+                format!(
+                    "`{name}` requires at least one input (spec §04); specify a boundary \
+                     or use the expression directly"
+                ),
+            ));
+            Type::Failed("empty reification boundary".into())
         }
         ("kernelof", _) => Type::Kernel {
             inputs,
