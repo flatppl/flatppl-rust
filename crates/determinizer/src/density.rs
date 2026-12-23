@@ -2275,6 +2275,10 @@ fn marginalize_or_refuse_record_law(
     // check must precede partitioning, including aliases across separate blocks.
     let components = match_independent_record(m, record_node, v)?;
     let siblings: Vec<_> = components.iter().map(|comp| comp.draw_site).collect();
+    if let Some((fields, point)) = expand_carried_record(m, record_node, &components, &siblings) {
+        let law = graph::call(m, BuiltinId::Lawof, &[fields]);
+        return lower_measure_density(m, law, point).map(Some);
+    }
     let fields: Vec<_> = components
         .iter()
         .map(|comp| RecordField {
@@ -2805,6 +2809,52 @@ fn match_independent_record(
     Ok(components)
 }
 
+/// A nested kernel can expose its random input as one of its outputs.
+/// Include that coordinate in the outer rank and ancestry checks, so
+/// other draws sharing the input are conditioned on its observed value.
+fn expand_carried_record(
+    m: &mut Module,
+    record: NodeId,
+    components: &[Component],
+    observed: &[NodeId],
+) -> Option<(NodeId, NodeId)> {
+    for field in components {
+        if field.transform.is_some()
+            || !matches!(m.type_of(field.pinned), Some(Type::Record(_)))
+            || !measure_reaches_draw(m, field.measure, observed)
+        {
+            continue;
+        }
+        let Some(nested) = point_output(m, field.measure)
+            .and_then(|id| graph::expect_call(m, id, BuiltinId::Record))
+            .map(|rec| rec.named.clone())
+        else {
+            continue;
+        };
+        let inner = materialize_record_value(m, field.pinned);
+        let inner = graph::expect_call(m, inner, BuiltinId::Record)?
+            .named
+            .clone();
+        let fields = &graph::expect_call(m, record, BuiltinId::Record)?.named;
+        let mut pairs = Vec::new();
+        for sibling in components.iter().filter(|c| c.name != field.name) {
+            pairs.push((lookup_field(m, fields, sibling.name)?, sibling.pinned));
+        }
+        for f in &nested {
+            pairs.push((f.value, lookup_field(m, &inner, f.name)?));
+        }
+        let mut sources = Vec::new();
+        let mut values = Vec::new();
+        for (source, value) in pairs {
+            let key = m.intern(&format!("component_{}", sources.len() + 1));
+            sources.push((key, source));
+            values.push((key, value));
+        }
+        return Some((build_record(m, &sources), build_record(m, &values)));
+    }
+    None
+}
+
 /// Resolve a record-field value to the measure to score it at. Returns
 /// `(measure_node, outer_binding, transform, draw_site)`:
 /// * `measure_node` — the inner draw's measure argument `Mᵢ` (the
@@ -3038,8 +3088,7 @@ fn abstract_over_draw(
 }
 
 /// Score the law of a single stochastic VALUE — the bare, non-record `lawof(x)`
-/// spelling — at `v`. `None` means `x` is not the law of exactly one draw, leaving
-/// the caller's own refusal in force.
+/// spelling — at `v`. `None` leaves the caller's constructor refusal in force.
 ///
 /// The query entry strips the `lawof` ([`measure_of_arg`]), so a scalar `x` reaches
 /// the measure dispatcher's constructor fallthrough, which is where this is called
@@ -3055,9 +3104,8 @@ fn abstract_over_draw(
 ///   `pushfwd(g, M)`; a map outside the §06 case-1 registry refuses in
 ///   `crate::invert`.
 ///
-/// The shape test is [`resolve_component_draw`]'s: a value reaching two or more
-/// distinct draws (`x1 - x2`) returns `None`, so no coupled joint reads as a map of
-/// one draw.
+/// A function of several draws needs its own marginal. Try the affine Gaussian
+/// rule separately so no coupled joint reads as a map of one draw.
 ///
 /// `M`'s own parameters must reach no draw. §04 defines `lawof(x)` as the TOTAL law
 /// of `x`, so for `y ~ Normal(mu = z, sigma = 1)` with `z` latent, `lawof(y)` is the
@@ -3084,7 +3132,20 @@ fn lower_value_law(
     } else {
         value
     };
-    let (measure, binding, transform, draw_site) = resolve_component_draw(m, value)?;
+    let Some((measure, binding, transform, draw_site)) = resolve_component_draw(m, value) else {
+        let (expr, _) = crate::kernel::declared_binding(m, value);
+        if field_draw_sites(m, expr).len() < 2 {
+            return None;
+        }
+        return Some(match crate::marginal::affine_normal_law(m, expr, None) {
+            Some(law) => lower_measure_density(m, law, v),
+            None => Err(refuse(
+                expr,
+                m,
+                "no supported marginal for this function of multiple draws",
+            )),
+        });
+    };
     let measure = substitute_point_parent(m, measure, &[]);
     if measure_reaches_draw(m, measure, &[]) {
         // A draw from a conditional point is its location. The output law
@@ -6206,6 +6267,19 @@ fn check_weight(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
     })
 }
 
+// Both mass evaluation and its diagnostics need the actual parameters of
+// an applied law. Preserve inferred failures such as a negative scale.
+fn applied_mass_law(m: &mut Module, node: NodeId) -> Option<NodeId> {
+    let inner = crate::kernel::reduce_kernel_application(m, node)?;
+    let locals = typed_locals(m, inner);
+    for (expr, ty) in flatppl_infer::infer_expression(m, inner, &locals).0 {
+        if m.type_of(expr).is_none() {
+            m.set_type(expr, ty);
+        }
+    }
+    Some(inner)
+}
+
 // A zero summand may be discarded only when all its weights and
 // normalizations are defined. Otherwise preserve the usual density checks.
 pub(crate) fn check_weights(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
@@ -6215,6 +6289,16 @@ pub(crate) fn check_weights(m: &mut Module, law: NodeId) -> Result<bool, RefuseE
     while let Some(id) = pending.pop() {
         let node = resolve_ref_chain(m, id).0;
         if !seen.insert(node) {
+            continue;
+        }
+        // Check the same specialized weights as the mass calculation,
+        // including a broadcast with no collection axes.
+        if let Some(inner) = applied_mass_law(m, node).or_else(|| broadcast::cell_measure(m, node))
+        {
+            if let Some(Type::Failed(reason)) = m.type_of(inner) {
+                return Err(refuse(node, m, reason));
+            }
+            pending.push(inner);
             continue;
         }
         valid &= check_weight(m, node)?;
@@ -8779,6 +8863,32 @@ fn on_lattice(
 /// callable.
 fn lattice_test(m: &mut Module, v: NodeId, back: NodeId, domain: &Type) -> NodeId {
     let diff = graph::call(m, BuiltinId::Sub, &[v, back]);
+    // For two applications of the same injection, compare the written
+    // arguments. Folding one image and evaluating the other at runtime can
+    // both lose a true atom and accept its neighbour. Never infer the
+    // argument of a raw input by taking a rounded inverse.
+    if matches!(domain, Type::Scalar(_))
+        && let Node::Call(image) = m.node(back)
+        && let [site] = *image.args
+        && let Some(op @ (BuiltinId::Exp | BuiltinId::Log)) = (match image.head {
+            CallHead::User(f) => match m.const_ref(resolve_ref(m, f).0) {
+                Some(ConstRef::Builtin(op)) => Some(op),
+                _ => None,
+            },
+            head => head.builtin(),
+        })
+        && let Some(query) = graph::expect_call(
+            m,
+            crate::canon::authored_container(m, v, &crate::canon::promoted_input_names(m)),
+            op,
+        )
+        && let [argument] = *query.args
+    {
+        let delta = graph::call(m, BuiltinId::Sub, &[argument, site]);
+        let equal = graph::call(m, BuiltinId::Iszero, &[delta]);
+        let finite = graph::call(m, BuiltinId::Isfinite, &[diff]);
+        return graph::call(m, BuiltinId::Land, &[finite, equal]);
+    }
     let scalar = if variate_is_vector(domain) {
         let abs = m.intern("abs");
         let abs = m.alloc(Node::Const(abs));
@@ -11588,13 +11698,7 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
     let (node, _) = resolve_ref(m, measure);
 
     // Mass is a property of the applied law, including its fixed inputs.
-    if let Some(inner) = crate::kernel::reduce_kernel_application(m, node) {
-        let locals = typed_locals(m, inner);
-        for (expr, ty) in flatppl_infer::infer_expression(m, inner, &locals).0 {
-            if m.type_of(expr).is_none() {
-                m.set_type(expr, ty);
-            }
-        }
+    if let Some(inner) = applied_mass_law(m, node) {
         return closed_form_totalmass(m, inner);
     }
     if let Some(mass) = broadcast::product_mass(m, node) {

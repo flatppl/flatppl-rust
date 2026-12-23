@@ -684,15 +684,23 @@ pub(super) fn apply_cell_score(m: &mut Module, id: NodeId) -> Option<NodeId> {
     Some(map_body(m, score, bound.inputs, bound.args, rank))
 }
 
-/// Broadcasting a measure callable forms the independent product of the
-/// cell laws. Its mass is the product over the broadcast axes only.
-pub(super) fn product_mass(m: &mut Module, id: NodeId) -> Option<NodeId> {
+fn product_cell(m: &mut Module, id: NodeId) -> Option<BoundCall> {
     let c = graph::expect_call(m, id, BuiltinId::Broadcast)?;
     let (&head, args) = c.args.split_first()?;
     crate::kernel::resolve_reified(m, head)?;
     let args = args.to_vec();
     let named: Vec<_> = c.named.iter().map(|n| (n.name, n.value)).collect();
-    let bound = bind_call(m, CallHead::User(head), &args, &named).ok()?;
+    bind_call(m, CallHead::User(head), &args, &named).ok()
+}
+
+pub(super) fn cell_measure(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    Some(product_cell(m, id)?.measure)
+}
+
+/// Broadcasting a measure callable forms the independent product of the
+/// cell laws. Its mass is the product over the broadcast axes only.
+pub(super) fn product_mass(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    let bound = product_cell(m, id)?;
     let mass = closed_form_totalmass(m, bound.measure)?;
     if bound.inputs.is_empty() {
         return Some(mass);

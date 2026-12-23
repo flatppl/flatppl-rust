@@ -2458,6 +2458,39 @@ s=densityof(K(2),{x})"
         );
     }
 
+    // Sum coefficients of the same Gaussian noise before squaring.
+    for (model, value, variance) in [
+        ("y ~ Normal(z,1.0)", "z + y", 5.0_f64),
+        ("y ~ Normal(0.0,1.0)", "z - y", 2.0),
+        ("y ~ Normal(z,1.0)\nt ~ Normal(z,1.0)", "y - t", 2.0),
+        ("y ~ Normal(z,1.0)\nt ~ Normal(z,1.0)", "2.0 * y + t", 14.0),
+    ] {
+        let sigma = variance.sqrt();
+        add(
+            format!("z ~ Normal(0.0,1.0)\n{model}\ns = logdensityof(lawof({value}),0.2)"),
+            (phi(0.2 / sigma) / sigma).ln(),
+        );
+    }
+    let model = "m ~ Normal(0.0,1.0)\nz ~ Normal(m,1.0)\nx ~ lawof(z)";
+    for (draw, variance) in [("t ~ lawof(z)", 3.0_f64), ("t = x", 5.0)] {
+        let sigma = variance.sqrt();
+        add(
+            format!(
+                "{model}\n{draw}\ny ~ Normal(x+t,1.0)\nK = kernelof(y,m=m)\ns = logdensityof(K(0.5),0.1)"
+            ),
+            (phi(-0.9 / sigma) / sigma).ln(),
+        );
+    }
+    // The nested x field carries v. The y and t errors are independent given v.
+    add(
+        format!(
+            "{model}\ny ~ Normal(z,1.0)\nK = kernelof(record(x=x,y=y),z=z)\n\
+                 v ~ Normal(0.0,2.0)\nu ~ K(v)\nt ~ Normal(v,1.0)\n\
+                 s = logdensityof(lawof(record(u=u,t=t)),record(u=record(x=0.5,y=0.7),t=0.2))"
+        ),
+        (phi(0.25) / 2.0).ln() + phi(0.2).ln() + phi(-0.3).ln(),
+    );
+
     // Only the emitted expression crosses this boundary. The oracles above
     // use the base laws and the number of independent coordinates.
     let mut child = Command::new("node")
@@ -2501,6 +2534,12 @@ const { makeMatCtx } = require('./test/_materialise-helpers.ts');
 }
 
 #[test]
+fn applied_mass_keeps_the_constructor_diagnostic() {
+    let why = refusal("K(m) = Normal(0.0,m)\ns = totalmass(K(-1.0))");
+    assert!(why.contains("sigma") && why.contains("outside"), "{why}");
+}
+
+#[test]
 fn negative_weights_do_not_define_total_mass() {
     for law in [
         "K(-3.0)",
@@ -2511,9 +2550,14 @@ fn negative_weights_do_not_define_total_mass() {
         let why = refusal(&format!(
             "K(m) = weighted(m,Normal(0.0,1.0))\ns = totalmass({law})"
         ));
-        assert!(
-            why.contains("closed-form mass") || why.contains("weight cannot be negative"),
-            "{law}: {why}"
-        );
+        assert!(why.contains("weight cannot be negative"), "{law}: {why}");
+    }
+    for kernel in [
+        "K(m) = weighted(-m, Normal(0.0,1.0))",
+        "K(m) = superpose(weighted(-m, Normal(0.0,1.0)), Normal(1.0,1.0))",
+        "m = elementof(reals)\nK = functionof(weighted(-m, Normal(0.0,1.0)), m=m)",
+    ] {
+        let why = refusal(&format!("{kernel}\ns = totalmass(K(3.0))"));
+        assert!(why.contains("weight cannot be negative"), "{kernel}: {why}");
     }
 }

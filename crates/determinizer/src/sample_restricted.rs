@@ -14,8 +14,10 @@ pub(super) fn parameters(
     let inner = normalized_inner(m, measure)?;
     let (sampler, base, extra) = if let Some((sampler, base, lo, hi)) = restriction(m, inner) {
         let extra = match sampler {
-            RestrictedSample::NormalInterval => vec![("lower", lo), ("upper", hi)],
-            _ => Vec::new(),
+            RestrictedSample::PositivePoisson | RestrictedSample::PositiveNegativeBinomial => {
+                Vec::new()
+            }
+            _ => vec![("lower", lo), ("upper", hi)],
         };
         (sampler, base, extra)
     } else {
@@ -170,25 +172,46 @@ pub(super) fn symmetric_half(m: &mut Module, measure: NodeId) -> Option<HalfLine
     })
 }
 
-fn interval_restriction(m: &Module, measure: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
+fn interval_restriction(m: &mut Module, measure: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
     let [base, support] = *graph::expect_call(m, measure, BuiltinId::Truncate)?.args else {
         return None;
     };
-    let [lo, hi] = *graph::expect_call(m, resolve_ref(m, support).0, BuiltinId::Interval)?.args
-    else {
+    let support = resolve_ref(m, support).0;
+    if matches!(
+        m.const_ref(support),
+        Some(flatppl_core::ConstRef::Builtin(
+            BuiltinId::Posreals | BuiltinId::Nonnegreals
+        ))
+    ) {
+        let lo = m.alloc(Node::Lit(Scalar::Real(0.)));
+        let hi = m.alloc(Node::Lit(Scalar::Real(f64::INFINITY)));
+        return Some((resolve_ref(m, base).0, lo, hi));
+    }
+    let [lo, hi] = *graph::expect_call(m, support, BuiltinId::Interval)?.args else {
         return None;
     };
     Some((resolve_ref(m, base).0, lo, hi))
 }
 
-fn restriction(m: &Module, measure: NodeId) -> Option<(RestrictedSample, NodeId, NodeId, NodeId)> {
+fn restriction(
+    m: &mut Module,
+    measure: NodeId,
+) -> Option<(RestrictedSample, NodeId, NodeId, NodeId)> {
     let (base, lo, hi) = interval_restriction(m, measure)?;
     let positive = || {
         crate::density::static_real(m, lo) == Some(1.0)
             && crate::density::static_real(m, hi) == Some(f64::INFINITY)
     };
+    let half_line = || {
+        crate::density::static_real(m, lo) == Some(f64::NEG_INFINITY)
+            || crate::density::static_real(m, hi) == Some(f64::INFINITY)
+    };
     let sampler = match builtin_op(m, base)? {
         BuiltinId::Dist(DistId::Normal) => RestrictedSample::NormalInterval,
+        BuiltinId::Dist(DistId::Cauchy) if half_line() => RestrictedSample::CauchyHalfLine,
+        BuiltinId::Dist(DistId::Laplace) if half_line() => RestrictedSample::LaplaceHalfLine,
+        BuiltinId::Dist(DistId::Logistic) if half_line() => RestrictedSample::LogisticHalfLine,
+        BuiltinId::Dist(DistId::StudentT) if half_line() => RestrictedSample::StudentTHalfLine,
         BuiltinId::Dist(DistId::Poisson) if positive() => RestrictedSample::PositivePoisson,
         BuiltinId::Dist(DistId::NegativeBinomial) if positive() => {
             RestrictedSample::PositiveNegativeBinomial
@@ -198,7 +221,7 @@ fn restriction(m: &Module, measure: NodeId) -> Option<(RestrictedSample, NodeId,
     Some((sampler, base, lo, hi))
 }
 
-fn hurdle(m: &Module, measure: NodeId) -> Option<(RestrictedSample, NodeId, NodeId, NodeId)> {
+fn hurdle(m: &mut Module, measure: NodeId) -> Option<(RestrictedSample, NodeId, NodeId, NodeId)> {
     let [first, second] = *graph::expect_call(m, measure, BuiltinId::Superpose)?.args else {
         return None;
     };

@@ -674,7 +674,21 @@ pub fn match_conjugate_marginal(
 // The implicit `lawof` spelling
 // ---------------------------------------------------------------------------
 
-/// Integrate the sole named latent, recursively composing measure-valued marginals.
+pub(crate) fn affine_normal_law(
+    m: &mut Module,
+    value: NodeId,
+    noise: Option<NodeId>,
+) -> Option<NodeId> {
+    let [mu, sigma] =
+        flatppl_model_analysis::posterior::gaussian_block::affine_normal(m, value, noise)?;
+    Some(build_constructor(
+        m,
+        "Normal",
+        &[("mu", mu), ("sigma", sigma)],
+    ))
+}
+
+/// Integrate named latents, recursively composing measure-valued marginals.
 /// The caller supplies observed draws at which the ancestry walk stops.
 pub(crate) fn conjugate_marginal_measure(
     m: &mut Module,
@@ -682,8 +696,20 @@ pub(crate) fn conjugate_marginal_measure(
     exempt: &[NodeId],
 ) -> Option<Result<MarginalForm, RefuseError>> {
     let likelihood = crate::kernel::reduce_kernel_application(m, likelihood).unwrap_or(likelihood);
-    let (latent, prior) =
-        sole_named_ancestor(&measure_stochastic_ancestors(m, likelihood, exempt))?;
+    let ancestors = measure_stochastic_ancestors(m, likelihood, exempt);
+    let Some((latent, prior)) = sole_named_ancestor(&ancestors) else {
+        if !exempt.is_empty() || ancestors.len() < 2 {
+            return None;
+        }
+        let (CatalogueId::Base(BuiltinId::Dist(DistId::Normal)), args) =
+            split_kernel_constructor(m, likelihood)?
+        else {
+            return None;
+        };
+        let mean = find_kwarg(m, &args, "mu")?;
+        let noise = find_kwarg(m, &args, "sigma")?;
+        return affine_normal_law(m, mean, Some(noise)).map(|law| Ok(MarginalForm::Measure(law)));
+    };
     let prior = if let Some(law) = graph::expect_call(m, resolve_ref(m, prior).0, BuiltinId::Lawof)
         && let [value] = *law.args
         && let Some(base) = graph::draw_argument(m, crate::kernel::declared_body(m, value))

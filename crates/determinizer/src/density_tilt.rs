@@ -313,7 +313,18 @@ fn continuous(
             let inner = resolve_ref_chain(m, *inner).0;
             match finite_mass_positive(m, inner) {
                 Some(false) => return false,
-                None if matches!(purpose, Use::Restriction | Use::Mass) => return false,
+                None if matches!(purpose, Use::Restriction | Use::Mass) => {
+                    // The ordered law has mass 1/n! only where its element
+                    // normalizer is finite and positive. Check that at use
+                    // when it depends on an input, keeping it in log space.
+                    let Ok(Some((log_mass, _))) = composite_log_mass(m, inner) else {
+                        return false;
+                    };
+                    if measure_reaches_draw(m, log_mass, &[]) {
+                        return false;
+                    }
+                    guards.push(Check::Finite(log_mass));
+                }
                 _ => {}
             }
             return continuous(m, inner, purpose, guards, None);

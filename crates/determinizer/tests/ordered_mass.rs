@@ -271,6 +271,30 @@ fn ordered_map_preserves_the_latent_scale() {
 }
 
 #[test]
+fn ordered_posterior_keeps_the_element_normalizer_at_a_runtime_point() {
+    for (prior, law) in [
+        ("Exponential(1.0)", "weighted(th, Normal(0.0,1.0))"),
+        ("Normal(0.0,1.0)", "logweighted(th, Normal(0.0,1.0))"),
+        (
+            "Uniform(interval(0.4,2.0))",
+            "truncate(Normal(0.0,1.0), interval(0.0,th))",
+        ),
+    ] {
+        let pir = lower(&format!(
+            "th ~ {prior}\nc ~ normalize(truncate(iid(normalize({law}),3),ordered(3)))\n\
+             L = likelihoodof(kernelof(c, th=th), [0.1,0.2,0.3])\n\
+             P = bayesupdate(L, lawof(record(th=th)))\n\
+             r = external(reals)\nlp = logdensityof(P, record(th=r))"
+        ));
+        let lp = pir_binding(&pir, "lp");
+        assert!(
+            lp.contains("(loggamma 4.0)") && lp.contains("(%ref self r)"),
+            "{lp}"
+        );
+    }
+}
+
+#[test]
 fn ordered_mass_needs_a_defined_element_normalizer() {
     for law in [
         "normalize(truncate(Uniform(unitinterval), interval(2.0, 3.0)))",
