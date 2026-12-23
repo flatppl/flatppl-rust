@@ -33,6 +33,7 @@ pub(crate) enum SetLaw {
     OrderedIid {
         source: NodeId,
         kernel: NodeId,
+        tie_scales: Vec<NodeId>,
         valid: Option<NodeId>,
         n: usize,
         support: NodeId,
@@ -50,11 +51,17 @@ pub(crate) enum Use {
 
 /// Unit mass is required of the whole law. A mixture's summands and a
 /// restriction before normalization need only be absolutely continuous.
-fn atomless(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check>) -> bool {
+fn atomless(
+    m: &mut Module,
+    node: NodeId,
+    purpose: Use,
+    guards: &mut Vec<Check>,
+    tie_scales: Option<&mut Vec<NodeId>>,
+) -> bool {
     let node = resolve_ref_chain(m, node).0;
     matches!(known_type(m, node), Some(Type::Measure { domain, mass: Mass::Normalized })
         if matches!(*domain, Type::Scalar(ScalarType::Real)))
-        && continuous(m, node, purpose, guards)
+        && continuous(m, node, purpose, guards, tie_scales)
 }
 
 // A parameter check may use a numerical bound without substituting a rounded
@@ -217,12 +224,18 @@ fn finite_mass_positive(m: &mut Module, node: NodeId) -> Option<bool> {
     }
 }
 
-fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check>) -> bool {
+fn continuous(
+    m: &mut Module,
+    node: NodeId,
+    purpose: Use,
+    guards: &mut Vec<Check>,
+    tie_scales: Option<&mut Vec<NodeId>>,
+) -> bool {
     let node = resolve_ref_chain(m, node).0;
     if let Some(body) = crate::kernel::resolve_closed_reification(m, node)
         .or_else(|| crate::kernel::reduce_kernel_application(m, node))
     {
-        return continuous(m, body, purpose, guards);
+        return continuous(m, body, purpose, guards, tie_scales);
     }
     let Node::Call(call) = m.node(node) else {
         return false;
@@ -233,10 +246,10 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
             return !parts.is_empty()
                 && parts
                     .into_iter()
-                    .all(|part| continuous(m, part, purpose, guards));
+                    .all(|part| continuous(m, part, purpose, guards, None));
         }
         (Some(BuiltinId::Pushfwd), &[map, base]) => {
-            if !continuous(m, base, purpose, guards) {
+            if !continuous(m, base, purpose, guards, tie_scales) {
                 return false;
             }
             let map = resolve_ref_chain(m, map).0;
@@ -279,17 +292,22 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
             }
             // The scale can depend on a caller or an earlier draw. Check its
             // actual value at use, including the result of a composed map.
+            let mut tie_scales = tie_scales;
             if purpose != Use::Mass || !crate::canon::nonzero_tiny(m, scale) {
-                match parameter(m, scale) {
-                    Some(x) if !x.is_finite() => return false,
-                    Some(0.) if purpose == Use::Mass => guards.push(Check::Scale(scale)),
-                    Some(0.) => return false,
-
-                    None => guards.push(Check::Scale(scale)),
+                match (parameter(m, scale), tie_scales.as_mut()) {
+                    (Some(x), _) if !x.is_finite() => return false,
+                    (Some(0.) | None, Some(scales)) => {
+                        // Only a collapse of the whole law forces ties. Record
+                        // the substituted scale while traversing the kernel.
+                        scales.push(scale);
+                        guards.push(Check::Finite(scale));
+                    }
+                    (Some(0.), _) => return false,
+                    (None, _) => guards.push(Check::Scale(scale)),
                     _ => {}
                 }
             }
-            return continuous(m, base, purpose, guards);
+            return continuous(m, base, purpose, guards, tie_scales);
         }
         (Some(BuiltinId::Normalize), [inner]) => {
             let inner = resolve_ref_chain(m, *inner).0;
@@ -298,7 +316,7 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
                 None if matches!(purpose, Use::Restriction | Use::Mass) => return false,
                 _ => {}
             }
-            return continuous(m, inner, purpose, guards);
+            return continuous(m, inner, purpose, guards, None);
         }
         (Some(BuiltinId::Weighted), [weight, ..])
             if static_real(m, *weight).is_some_and(|w| w < 0.0 || !w.is_finite()) =>
@@ -308,7 +326,7 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
         _ => {}
     }
     if let Some(base) = reference_base(call) {
-        return continuous(m, base, purpose, guards);
+        return continuous(m, base, purpose, guards, None);
     }
     // Substituting a kernel argument may have rebuilt the constructor.
     if m.type_of(node).is_none()
@@ -431,51 +449,35 @@ pub(crate) fn ordered_restriction(m: &mut Module, node: NodeId, purpose: Use) ->
     let kernel = *graph::expect_call(m, base, BuiltinId::Iid)?.args.first()?;
     let n = iid_static_size(m, base)?;
     let mut checks = Vec::new();
+    let mut tie_scales = Vec::new();
     if n == 0
         || flatppl_infer::fixed_int_value(m, size) != Some(n as i64)
-        || !atomless(m, kernel, purpose, &mut checks)
+        || !atomless(
+            m,
+            kernel,
+            purpose,
+            &mut checks,
+            (purpose == Use::Mass).then_some(&mut tie_scales),
+        )
     {
         return None;
-    }
-    if purpose == Use::Mass {
-        let scales = affine_scales(m, kernel);
-        for guard in &mut checks {
-            if let Check::Scale(scale) = *guard
-                && scales.contains(&scale)
-            {
-                *guard = Check::Finite(scale);
-            }
-        }
     }
     Some(SetLaw::OrderedIid {
         source: base,
         kernel: resolve_ref_chain(m, kernel).0,
+        tie_scales,
         n,
         support: set,
         valid: valid_parameters(m, checks),
     })
 }
 
-// An outer affine collapse forces every coordinate to coincide, even
-// through a bijection. A collapse in one summand has no such implication.
-fn affine_scales(m: &Module, mut law: NodeId) -> Vec<NodeId> {
-    let mut scales = Vec::new();
-    while let Node::Call(c) = m.node(resolve_ref_chain(m, law).0) {
-        match (c.head.builtin(), c.args.as_ref()) {
-            (Some(BuiltinId::Locscale), &[base, _, scale]) => {
-                scales.push(scale);
-                law = base;
-            }
-            (Some(BuiltinId::Pushfwd), &[_, base]) => law = base,
-            _ => break,
-        }
-    }
-    scales
-}
-
 pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId, purpose: Use) -> Option<NodeId> {
     let SetLaw::OrderedIid {
-        kernel, n, valid, ..
+        tie_scales,
+        n,
+        valid,
+        ..
     } = ordered_restriction(m, node, purpose)?
     else {
         return None;
@@ -483,12 +485,9 @@ pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId, purpose: Use) 
     let mut correction = log_factorial(m, n);
     // A collapsed affine law is still a probability law. Two or more
     // independent copies coincide and have no mass in the strict order.
-    for scale in affine_scales(m, kernel) {
-        if purpose != Use::Mass || n <= 1 {
+    for scale in tie_scales {
+        if n <= 1 {
             break;
-        }
-        if crate::canon::nonzero_tiny(m, scale) || parameter(m, scale).is_some_and(|x| x != 0.0) {
-            continue;
         }
         let collapsed = graph::call(m, BuiltinId::Iszero, &[scale]);
         let inf = m.intern("inf");
@@ -561,7 +560,7 @@ pub(crate) fn on_set(
         .and_then(|c| c.args.first())
         .copied();
     if let Some(inner) = inner
-        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, purpose, &mut guards))
+        && (matches!(kind, NormalSet::ZeroSum) || atomless(m, inner, purpose, &mut guards, None))
     {
         if guards.is_empty()
             && let Some((_, parameters)) = normal_ctor(m, inner)
@@ -583,6 +582,7 @@ pub(crate) fn on_set(
             return Ok(Some(SetLaw::OrderedIid {
                 source,
                 kernel: inner,
+                tie_scales: Vec::new(),
                 valid: valid_parameters(m, guards),
                 n,
                 support,

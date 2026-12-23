@@ -2342,6 +2342,14 @@ s=densityof(K(2),{x})"
         "s = totalmass(truncate(superpose(Dirac(0.5),Dirac(1.5)),interval(0.0,1.0)))".into(),
         1.0,
     );
+    for (n, mass) in [(1, 1.0), (3, 0.0)] {
+        add(
+            format!(
+                "K = r -> locscale(Normal(0.0,1.0),0.2,r)\ns = totalmass(truncate(iid(K(0.0),{n}),ordered({n})))"
+            ),
+            mass,
+        );
+    }
     for scale in ["0.0", "sin(0.0)"] {
         add(
             format!(
