@@ -19,7 +19,7 @@ use crate::catalogue::ParamShape;
 use crate::consteval::{count_dims, count_dims_with_zero, resolve_count, resolve_dim, static_dim};
 use crate::rule::RuleStep::Ready;
 use crate::rule::{LocalTargets, RuleStep};
-use crate::trace::{Inferencer, join_phase};
+use crate::trace::Inferencer;
 
 mod ad;
 mod pyhf;
@@ -1253,9 +1253,7 @@ fn op_rule(
         // `draw` ancestors rather than propagating it (spec §04 "Phase of the
         // reified law"). Trace the argument's law-phase instead of inheriting
         // the stochastic `joined`.
-        Some(BuiltinId::Lawof) => args
-            .first()
-            .map_or(Phase::Fixed, |a| law_phase(inf, a.0, 0)),
+        Some(BuiltinId::Lawof) => args.first().map_or(Phase::Fixed, |a| law_phase(inf, a.0)),
         _ => joined,
     };
     Ready((ty, phase))
@@ -5083,56 +5081,31 @@ fn collect_axis_dims(
     }
 }
 
-/// The phase of `lawof(arg)` — the phase of the **reified law** of `arg`.
-///
-/// `lawof` absorbs the stochasticity of `draw` ancestors into the law, so the
-/// result is deterministic: parametric if the law depends on a free
-/// `elementof` leaf, else fixed; never stochastic (spec §04 "Phase of the
-/// reified law"). We re-derive the phase over the argument's ancestor subgraph
-/// with two overrides vs the normal join: a `draw` contributes the law-phase of
-/// its *measure operand* (absorbing the draw), and the recursion bottoms out at
-/// `elementof` (parametric) / fixed leaves — mirroring how `functionof`
-/// traces to parametric leaves. Ref/`draw` cycles are bounded by `depth`.
-fn law_phase(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> Phase {
-    if depth > 64 {
-        return Phase::Parametric; // safe non-stochastic fallback
-    }
-    match inf.module.node(node).clone() {
-        Node::Ref(r) if r.ns == flatppl_core::RefNs::SelfMod => {
-            match inf.module.binding_by_name(r.name) {
-                Some(b) => {
-                    let rhs = inf.module.binding(b).rhs;
-                    law_phase(inf, rhs, depth + 1)
-                }
-                None => Phase::Parametric,
-            }
+/// A law absorbs draws. Only stochastic nodes can hide a parameter behind
+/// their phase. At each deterministic node the inferred phase already
+/// accounts for bound inputs, including those of a nested callable (§04).
+fn law_phase(inf: &Inferencer<'_, '_>, root: NodeId) -> Phase {
+    let mut pending = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        match inf.lookup_phase(node) {
+            Some(Phase::Fixed) => continue,
+            Some(Phase::Parametric) => return Phase::Parametric,
+            Some(Phase::Stochastic) | None => {}
         }
-        Node::Call(c) => match c.head {
-            flatppl_core::CallHead::Builtin(op) => match inf.module.resolve(op) {
-                // Parametric leaf: the law depends on this free input.
-                "elementof" => Phase::Parametric,
-                // Closed-over fixed leaves.
-                "external" | "load_data" | "load_module" | "standard_module" => Phase::Fixed,
-                // A draw contributes only its measure's law-phase. Follow both
-                // positional inputs and named inputs, including record fields.
-                _ => c
-                    .args
-                    .iter()
-                    .copied()
-                    .chain(c.named.iter().map(|arg| arg.value))
-                    .fold(Phase::Fixed, |acc, a| {
-                        join_phase(acc, law_phase(inf, a, depth + 1))
-                    }),
-            },
-            // User-callable application within a law: conservatively
-            // parametric (deterministic, may depend on inputs).
-            _ => Phase::Parametric,
-        },
-        // Literals and named constants are fixed; anything else (holes,
-        // cross-module refs) is conservatively non-stochastic.
-        Node::Lit(_) | Node::Const(_) => Phase::Fixed,
-        _ => Phase::Parametric,
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Node::Ref(r) = inf.module.node(node)
+            && r.ns == RefNs::SelfMod
+            && let Some(binding) = inf.module.binding_by_name(r.name)
+        {
+            pending.push(inf.module.binding(binding).rhs);
+        } else {
+            inf.module.for_each_child(node, |child| pending.push(child));
+        }
     }
+    Phase::Fixed
 }
 
 /// `joint(a = M1, b = M2, …)` — a measure over the record of the components'
