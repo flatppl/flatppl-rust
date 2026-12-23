@@ -66,6 +66,28 @@ fn integer_lowers_an_integral_operand_and_refuses_a_computed_real() {
 }
 
 #[test]
+fn integer_converts_decimal_digits_before_float_rounding() {
+    for value in [
+        9_007_199_254_740_993_i64,
+        -9_007_199_254_740_993,
+        i64::MAX - 1023,
+        i64::MAX,
+        i64::MIN,
+    ] {
+        let expr = format!("integer({value}.0)");
+        let mlir = emitted_as(&expr, Dtype::F64).unwrap();
+        assert!(
+            mlir.contains(&format!("dense<{value}> : tensor<i64>")),
+            "{mlir}"
+        );
+    }
+    for value in ["-9223372036854775809.0", "9223372036854775808.0"] {
+        let err = emitted_as(&format!("integer({value})"), Dtype::F64).unwrap_err();
+        assert!(err.contains("integer width"), "{err}");
+    }
+}
+
+#[test]
 fn integer_refuses_literal_values_outside_the_emitted_integer_width() {
     for (dtype, valid, invalid) in [
         (

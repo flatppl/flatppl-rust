@@ -1,5 +1,5 @@
 //! Numeric magnitudes shared by both readers after lexical validation.
-use crate::Scalar;
+use crate::{Scalar, decimal::parts};
 
 impl Scalar {
     /// An unsigned integer, with separators and any hex prefix removed.
@@ -52,6 +52,9 @@ impl Scalar {
         }
         let (mut digits, point) = exact;
         let canonical = match point {
+            Some(p) if p <= 0 && !text.contains(['e', 'E']) => {
+                format!("0.{}{digits}", "0".repeat((-p) as usize))
+            }
             Some(p) if p > 0 && p <= digits.len() as i64 => {
                 if p == digits.len() as i64 {
                     digits.push_str(".0");
@@ -81,16 +84,4 @@ impl Scalar {
         };
         Some(Self::Decimal(canonical.into()))
     }
-}
-
-fn parts(text: &str) -> (String, Option<i64>) {
-    let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
-    let point = mantissa.find('.').unwrap_or(mantissa.len());
-    let digits = mantissa.replace('.', "");
-    let significant = digits.trim_start_matches('0');
-    let scale = exp
-        .parse::<i64>()
-        .ok()
-        .and_then(|e| e.checked_add(point as i64 - (digits.len() - significant.len()) as i64));
-    (significant.trim_end_matches('0').into(), scale)
 }

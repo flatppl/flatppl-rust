@@ -567,7 +567,7 @@ impl<'m> Printer<'m> {
     }
 
     fn expression_parts(&self, expr: &PrintExpr) -> (Vec<PrintPiece>, u8) {
-        let (text, prec) = match self.module.node(expr.id) {
+        let (text, prec) = match self.module.authored_node(expr.id) {
             Node::Lit(s) => (print_scalar(s), scalar_prec(s)),
             Node::Const(sym) => (self.builtin_name(*sym), ATOM),
             Node::Hole => ("_".to_string(), ATOM),

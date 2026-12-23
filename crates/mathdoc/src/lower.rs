@@ -1113,7 +1113,7 @@ impl<'m> Lowerer<'m> {
     // ── expressions ────────────────────────────────────────────────────────
 
     pub fn expr(&mut self, id: NodeId) -> Math {
-        match self.m.node(id) {
+        match self.m.authored_node(id) {
             Node::Lit(s) => match s {
                 Scalar::BigInt(text) | Scalar::Decimal(text) => Math::Num(text.to_string()),
                 Scalar::Int(i) => Math::int(*i),

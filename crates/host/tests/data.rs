@@ -52,6 +52,28 @@ fn imported_json_uses_its_source_path_and_declared_fields_and_prefixes()
 }
 
 #[test]
+fn a_long_decimal_bound_still_checks_the_loaded_value() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("decimal-bound");
+    let path = dir.join("query.flatppl");
+    let src = "data = load_data(\"d.json\", cartpow(interval(0.0, 3.14159265358979323846), 1))\noutputs = data";
+    let compile = || {
+        Context::default()
+            .parse(src, None, path.to_str())?
+            .compile(&EmitOptions::default())
+    };
+    std::fs::write(dir.join("d.json"), "[3.0]")?;
+    assert_eq!(returned(&compile()?.stablehlo), vec![vec![3.0]]);
+    std::fs::write(dir.join("d.json"), "[5.0]")?;
+    let error = compile().err().expect("5 exceeds pi").to_string();
+    assert!(
+        error.contains("outside") && error.contains("interval"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn fixed_data_is_a_context_snapshot() -> Result<(), Box<dyn std::error::Error>> {
     let dir = directory("snapshot");
     let file = dir.join("data.json");

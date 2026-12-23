@@ -159,7 +159,7 @@ fn render_node(module: &Module, id: NodeId) -> String {
                     }
                 }
             },
-            RenderStep::Node(id) => match module.node(id) {
+            RenderStep::Node(id) => match module.authored_node(id) {
                 Node::Lit(lit) => out.push_str(&render_scalar(lit)),
                 Node::Const(sym) => out.push_str(module.resolve(*sym)),
                 Node::Hole => out.push('_'),

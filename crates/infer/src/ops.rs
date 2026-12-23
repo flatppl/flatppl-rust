@@ -10291,11 +10291,33 @@ fn refuse_lossy_literal_conversion(
         return None;
     }
     let (node, _, _) = args.first()?;
-    let value = written_literal(inf, *node)?;
-    let representable = if op == BuiltinId::Integer {
-        value.fract() == 0.0
-    } else {
-        value == 0.0 || value == 1.0
+    let (literal, negated) = inf.module.written_literal(*node)?;
+    let (value, representable) = match literal {
+        Scalar::Decimal(text) => {
+            // A non-shortest decimal may round to an integer, even to 0 or 1.
+            let (digits, point) = flatppl_core::decimal::parts(text);
+            let integral = point.is_some_and(|p| p >= digits.len() as i64);
+            let sign = if negated { "-" } else { "" };
+            (
+                format!("{sign}{text}"),
+                op == BuiltinId::Integer && integral,
+            )
+        }
+        _ => {
+            let number = match literal {
+                Scalar::Int(n) => *n as f64,
+                Scalar::Real(x) => *x,
+                Scalar::Bool(b) => f64::from(*b),
+                _ => return None,
+            };
+            let x = if negated { -number } else { number };
+            let valid = if op == BuiltinId::Integer {
+                x.fract() == 0.0
+            } else {
+                x == 0.0 || x == 1.0
+            };
+            (x.to_string(), valid)
+        }
     };
     if representable {
         return None;
@@ -10315,26 +10337,6 @@ fn refuse_lossy_literal_conversion(
     Some(Type::Failed(
         format!("{name}: unrepresentable literal").into(),
     ))
-}
-
-/// The value of a numeric or boolean literal, possibly negated, as written. Unlike
-/// [`written_scalar`] it does not follow a binding.
-fn written_literal(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
-    match inf.module.node(node) {
-        Node::Lit(Scalar::Int(n)) => Some(*n as f64),
-        Node::Lit(Scalar::Real(x)) => Some(*x),
-        Node::Lit(Scalar::Bool(b)) => Some(f64::from(*b)),
-        Node::Call(c) => {
-            let CallHead::Builtin(op) = c.head else {
-                return None;
-            };
-            if op != BuiltinId::Neg || c.args.len() != 1 {
-                return None;
-            }
-            written_literal(inf, c.args[0]).map(|x| -x)
-        }
-        _ => None,
-    }
 }
 
 /// Refuse a real or complex index (or an array of them) in a `get` / `get0` /
@@ -12349,7 +12351,7 @@ fn literal_weights_sum_to_one(inf: &Inferencer<'_, '_>, weights: &[NodeId]) -> b
     fn exact_sum_is_one(inf: &Inferencer<'_, '_>, weights: &[NodeId]) -> Option<bool> {
         let parsed: Option<Vec<(i128, u32)>> = weights
             .iter()
-            .map(|&w| decimal_literal(inf.module.node(w)))
+            .map(|&w| decimal_literal(inf.module.authored_node(w)))
             .collect();
         let parsed = parsed?;
         // A negative weight makes the component a signed measure, not a measure.
@@ -12425,6 +12427,11 @@ fn contains_opaque_value_source(inf: &Inferencer<'_, '_>, node: NodeId) -> bool 
 fn decimal_literal(node: &Node) -> Option<(i128, u32)> {
     match node {
         Node::Lit(Scalar::Int(n)) => Some((*n as i128, 0)),
+        Node::Lit(Scalar::Decimal(text)) => {
+            let (digits, point) = flatppl_core::decimal::parts(text);
+            let scale = (digits.len() as i64).checked_sub(point?)?;
+            Some((digits.parse().ok()?, scale.try_into().ok()?))
+        }
         Node::Lit(Scalar::Real(r)) if r.is_finite() => {
             // `{}` on an f64 is the shortest decimal that round-trips, i.e. what
             // the model wrote, and never exponent notation.
@@ -12484,7 +12491,7 @@ fn is_complement_of(inf: &Inferencer<'_, '_>, part: NodeId, whole_minus: NodeId)
     if op != BuiltinId::Sub || c.args.len() != 2 || !c.named.is_empty() {
         return false;
     }
-    let subtrahend_is_one = match inf.module.node(c.args[0]) {
+    let subtrahend_is_one = match inf.module.authored_node(c.args[0]) {
         Node::Lit(Scalar::Int(n)) => *n == 1,
         Node::Lit(Scalar::Real(r)) => *r == 1.0,
         _ => false,
