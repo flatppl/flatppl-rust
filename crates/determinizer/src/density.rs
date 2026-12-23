@@ -11815,6 +11815,7 @@ pub(crate) fn name_construct(m: &Module, id: NodeId) -> String {
         },
         Node::Const(sym) => format!("`{}`", m.resolve(*sym)),
         Node::Lit(s) => match s {
+            Scalar::BigInt(v) | Scalar::Decimal(v) => format!("`{v}`"),
             Scalar::Int(v) => format!("`{v}`"),
             Scalar::Real(v) => format!("`{v}`"),
             Scalar::Bool(v) => format!("`{v}`"),

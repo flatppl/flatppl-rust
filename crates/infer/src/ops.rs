@@ -36,8 +36,8 @@ pub(crate) const MAX_STRUCTURAL_RANK: usize = 64;
 
 pub(crate) fn literal_type(s: &Scalar) -> Type {
     match s {
-        Scalar::Int(_) => Type::Scalar(ScalarType::Integer),
-        Scalar::Real(_) => Type::Scalar(ScalarType::Real),
+        Scalar::Int(_) | Scalar::BigInt(_) => Type::Scalar(ScalarType::Integer),
+        Scalar::Real(_) | Scalar::Decimal(_) => Type::Scalar(ScalarType::Real),
         Scalar::Bool(_) => Type::Scalar(ScalarType::Boolean),
         // Strings have no FlatPIR value type (paths / field names — metadata);
         // `Any` keeps them neutral in joins, and literals never emit `%meta`.
@@ -11495,6 +11495,8 @@ fn param_dim(inf: &Inferencer<'_, '_>, args: &[ArgInfo], named: &[NamedInfo], kw
 
 pub(crate) fn literal_valueset(s: &Scalar) -> ValueSet {
     match s {
+        Scalar::BigInt(_) => ValueSet::PosIntegers,
+        Scalar::Decimal(_) => ValueSet::PosReals,
         Scalar::Int(n) if *n > 0 => ValueSet::PosIntegers,
         Scalar::Int(n) if *n == 0 => ValueSet::NonNegIntegers,
         Scalar::Int(_) => ValueSet::Integers,

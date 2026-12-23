@@ -5846,6 +5846,15 @@ impl<'m> Emitter<'m> {
             };
         }
         match m.node(id) {
+            Node::Lit(Scalar::BigInt(i)) => {
+                Err(EmitError::at(id, format!("integer {i} exceeds i64")))
+            }
+            Node::Lit(Scalar::Decimal(text)) => {
+                let value = text
+                    .parse::<f64>()
+                    .map_err(|_| EmitError::at(id, "invalid decimal literal"))?;
+                Ok(self.constant(value, MlirTy::Scalar))
+            }
             Node::Lit(Scalar::Int(i)) if !self.int_fits(*i) => Err(wide_integer(id, *i)),
             Node::Lit(Scalar::Int(i)) => Ok(self.int_value_const(*i)),
             Node::Lit(Scalar::Real(x)) => Ok(self.constant(*x, MlirTy::Scalar)),

@@ -198,6 +198,7 @@ fn render_node(module: &Module, id: NodeId) -> String {
 
 fn render_scalar(lit: &Scalar) -> String {
     match lit {
+        Scalar::BigInt(text) | Scalar::Decimal(text) => text.to_string(),
         // Its unsigned magnitude exceeds the largest integer atom.
         Scalar::Int(i64::MIN) => format!("(sub (neg {}) 1)", i64::MAX),
         Scalar::Int(n) if *n < 0 => format!("(neg {})", -n),
