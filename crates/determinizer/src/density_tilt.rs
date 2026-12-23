@@ -232,9 +232,7 @@ fn continuous(
     tie_scales: Option<&mut Vec<NodeId>>,
 ) -> bool {
     let node = resolve_ref_chain(m, node).0;
-    if let Some(body) = crate::kernel::resolve_closed_reification(m, node)
-        .or_else(|| crate::kernel::reduce_kernel_application(m, node))
-    {
+    if let Some(body) = crate::kernel::reduce_kernel_application(m, node) {
         return continuous(m, body, purpose, guards, tie_scales);
     }
     let Node::Call(call) = m.node(node) else {
