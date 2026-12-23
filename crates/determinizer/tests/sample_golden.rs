@@ -1046,3 +1046,38 @@ fn symmetric_half_lines_fold_one_draw_from_the_unrestricted_law() {
     let shifted = "d = rand(normalize(truncate(Cauchy(1.0, 1.0), interval(0.0, inf))), rnginit(0))";
     assert!(determinize(&parse_infer(shifted)).is_err());
 }
+
+#[test]
+fn symmetry_depends_on_the_cut_and_the_center() {
+    for (law, support) in [
+        ("Cauchy(0.0, 2.0)", "posreals"),
+        ("Logistic(0.0, 2.0)", "nonnegreals"),
+        ("Cauchy(1.0, 2.0)", "interval(1.0, inf)"),
+        ("locscale(StudentT(5.0), 0.0, 2.0)", "posreals"),
+    ] {
+        let src = format!("d = rand(normalize(truncate({law}, {support})), rnginit(0))");
+        let out = determinize(&parse_infer(&src)).unwrap_or_else(|e| panic!("{src}\n{e:?}"));
+        let pir = flatppl_flatpir::write(&out);
+        assert!(pir.contains("(abs "), "{pir}");
+    }
+}
+
+#[test]
+fn nested_mixture_weights_preserve_component_draw_order() {
+    let lower = |law| {
+        let src = format!(
+            "a = Normal(-1.0, 1.0)\nb = Normal(0.0, 1.0)\nc = Normal(1.0, 1.0)\n\
+             d, r = rand(normalize({law}), rnginit(12))"
+        );
+        let out = determinize(&parse_infer(&src)).unwrap_or_else(|e| panic!("{src}\n{e:?}"));
+        flatppl_flatpir::write(&out)
+    };
+    let flat = lower("superpose(weighted(2.0, a), weighted(2.0, b), c)");
+    let nested = lower("superpose(weighted(2.0, superpose(a, b)), c)");
+    assert_eq!(first_sample_term(&nested), first_sample_term(&flat));
+    let shifted = lower("superpose(logweighted(-900.0, a), logweighted(-901.0, b))");
+    assert!(
+        shifted.contains("Categorical0") && shifted.contains("(softmax "),
+        "{shifted}"
+    );
+}

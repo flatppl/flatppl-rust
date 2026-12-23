@@ -384,17 +384,7 @@ pub(crate) fn lower_closed_measure_sample(
 ) -> Result<(NodeId, NodeId), RefuseError> {
     let (resolved, _) = resolve_ref(m, measure);
     if let Some(body) = crate::kernel::reduce_kernel_application(m, resolved) {
-        // A retained parent must be drawn before the conditional leaf.
-        // Reuse the shared law sampler so every dependency is sampled once.
-        if split_kernel_constructor(m, body).is_some()
-            && !transitive_draw_bindings(m, body).is_empty()
-        {
-            let draw = graph::call(m, BuiltinId::Draw, &[body]);
-            let value = crate::kernel::named_draw(m, draw);
-            let law = graph::call(m, BuiltinId::Lawof, &[value]);
-            return lower_closed_measure_sample(m, law, rng);
-        }
-        return lower_closed_measure_sample(m, body, rng);
+        return sample_applied_body(m, body, rng, None);
     }
     if let Some(law) = crate::density::exponential_tilt::recognize(m, resolved) {
         return sample_exponential_tilt(m, law, rng, None);
@@ -436,7 +426,7 @@ pub(crate) fn lower_closed_measure_sample(
             }
             lower_closed_measure_sample(m, inner, rng)
         }
-        Some(BuiltinId::Pushfwd) => lower_pushfwd_sample(m, resolved, rng),
+        Some(BuiltinId::Pushfwd) => lower_pushfwd_sample(m, resolved, rng, None),
         Some(BuiltinId::Joint) => lower_joint_sample(m, resolved, rng),
         Some(BuiltinId::Jointchain) => crate::jointchain::lower_jointchain_sample(m, resolved, rng),
         Some(BuiltinId::Locscale) => {
@@ -523,16 +513,10 @@ fn lower_normalized_weight_sample(
     rng: NodeId,
     sample_name: Option<Symbol>,
 ) -> Result<(NodeId, NodeId), RefuseError> {
-    if let Some((base, negative)) = restricted::symmetric_half(m, measure) {
-        let draw = graph::call(m, BuiltinId::Draw, &[base]);
+    if let Some(half) = restricted::symmetric_half(m, measure) {
+        let draw = graph::call(m, BuiltinId::Draw, &[half.base]);
         let (point, next) = lower_draw(m, draw, rng, sample_name)?;
-        let value = graph::call(m, BuiltinId::Abs, &[point]);
-        let value = if negative {
-            graph::call(m, BuiltinId::Neg, &[value])
-        } else {
-            value
-        };
-        return Ok((value, next));
+        return Ok((half.fold(m, point, false), next));
     }
     if let Some((tag, params)) = restricted::parameters(m, measure) {
         let ctor = m.alloc(Node::Const(tag));
@@ -547,7 +531,7 @@ fn lower_normalized_weight_sample(
     if let Some(block) = flatppl_model_analysis::posterior::gaussian_block::normalized(m, measure) {
         return sample_gaussian_block(m, block, rng);
     }
-    if let Some(sample) = lower_normalized_superpose_sample(m, measure, rng) {
+    if let Some(sample) = lower_normalized_superpose_sample(m, measure, rng, None) {
         return sample;
     }
     if let Some(normalized) = graph::expect_call(m, measure, BuiltinId::Normalize)
@@ -649,88 +633,114 @@ fn sample_conjugate_posterior(
     Ok((result, rng))
 }
 
-/// §06 `normalize(superpose(c₁, …, c_k))` with each `cᵢ` a probability measure
-/// `Bᵢ` or `weighted(wᵢ, Bᵢ)` with a constant `wᵢ`: component `i` has mass `wᵢ`, so
-/// draw it with probability `wᵢ / Σw`, then its value. Every component is drawn,
-/// in order, so the random stream does not depend on the chosen index.
+/// Distribute each scalar factor to all the leaves below it. A leaf
+/// contributes its log mass to the categorical draw and its normalized
+/// law to the value draw. Preserve source order for the RNG stream.
+fn mixture_components(
+    m: &mut Module,
+    law: NodeId,
+    log_mass: Option<NodeId>,
+    batch: bool,
+    logs: &mut Vec<NodeId>,
+    bases: &mut Vec<NodeId>,
+) -> Result<(), RefuseError> {
+    let law = crate::density::resolve_ref_chain(m, law).0;
+    match builtin_op(m, law) {
+        Some(BuiltinId::Superpose) => {
+            let parts = graph::expect_call(m, law, BuiltinId::Superpose)
+                .unwrap()
+                .args
+                .clone();
+            if parts.len() < 2 {
+                return Err(refuse(law, m, "superpose requires at least two measures"));
+            }
+            for &part in &parts {
+                mixture_components(m, part, log_mass, batch, logs, bases)?;
+            }
+        }
+        Some(BuiltinId::Weighted | BuiltinId::Logweighted) => {
+            let Node::Call(call) = m.node(law) else {
+                unreachable!()
+            };
+            let [_, base] = *call.args else {
+                return Err(refuse(law, m, "mixture sampling requires scalar weights"));
+            };
+            let factor = crate::density::component_logmass(m, law)?;
+            let factor = if matches!(m.type_of(factor), Some(Type::Scalar(ScalarType::Integer))) {
+                graph::call(m, BuiltinId::Real, &[factor])
+            } else {
+                factor
+            };
+            let sum = log_mass.map_or(factor, |log| graph::call(m, BuiltinId::Add, &[log, factor]));
+            mixture_components(m, base, Some(sum), batch, logs, bases)?;
+        }
+        _ => {
+            let Some(Type::Measure {
+                domain,
+                mass: flatppl_core::Mass::Normalized,
+            }) = crate::density::known_type(m, law)
+            else {
+                return Err(refuse(
+                    law,
+                    m,
+                    "superpose sampling requires probability components with constant weights",
+                ));
+            };
+            if batch && !matches!(*domain, Type::Scalar(_)) {
+                return Err(refuse(
+                    law,
+                    m,
+                    "iid mixture sampling requires scalar components",
+                ));
+            }
+            logs.push(log_mass.unwrap_or_else(|| m.alloc(Node::Lit(Scalar::Real(0.)))));
+            bases.push(law);
+        }
+    }
+    Ok(())
+}
+
 fn lower_normalized_superpose_sample(
     m: &mut Module,
     measure: NodeId,
     rng: NodeId,
+    batch: Option<(NodeId, &[usize])>,
 ) -> Option<Result<(NodeId, NodeId), RefuseError>> {
-    let [inner] = *graph::expect_call(m, measure, BuiltinId::Normalize)?
-        .args
-        .clone()
-    else {
+    let [inner] = *graph::expect_call(m, measure, BuiltinId::Normalize)?.args else {
         return None;
     };
-    let inner = resolve_ref(m, inner).0;
-    graph::expect_call(m, inner, BuiltinId::Superpose)?;
-    if let Err(err) = crate::density::check_normalization(m, measure, inner) {
+    let mut sum = crate::density::resolve_ref_chain(m, inner).0;
+    for _ in 0..=m.node_count() {
+        if !matches!(
+            builtin_op(m, sum),
+            Some(BuiltinId::Weighted | BuiltinId::Logweighted)
+        ) {
+            break;
+        }
+        let Node::Call(call) = m.node(sum) else {
+            return None;
+        };
+        sum = crate::density::resolve_ref_chain(m, *call.args.get(1)?).0;
+    }
+    graph::expect_call(m, sum, BuiltinId::Superpose)?;
+    let mut logs = Vec::new();
+    let mut bases = Vec::new();
+    if let Err(err) = crate::density::check_normalization(m, measure, inner)
+        .and_then(|_| mixture_components(m, inner, None, batch.is_some(), &mut logs, &mut bases))
+    {
         return Some(Err(err));
     }
-    let mut components = Vec::new();
-    crate::density::collect_superposition_components(m, inner, &mut components);
-    let mut weights = Vec::with_capacity(components.len());
-    let mut bases = Vec::with_capacity(components.len());
-    for component in components {
-        let mut base = component;
-        let mut weight = None;
-        for _ in 0..=m.node_count() {
-            let resolved = resolve_ref(m, base).0;
-            let Some(c) = graph::expect_call(m, resolved, BuiltinId::Weighted) else {
-                break;
-            };
-            let [factor, inner] = *c.args else { break };
-            if crate::density::weight_is_variate_dependent(m, factor) {
-                break;
-            }
-            weight = Some(match weight {
-                None => factor,
-                Some(previous) => graph::call(m, BuiltinId::Mul, &[previous, factor]),
-            });
-            base = inner;
-        }
-        let probability = matches!(
-            crate::density::known_type(m, resolve_ref(m, base).0),
-            Some(Type::Measure {
-                mass: flatppl_core::Mass::Normalized,
-                ..
-            })
-        );
-        if !probability {
-            return Some(Err(refuse(
-                measure,
-                m,
-                "superpose sampling requires probability components with constant weights",
-            )));
-        }
-        weights.push(weight.unwrap_or_else(|| m.alloc(Node::Lit(Scalar::Real(1.0)))));
-        bases.push(base);
-    }
-    let probabilities = if let Some(logs) = crate::density::stable_component_logs(m, &weights) {
-        graph::call(m, BuiltinId::Softmax, &[logs])
-    } else {
-        let weights = graph::call(m, BuiltinId::Vector, &weights);
-        let total = graph::call(m, BuiltinId::Sum, &[weights]);
-        crate::density::tilt::elementwise(m, BuiltinId::Divide, &[weights, total])
-    };
-    let p = m.intern("p");
-    let input = build_record(m, &[(p, probabilities)]);
-    let categorical = m.intern("Categorical0");
-    let categorical = m.alloc(Node::Const(categorical));
-    let mut serial = 0;
-    let name = loop {
-        let name = m.intern(&format!("__component_{serial}"));
-        if m.binding_by_name(name).is_none() {
-            break name;
-        }
-        serial += 1;
-    };
-    let (index, mut cur) = build_sample_term(m, categorical, input, rng, Some(name));
+    let logs = graph::call(m, BuiltinId::Vector, &logs);
+    let probabilities = graph::call(m, BuiltinId::Softmax, &[logs]);
+    let (index, mut cur) =
+        mixture::sample_index(m, probabilities, batch.map(|(_, dims)| dims), rng);
     let mut values = Vec::with_capacity(bases.len());
     for base in bases {
-        let (value, next) = match lower_closed_measure_sample(m, base, cur) {
+        let sample = match batch {
+            None => lower_closed_measure_sample(m, base, cur),
+            Some((iid, _)) => lower_iid_sample(m, base, iid, cur, None),
+        };
+        let (value, next) = match sample {
             Ok(sample) => sample,
             Err(err) => return Some(Err(err)),
         };
@@ -740,8 +750,13 @@ fn lower_normalized_superpose_sample(
     let mut selected = values.pop().expect("a superpose has components");
     for (i, value) in values.into_iter().enumerate().rev() {
         let i = m.alloc(Node::Lit(Scalar::Int(i as i64)));
-        let chosen = graph::call(m, BuiltinId::Equal, &[index, i]);
-        selected = graph::call(m, BuiltinId::Ifelse, &[chosen, value, selected]);
+        let apply = if batch.is_some() {
+            crate::density::tilt::elementwise
+        } else {
+            graph::call
+        };
+        let chosen = apply(m, BuiltinId::Equal, &[index, i]);
+        selected = apply(m, BuiltinId::Ifelse, &[chosen, value, selected]);
     }
     Some(Ok((selected, cur)))
 }
@@ -806,6 +821,7 @@ fn lower_pushfwd_sample(
     m: &mut Module,
     pushfwd_node: NodeId,
     rng: NodeId,
+    batch: Option<(NodeId, usize)>,
 ) -> Result<(NodeId, NodeId), RefuseError> {
     let (map, base) = {
         let c = graph::expect_call(m, pushfwd_node, BuiltinId::Pushfwd)
@@ -824,8 +840,41 @@ fn lower_pushfwd_sample(
         .and_then(|c| c.args.first().copied())
         .unwrap_or(map);
     let parameter = crate::extras::bind_extras(m, pushfwd_node, map, 2, 1)?;
+    if let Some((iid, rank)) = batch {
+        let base = crate::density::resolve_ref_chain(m, base).0;
+        let Some(Type::Measure { domain, .. }) = crate::density::known_type(m, base) else {
+            return Err(refuse(base, m, "iid pushfwd needs a known base domain"));
+        };
+        if !matches!(domain.as_ref(), Type::Scalar(_)) {
+            return Err(refuse(base, m, "iid pushfwd needs a scalar base"));
+        }
+        let (values, next) = lower_iid_sample(m, base, iid, rng, None)?;
+        let (name, reference, point) = crate::density::broadcast::placeholder(m, *domain);
+        let body = sample_map_body(m, pushfwd_node, map, point, &parameter)?;
+        let mapped = crate::density::broadcast::map_body(
+            m,
+            body,
+            vec![(name, reference)],
+            vec![values],
+            rank,
+        );
+        return Ok((mapped, next));
+    }
     let (value, rng_out) = lower_closed_measure_sample(m, base, rng)?;
-    let applied = build_callback_call(m, map, value, &parameter)?;
+    Ok((
+        sample_map_body(m, pushfwd_node, map, value, &parameter)?,
+        rng_out,
+    ))
+}
+
+fn sample_map_body(
+    m: &mut Module,
+    pushfwd_node: NodeId,
+    map: NodeId,
+    value: NodeId,
+    parameter: &[NodeId],
+) -> Result<NodeId, RefuseError> {
+    let applied = build_callback_call(m, map, value, parameter)?;
     if matches!(
         m.node(crate::density::resolve_ref_chain(m, map).0),
         Node::Const(_)
@@ -837,7 +886,7 @@ fn lower_pushfwd_sample(
                 "pushfwd's bare built-in map cannot consume a whole record variate",
             ));
         }
-        return Ok((applied, rng_out));
+        return Ok(applied);
     }
     let reduced = crate::kernel::reduce_kernel_application(m, applied).ok_or_else(|| {
         refuse(
@@ -846,7 +895,7 @@ fn lower_pushfwd_sample(
             "pushfwd's map does not reduce at the sampled variate and its additional arguments",
         )
     })?;
-    Ok((reduced, rng_out))
+    Ok(reduced)
 }
 
 /// Sample `measure`, threading `rng`; returns `(value_node, advanced_rng_node)`.
@@ -1025,6 +1074,29 @@ fn refuse_deferred_combinator(m: &Module, id: NodeId) -> RefuseError {
     )
 }
 
+/// Sample retained parents before the conditional leaf, including when
+/// the application is itself a field of an enclosing joint law.
+fn sample_applied_body(
+    m: &mut Module,
+    body: NodeId,
+    rng: NodeId,
+    sample_name: Option<Symbol>,
+) -> Result<(NodeId, NodeId), RefuseError> {
+    if split_kernel_constructor(m, body).is_some() && !transitive_draw_bindings(m, body).is_empty()
+    {
+        let draw = graph::call(m, BuiltinId::Draw, &[body]);
+        let value = crate::kernel::named_draw(m, draw);
+        let law = graph::call(m, BuiltinId::Lawof, &[value]);
+        return lower_closed_measure_sample(m, law, rng);
+    }
+    if sample_name.is_some() {
+        let draw = graph::call(m, BuiltinId::Draw, &[body]);
+        lower_draw(m, draw, rng, sample_name)
+    } else {
+        lower_closed_measure_sample(m, body, rng)
+    }
+}
+
 /// `draw(kernel(kwargs))` → `builtin_sample` leaf.
 ///
 /// **`draw(<op>(...))` is the common surface shape for an intractable/deferred
@@ -1057,8 +1129,7 @@ fn lower_draw(
     };
     let (inner_resolved, _) = resolve_ref(m, inner_measure);
     if let Some(body) = crate::kernel::reduce_kernel_application(m, inner_resolved) {
-        let draw = graph::call(m, BuiltinId::Draw, &[body]);
-        return lower_draw(m, draw, rng, sample_name);
+        return sample_applied_body(m, body, rng, sample_name);
     }
     if let Some(law) = crate::density::exponential_tilt::recognize(m, inner_resolved) {
         return sample_exponential_tilt(m, law, rng, sample_name);
@@ -1273,6 +1344,15 @@ fn lower_iid_sample(
 ) -> Result<(NodeId, NodeId), RefuseError> {
     let (kernel, _) = resolve_ref(m, kernel);
     if let Some(body) = crate::kernel::reduce_kernel_application(m, kernel) {
+        // A retained parent is private to each application. If a
+        // conjugate row supplies its marginal, draw the product of those
+        // marginals rather than sharing a single parent across lanes.
+        if !transitive_draw_bindings(m, body).is_empty()
+            && let Some(marginal) = crate::marginal::conjugate_marginal_measure(m, body, &[])
+            && let crate::marginal::MarginalForm::Measure(law) = marginal?
+        {
+            return lower_iid_sample(m, law, iid_node, rng, sample_name);
+        }
         return lower_iid_sample(m, body, iid_node, rng, sample_name);
     }
     if matches!(
@@ -1327,6 +1407,9 @@ fn lower_iid_sample(
             "iid sample size is not a statically-resolved shape (dynamic or unresolved domain)",
         )
     })?;
+    if builtin_op(m, kernel) == Some(BuiltinId::Pushfwd) {
+        return lower_pushfwd_sample(m, kernel, rng, Some((iid_node, shape.len())));
+    }
     if let Some((base, inner)) = split_iid(m, kernel) {
         // Draw one contiguous batch. Partition only the draw axis so each
         // vector or matrix event stays intact at every nested iid level.
@@ -1386,15 +1469,9 @@ fn lower_iid_sample(
         ));
     }
     if builtin_op(m, kernel) == Some(BuiltinId::Normalize) {
-        if let Some((base, negative)) = restricted::symmetric_half(m, kernel) {
-            let (point, next) = lower_iid_sample(m, base, iid_node, rng, sample_name)?;
-            let value = crate::density::tilt::elementwise(m, BuiltinId::Abs, &[point]);
-            let value = if negative {
-                graph::call(m, BuiltinId::Neg, &[value])
-            } else {
-                value
-            };
-            return Ok((value, next));
+        if let Some(half) = restricted::symmetric_half(m, kernel) {
+            let (point, next) = lower_iid_sample(m, half.base, iid_node, rng, sample_name)?;
+            return Ok((half.fold(m, point, true), next));
         }
         if let Some((tag, params)) = restricted::parameters(m, kernel) {
             let ctor = m.alloc(Node::Const(tag));
@@ -1407,6 +1484,11 @@ fn lower_iid_sample(
                 rng,
                 sample_name,
             ));
+        }
+        if let Some(sample) =
+            lower_normalized_superpose_sample(m, kernel, rng, Some((iid_node, &shape)))
+        {
+            return sample;
         }
         let (base, valid) = normalized_sample_base(m, kernel)?;
         let (value, next) = lower_iid_sample(m, base, iid_node, rng, sample_name)?;

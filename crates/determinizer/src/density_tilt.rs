@@ -167,6 +167,14 @@ fn finite_mass_positive(m: &mut Module, node: NodeId) -> Option<bool> {
             Some(positive)
         }
         (op @ (BuiltinId::Weighted | BuiltinId::Logweighted), &[weight, base]) => {
+            if op == BuiltinId::Weighted
+                && let Some(sign) = crate::canon::fixed_sign(m, weight)
+            {
+                if sign.is_lt() {
+                    return None;
+                }
+                return Some(finite_mass_positive(m, base)? && sign.is_gt());
+            }
             let w = static_real(m, weight)?;
             let positive = if op == BuiltinId::Logweighted {
                 if w == f64::INFINITY {
@@ -271,9 +279,12 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
             }
             // The scale can depend on a caller or an earlier draw. Check its
             // actual value at use, including the result of a composed map.
-            if purpose != Use::Mass || !crate::canon::positive_tiny(m, scale) {
+            if purpose != Use::Mass || !crate::canon::nonzero_tiny(m, scale) {
                 match parameter(m, scale) {
-                    Some(x) if x == 0.0 || !x.is_finite() => return false,
+                    Some(x) if !x.is_finite() => return false,
+                    Some(0.) if purpose == Use::Mass => guards.push(Check::Scale(scale)),
+                    Some(0.) => return false,
+
                     None => guards.push(Check::Scale(scale)),
                     _ => {}
                 }
@@ -332,10 +343,9 @@ fn continuous(m: &mut Module, node: NodeId, purpose: Use, guards: &mut Vec<Check
         }
         // For mass alone a positive width need not fit in a machine scalar.
         if purpose == Use::Mass
-            && parameter(m, lo) == Some(0.)
-            && crate::canon::positive_tiny(m, hi)
+            && let Some(order) = crate::canon::fixed_cmp(m, lo, hi)
         {
-            return true;
+            return order.is_lt();
         }
         // Computed bounds are subject to Uniform's ordinary domain contract.
         return match (parameter(m, lo), parameter(m, hi)) {
@@ -427,6 +437,16 @@ pub(crate) fn ordered_restriction(m: &mut Module, node: NodeId, purpose: Use) ->
     {
         return None;
     }
+    if purpose == Use::Mass {
+        let scales = affine_scales(m, kernel);
+        for guard in &mut checks {
+            if let Check::Scale(scale) = *guard
+                && scales.contains(&scale)
+            {
+                *guard = Check::Finite(scale);
+            }
+        }
+    }
     Some(SetLaw::OrderedIid {
         source: base,
         kernel: resolve_ref_chain(m, kernel).0,
@@ -436,11 +456,49 @@ pub(crate) fn ordered_restriction(m: &mut Module, node: NodeId, purpose: Use) ->
     })
 }
 
+// An outer affine collapse forces every coordinate to coincide, even
+// through a bijection. A collapse in one summand has no such implication.
+fn affine_scales(m: &Module, mut law: NodeId) -> Vec<NodeId> {
+    let mut scales = Vec::new();
+    while let Node::Call(c) = m.node(resolve_ref_chain(m, law).0) {
+        match (c.head.builtin(), c.args.as_ref()) {
+            (Some(BuiltinId::Locscale), &[base, _, scale]) => {
+                scales.push(scale);
+                law = base;
+            }
+            (Some(BuiltinId::Pushfwd), &[_, base]) => law = base,
+            _ => break,
+        }
+    }
+    scales
+}
+
 pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId, purpose: Use) -> Option<NodeId> {
-    let SetLaw::OrderedIid { n, valid, .. } = ordered_restriction(m, node, purpose)? else {
+    let SetLaw::OrderedIid {
+        kernel, n, valid, ..
+    } = ordered_restriction(m, node, purpose)?
+    else {
         return None;
     };
-    let correction = log_factorial(m, n);
+    let mut correction = log_factorial(m, n);
+    // A collapsed affine law is still a probability law. Two or more
+    // independent copies coincide and have no mass in the strict order.
+    for scale in affine_scales(m, kernel) {
+        if purpose != Use::Mass || n <= 1 {
+            break;
+        }
+        if crate::canon::nonzero_tiny(m, scale) || parameter(m, scale).is_some_and(|x| x != 0.0) {
+            continue;
+        }
+        let collapsed = graph::call(m, BuiltinId::Iszero, &[scale]);
+        let inf = m.intern("inf");
+        let zero_mass = m.alloc(Node::Const(inf));
+        correction = if parameter(m, scale) == Some(0.0) {
+            zero_mass
+        } else {
+            graph::call(m, BuiltinId::Ifelse, &[collapsed, zero_mass, correction])
+        };
+    }
     Some(match valid {
         Some(valid) => exponential_tilt::guard(m, correction, valid),
         None => correction,

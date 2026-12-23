@@ -2206,6 +2206,37 @@ fn uniform_bounds(e: &Emitter, support: NodeId) -> Option<(f64, f64)> {
     }
 }
 
+fn dynamic_interval(
+    e: &mut Emitter,
+    support: NodeId,
+    op: &str,
+) -> Result<(Value, Value), EmitError> {
+    let refuse = || {
+        EmitError::at(
+            support,
+            format!("Uniform {op} needs a measurable interval/box support"),
+        )
+    };
+    if !matches!(
+        e.valueset_of(support),
+        None | Some(ValueSet::Anything | ValueSet::Unknown | ValueSet::Deferred)
+    ) {
+        return Err(refuse());
+    }
+    let Node::Call(c) = e.node(e.resolve_ref_one(support)) else {
+        return Err(refuse());
+    };
+    if !matches!(c.head, CallHead::Builtin(s) if e.resolve(s) == "interval") || c.args.len() != 2 {
+        return Err(refuse());
+    }
+    let (lo, hi) = (c.args[0], c.args[1]);
+    let lo = e.lower_node(lo)?;
+    let hi = e.lower_node(hi)?;
+    let lo = e.convert(&lo, ElemKind::Real);
+    let hi = e.convert(&hi, ElemKind::Real);
+    Ok((lo, hi))
+}
+
 /// §08 Uniform, verbatim: `log f = -log(lambda(S))` inside `S`, `S` the
 /// `support` parameter, and §08's shared rule "outside the support the density
 /// is zero" — so `-inf` off `S`. `support`'s raw kernel-input [`NodeId`] — not
@@ -2225,34 +2256,10 @@ fn uniform_bounds(e: &Emitter, support: NodeId) -> Option<(f64, f64)> {
 /// the bare constant made the caller's `sum` count one term instead of `n`.
 fn uniform_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let support = unbatch_field_id(e, p, "support")?;
-    let refuse = || {
-        EmitError::at(
-            support,
-            "Uniform logpdf needs a measurable interval/box support",
-        )
-    };
     let (lo_c, hi_c, dens) = if let Some((lo, hi)) = uniform_bounds(e, support) {
         (e.scalar(lo), e.scalar(hi), e.scalar(-(hi - lo).ln()))
     } else {
-        if !matches!(
-            e.valueset_of(support),
-            None | Some(ValueSet::Anything | ValueSet::Unknown | ValueSet::Deferred)
-        ) {
-            return Err(refuse());
-        }
-        let Node::Call(c) = e.node(e.resolve_ref_one(support)) else {
-            return Err(refuse());
-        };
-        if !matches!(c.head, CallHead::Builtin(s) if e.resolve(s) == "interval")
-            || c.args.len() != 2
-        {
-            return Err(refuse());
-        }
-        let (lo, hi) = (c.args[0], c.args[1]);
-        let lo = e.lower_node(lo)?;
-        let hi = e.lower_node(hi)?;
-        let lo = e.convert(&lo, ElemKind::Real);
-        let hi = e.convert(&hi, ElemKind::Real);
+        let (lo, hi) = dynamic_interval(e, support, "logpdf")?;
         let width = e.sub(&hi, &lo);
         let log_width = e.log(&width);
         let density = e.neg(&log_width);
@@ -2281,17 +2288,20 @@ fn uniform_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitE
 /// directly rather than through [`unbatch_field_id`].
 fn uniform_sample(e: &mut Emitter, p: &Params) -> Result<Value, EmitError> {
     let support = p.field_id(e, "support")?;
-    let (lo, hi) = uniform_bounds(e, support).ok_or_else(|| {
-        EmitError::at(
-            support,
-            "Uniform sample needs a measurable interval/box support",
-        )
-    })?;
-
     let u = e.rng("UNIFORM", &MlirTy::Scalar);
-
-    let a = e.scalar(lo);
-    let width = e.scalar(hi - lo);
+    let (a, width) = if let Some((lo, hi)) = uniform_bounds(e, support) {
+        (e.scalar(lo), e.scalar(hi - lo))
+    } else {
+        let (lo, hi) = dynamic_interval(e, support, "sample")?;
+        let width = e.sub(&hi, &lo);
+        let zero = e.scalar(0.0);
+        let inf = e.inf_like(&width);
+        let positive = e.compare("GT", &width, &zero);
+        let finite = e.compare("LT", &width, &inf);
+        let valid = e.and(&positive, &finite);
+        e.record_parameter_validity(&valid);
+        (lo, width)
+    };
     let width_u = e.mul(&width, &u);
     Ok(e.add(&a, &width_u))
 }

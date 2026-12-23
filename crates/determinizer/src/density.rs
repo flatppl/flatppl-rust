@@ -2167,7 +2167,7 @@ fn vector_of_draws(m: &Module, node: NodeId) -> bool {
             && call
                 .args
                 .iter()
-                .all(|id| draw_argument(m, crate::kernel::declared_body(m, *id)).is_some())
+                .all(|id| resolve_component_draw(m, *id).is_some())
     })
 }
 
@@ -2182,7 +2182,7 @@ fn lower_vector_of_draws(
     if values.is_empty()
         || values
             .iter()
-            .any(|id| draw_argument(m, crate::kernel::declared_body(m, *id)).is_none())
+            .any(|id| resolve_component_draw(m, *id).is_none())
     {
         return Err(refuse(
             node,
@@ -2571,6 +2571,29 @@ fn carry_types(m: &mut Module, old: NodeId, new: NodeId, subs: &[(Symbol, NodeId
     }
 }
 
+/// A field can reveal the draw needed by another field. Recover the input
+/// using exactly the inverse the field score will use.
+fn carried_draw(
+    m: &mut Module,
+    value: NodeId,
+    pinned: NodeId,
+    law: NodeId,
+    transform: Option<NodeId>,
+    site: NodeId,
+) -> Option<(Symbol, NodeId)> {
+    let (name, _) = sole_named_ancestor(&measure_stochastic_ancestors(m, value, &[]))?;
+    let point = if let Some(call) = transform {
+        let map = build_forward_map(m, call, site);
+        let (domain, support) = image_input(m, law);
+        let carrier = image_carrier(m, law, &support).ok()?;
+        let bij = crate::invert::derive_bijection(m, map, &domain, &support, carrier).ok()??;
+        apply_change_of_variables(m, map, bij.f_inv, pinned, &[], "f_inv").ok()?
+    } else {
+        pinned
+    };
+    Some((name, point))
+}
+
 /// Match `record(%field nameᵢ valueᵢ ...)` and pair each component with the
 /// matching field of `v`. Returns one `Component` per field.
 fn match_independent_record(
@@ -2578,7 +2601,7 @@ fn match_independent_record(
     record_node: NodeId,
     v: NodeId,
 ) -> Result<Vec<Component>, RefuseError> {
-    let rec = graph::expect_call(m, record_node, BuiltinId::Record)
+    let mut rec = graph::expect_call(m, record_node, BuiltinId::Record)
         .cloned()
         .ok_or_else(|| refuse(record_node, m, "expected record"))?;
     if !rec.args.is_empty() {
@@ -2591,9 +2614,58 @@ fn match_independent_record(
 
     let v = materialize_record_value(m, v);
     let vrec = graph::expect_call(m, v, BuiltinId::Record)
+        .cloned()
         .ok_or_else(|| refuse(v, m, "value must be a record"))?;
     if !vrec.args.is_empty() {
         return Err(refuse(v, m, "value record with positional args"));
+    }
+
+    // A point carrying an otherwise hidden parent observes that parent
+    // through its location. If another field already observes it, retain
+    // the conditional point so its reference is checked before substitution.
+    let observed: Vec<_> = rec
+        .named
+        .iter()
+        .filter_map(|f| resolve_component_draw(m, f.value).map(|(_, _, _, site)| site))
+        .collect();
+    for field in &mut rec.named {
+        if let Some(law) = draw_argument(m, crate::kernel::declared_body(m, field.value))
+            && let Some(atom) = applied_point(m, law)
+            && measure_reaches_draw(m, atom, &[])
+            && let Some((_, _, _, parent)) = resolve_component_draw(m, atom)
+            && !observed.contains(&parent)
+        {
+            field.value = atom;
+        }
+    }
+
+    // Prefer a directly observed draw to a transformed coordinate,
+    // independently of the order in which the fields are written.
+    let mut carried = Vec::new();
+    let mut preimages = Vec::new();
+    for field in &rec.named {
+        let Some((law, _, map, site)) = resolve_component_draw(m, field.value) else {
+            continue;
+        };
+        let Some(pin) = lookup_field(m, &vrec.named, field.name) else {
+            continue;
+        };
+        if let Some((name, point)) = carried_draw(m, field.value, pin, law, map, site) {
+            if map.is_none() {
+                if !carried.iter().any(|&(_, seen, _, _)| seen == site) {
+                    carried.push((field.name, site, name, point));
+                }
+            } else {
+                preimages.push((field.name, site, name, point));
+            }
+        }
+    }
+    let mut pins = Vec::new();
+    for entry @ (_, site, name, point) in preimages {
+        if !carried.iter().any(|&(_, seen, _, _)| seen == site) {
+            carried.push(entry);
+            pins.push((name, point));
+        }
     }
 
     let mut components = Vec::with_capacity(rec.named.len());
@@ -2608,36 +2680,53 @@ fn match_independent_record(
         let pinned = lookup_field(m, &vrec.named, field.name)
             .ok_or_else(|| refuse(v, m, "missing field in value record"))?;
 
-        let (measure, draw_binding, transform, draw_site) =
-            match resolve_component_draw(m, field.value) {
-                Some(resolved) => resolved,
-                // A field whose expression reaches TWO OR MORE draws is refused with
-                // its own reason: the rank check below counts DISTINCT draws, which
-                // equals rank J_Φ only while every field is a map of a single draw
-                // (Φ block-diagonal). A multi-draw field breaks that — `a = y1 + y2`
-                // and `b = y1 + y2` reach two distinct draws each, pass any pairwise
-                // distinctness test, and still have rank 1 — so admitting one would
-                // need a real rank computation on J_Φ, not a draw count. Nothing here
-                // says the map is non-invertible: §06 case 2 requires density support
-                // for the non-injective structural projections, so invertibility is
-                // not the criterion.
-                None if field_draw_sites(m, field.value).len() > 1 => {
-                    return Err(refuse(
-                        field.value,
-                        m,
-                        "record field reaches more than one draw: the distinct-draw count equals \
+        let mut value = field.value;
+        let sites = field_draw_sites(m, value);
+        let known: Vec<_> = carried
+            .iter()
+            .filter(|&&(source, site, _, _)| {
+                source != field.name
+                    && sites.contains(&site)
+                    && m.type_of(site).and_then(reference_measure) == Some(Reference::Counting)
+            })
+            .map(|&(_, _, name, point)| (name, point))
+            .collect();
+        if !known.is_empty() {
+            value = substitute_siblings(m, value, &known);
+            if field_draw_sites(m, value).is_empty() {
+                let point = graph::call(m, BuiltinId::Dirac, &[value]);
+                value = graph::call(m, BuiltinId::Draw, &[point]);
+            }
+        }
+        let (measure, draw_binding, transform, draw_site) = match resolve_component_draw(m, value) {
+            Some(resolved) => resolved,
+            // A field whose expression reaches TWO OR MORE draws is refused with
+            // its own reason: the rank check below counts DISTINCT draws, which
+            // equals rank J_Φ only while every field is a map of a single draw
+            // (Φ block-diagonal). A multi-draw field breaks that — `a = y1 + y2`
+            // and `b = y1 + y2` reach two distinct draws each, pass any pairwise
+            // distinctness test, and still have rank 1 — so admitting one would
+            // need a real rank computation on J_Φ, not a draw count. Nothing here
+            // says the map is non-invertible: §06 case 2 requires density support
+            // for the non-injective structural projections, so invertibility is
+            // not the criterion.
+            None if field_draw_sites(m, field.value).len() > 1 => {
+                return Err(refuse(
+                    field.value,
+                    m,
+                    "record field reaches more than one draw: the distinct-draw count equals \
                          the joint map's rank only when each field maps one draw, and there is no \
                          rank test here",
-                    ));
-                }
-                None => {
-                    return Err(refuse(
-                        field.value,
-                        m,
-                        "field is not a draw, a reference to a draw, or a bijection of a draw",
-                    ));
-                }
-            };
+                ));
+            }
+            None => {
+                return Err(refuse(
+                    field.value,
+                    m,
+                    "field is not a draw, a reference to a draw, or a bijection of a draw",
+                ));
+            }
+        };
         components.push(Component {
             name: field.name,
             measure,
@@ -2648,25 +2737,44 @@ fn match_independent_record(
         });
     }
 
-    // A carried countable draw and a function of that draw have a joint
-    // mass. Once the draw is given, the other field contributes equality.
     let sites: Vec<_> = components.iter().map(|c| c.draw_site).collect();
-    for i in 0..components.len() {
-        let c = &components[i];
-        if let Some(transform) = c.transform
-            && m.type_of(c.draw_site).and_then(reference_measure) == Some(Reference::Counting)
-            && let Some(source) = components.iter().find(|s| {
-                s.draw_site == c.draw_site && s.transform.is_none() && s.draw_binding.is_some()
-            })
-        {
-            let name = m.binding(source.draw_binding.unwrap()).name;
-            let atom = substitute_siblings(m, transform, &[(name, source.pinned)]);
-            let point = graph::call(m, BuiltinId::Dirac, &[atom]);
-            components[i].measure = point;
-            components[i].transform = None;
-            components[i].draw_site = graph::call(m, BuiltinId::Draw, &[point]);
-        } else {
-            components[i].measure = substitute_point_parent(m, c.measure, &sites);
+    for c in &mut components {
+        c.measure = substitute_point_parent(m, c.measure, &sites);
+    }
+
+    // Check the conditional reference before pinning sibling values. A
+    // scalar Dirac can move through a continuum even though its own draw
+    // site is distinct. Only draws actually used by the point are inputs.
+    for c in &components {
+        if let Some(atom) = applied_point(m, c.measure) {
+            let inputs: Vec<_> = measure_stochastic_ancestors(m, atom, &[])
+                .into_iter()
+                .filter(|a| {
+                    sites.contains(&a.draw)
+                        && !superposition_reference(m, a.prior, &mut Vec::new())
+                            .is_some_and(|r| r.is_atomic())
+                })
+                .filter_map(|a| {
+                    a.name.map(|name| Ref {
+                        ns: RefNs::SelfMod,
+                        name,
+                    })
+                })
+                .collect();
+            if !inputs.is_empty() {
+                let point = graph::call(m, BuiltinId::Dirac, &[atom]);
+                if let Some(error) = kernel_location_error(m, point, &inputs) {
+                    return Err(refuse(record_node, m, error));
+                }
+            }
+        }
+    }
+
+    // Directly observed fields are pinned by the usual record lowering.
+    // For a transformed field also pin its source at the inverse image.
+    if !pins.is_empty() {
+        for c in &mut components {
+            c.measure = substitute_siblings(m, c.measure, &pins);
         }
     }
 
@@ -2798,6 +2906,9 @@ fn collect_draw_sites(
             ns: RefNs::SelfMod,
             name,
         }) => {
+            if m.is_conditioned_input(*name) {
+                return;
+            }
             let Some(bid) = m.binding_by_name(*name) else {
                 return;
             };
@@ -2842,6 +2953,16 @@ fn build_forward_map(m: &mut Module, call: NodeId, draw_site: NodeId) -> NodeId 
     let ph = m.intern("_x_");
     let mut path = Vec::new();
     let body = abstract_over_draw(m, call, draw_site, ph, &mut path);
+    let body = if let Some(add) = graph::expect_call(m, body, BuiltinId::Add)
+        && let [x, y] = *add.args
+        && m.structural_eq(x, y)
+        && matches!(m.node(x), Node::Ref(r) if r.name == ph)
+    {
+        let two = m.alloc(Node::Lit(Scalar::Int(2)));
+        graph::call(m, BuiltinId::Mul, &[two, x])
+    } else {
+        body
+    };
     crate::invert::wrap_functionof(m, x, ph, body)
 }
 
@@ -2870,6 +2991,9 @@ fn abstract_over_draw(
             ns: RefNs::SelfMod,
             name,
         }) => {
+            if m.is_conditioned_input(name) {
+                return node;
+            }
             let Some(bid) = m.binding_by_name(name) else {
                 return node;
             };
@@ -2955,6 +3079,11 @@ fn lower_value_law(
     v: NodeId,
     origin: VariateOrigin,
 ) -> Option<Result<NodeId, RefuseError>> {
+    let value = if draw_argument(m, crate::kernel::declared_body(m, value)).is_none() {
+        substitute_point_parent(m, value, &[])
+    } else {
+        value
+    };
     let (measure, binding, transform, draw_site) = resolve_component_draw(m, value)?;
     let measure = substitute_point_parent(m, measure, &[]);
     if measure_reaches_draw(m, measure, &[]) {
@@ -3011,8 +3140,8 @@ fn lower_value_law(
              lawof reifies the TOTAL law), and no conjugate row covers this kchain marginal",
         )));
     }
-    let law = match transform {
-        None => measure,
+    let scored = match transform {
+        None => lower_measure_density(m, measure, v),
         Some(call) => {
             // Deliberately NOT gated on the transform's inferred type. A `%deferred`
             // result type does not mean the op is unreadable as a map: `%deferred`
@@ -3030,10 +3159,22 @@ fn lower_value_law(
             // is a map at all — but a merely imprecise message on an unimplemented op
             // is a far better trade than losing a correct lowering.
             let fwd = build_forward_map(m, call, draw_site);
-            graph::call(m, BuiltinId::Pushfwd, &[fwd, measure])
+            // A value law can integrate the fibres of a non-injective
+            // map directly. Explicit pushfwd retains its bijection contract.
+            if let Some(score) = conditioned_scale(m, call, draw_site, measure, v) {
+                score
+            } else if matches!(
+                m.valueset_of(resolve_ref_chain(m, measure).0),
+                Some(ValueSet::Reals)
+            ) && let Some(score) = folded_scalar_image(m, fwd, measure, v)
+            {
+                score
+            } else {
+                let law = graph::call(m, BuiltinId::Pushfwd, &[fwd, measure]);
+                lower_measure_density(m, law, v)
+            }
         }
     };
-    let scored = lower_measure_density(m, law, v);
     if scored.is_ok()
         && origin == VariateOrigin::Point
         && let Some(bid) = binding
@@ -3043,9 +3184,67 @@ fn lower_value_law(
     Some(scored)
 }
 
+// A boundary scale whose domain includes zero gives a common reference
+// with one atom at zero. At other scales the continuous part contributes
+// only away from that atom.
+fn conditioned_scale(
+    m: &mut Module,
+    call: NodeId,
+    draw: NodeId,
+    base: NodeId,
+    v: NodeId,
+) -> Option<Result<NodeId, RefuseError>> {
+    let [x, y] = *graph::expect_call(m, call, BuiltinId::Mul)?.args else {
+        return None;
+    };
+    let scale = if crate::kernel::declared_body(m, x) == draw {
+        y
+    } else if crate::kernel::declared_body(m, y) == draw {
+        x
+    } else {
+        return None;
+    };
+    let Node::Ref(r) = m.node(scale) else {
+        return None;
+    };
+    let base = resolve_ref_chain(m, base).0;
+    if !m.is_conditioned_input(r.name) || !is_atomless_scalar_leaf(m, base) {
+        return None;
+    }
+    match m
+        .valueset_of(scale)
+        .or_else(|| m.valueset_of(resolve_ref(m, scale).0))?
+    {
+        ValueSet::Integers | ValueSet::NonNegIntegers | ValueSet::Reals | ValueSet::NonNegReals => {
+        }
+        ValueSet::Interval(a, b) if *a <= 0. && 0. <= *b => {}
+        _ => return None,
+    }
+    Some((|| {
+        let zero = m.alloc(Node::Lit(Scalar::Real(0.)));
+        let one = m.alloc(Node::Lit(Scalar::Real(1.)));
+        let scale = graph::call(m, BuiltinId::Real, &[scale]);
+        let collapsed = graph::call(m, BuiltinId::Iszero, &[scale]);
+        let divisor = graph::call(m, BuiltinId::Ifelse, &[collapsed, one, scale]);
+        let preimage = graph::call(m, BuiltinId::Divide, &[v, divisor]);
+        let score =
+            lower_measure_density_in_reference(m, base, preimage, VariateOrigin::Other, &[0.])?;
+        let magnitude = graph::call(m, BuiltinId::Abs, &[divisor]);
+        let correction = graph::call(m, BuiltinId::Log, &[magnitude]);
+        let diffuse = graph::call(m, BuiltinId::Sub, &[score, correction]);
+        let hit = graph::call(m, BuiltinId::Iszero, &[v]);
+        let point = gate_density(m, hit, zero);
+        Ok(graph::call(
+            m,
+            BuiltinId::Ifelse,
+            &[collapsed, point, diffuse],
+        ))
+    })())
+}
+
 // If a product directly returns a random input in one field, that field
 // carries its draw. The other fields are conditional on that same draw.
-fn point_output(m: &mut Module, measure: NodeId) -> Option<NodeId> {
+pub(crate) fn point_output(m: &mut Module, measure: NodeId) -> Option<NodeId> {
     let measure = resolve_ref_chain(m, measure).0;
     let body = crate::kernel::reduce_kernel_application(m, measure).unwrap_or(measure);
     if let Some(atom) = point_mass_atom(m, body) {
@@ -3068,7 +3267,7 @@ fn point_output(m: &mut Module, measure: NodeId) -> Option<NodeId> {
     {
         if let Some(law) = draw_argument(m, crate::kernel::declared_body(m, *field))
             && let Some(atom) = point_mass_atom(m, law)
-            && draw_argument(m, crate::kernel::declared_body(m, atom)).is_some()
+            && resolve_component_draw(m, atom).is_some()
             && measure_reaches_draw(m, atom, &[])
         {
             *field = atom;
@@ -3081,14 +3280,17 @@ fn point_output(m: &mut Module, measure: NodeId) -> Option<NodeId> {
 /// A latent drawn from a conditional point is its location. Substitute
 /// that expression before asking which stochastic ancestor to integrate.
 fn substitute_point_parent(m: &mut Module, measure: NodeId, observed: &[NodeId]) -> NodeId {
-    if let Some((name, prior)) =
-        sole_named_ancestor(&measure_stochastic_ancestors(m, measure, observed))
-        && let Some(atom) = applied_point(m, prior)
-        && measure_reaches_draw(m, atom, &[])
-    {
-        return substitute_siblings(m, measure, &[(name, atom)]);
+    let mut replacements = Vec::new();
+    for ancestor in measure_stochastic_ancestors(m, measure, observed) {
+        if let Some(name) = ancestor.name
+            && !replacements.iter().any(|&(n, _)| n == name)
+            && let Some(atom) = applied_point(m, ancestor.prior)
+            && measure_reaches_draw(m, atom, &[])
+        {
+            replacements.push((name, atom));
+        }
     }
-    measure
+    substitute_siblings(m, measure, &replacements)
 }
 
 /// Does the measure expression at `node` reach a `draw` — i.e. is its law
@@ -3262,6 +3464,7 @@ fn lower_weighted(
         _ => match crate::canon::folded_weight(m, w_scored) {
             Some(crate::canon::FoldedWeight::Zero) => return Ok(zero_log_density(m, base_density)),
             Some(crate::canon::FoldedWeight::Log(log)) => Some(log),
+            None if w_scored == w_node => exponential_argument(m, w_scored),
             None => None,
         },
     };
@@ -5511,6 +5714,13 @@ fn kernel_location_error(m: &Module, id: NodeId, inputs: &[Ref]) -> Option<&'sta
             .and_then(|&a| kernel_location_error(m, a, inputs)),
         Some(BuiltinId::Dirac) => {
             let value = named_or_positional(m, call, "value")?;
+            if let Some(input) =
+                graph::expect_call(m, resolve_ref_chain(m, value).0, BuiltinId::Elementof)
+                && let [set] = *input.args
+                && graph::expect_call(m, resolve_ref_chain(m, set).0, BuiltinId::Vector).is_some()
+            {
+                return Some("elementof expects a set, got a vector");
+            }
             if spans_reals(m, value, inputs) {
                 Some("no density exists for a kernel with uncountably many point locations")
             } else if unresolved_location(m, value, inputs) {
@@ -5726,6 +5936,14 @@ fn superposition_reference(
                     .chain(call.named.iter().map(|a| (Some(a.name), a.value)));
                 let mut parts = Vec::new();
                 for (key, factor) in factors {
+                    // Reference conversion projects each positional factor
+                    // with one scalar index. A vector block in a flat cat
+                    // needs its own slice and overlap proof before conversion.
+                    if key.is_none()
+                        && matches!(known_type(m, factor), Some(Type::Measure { domain, .. }) if matches!(*domain, Type::Array { .. }))
+                    {
+                        return None;
+                    }
                     parts.push((key, factor_reference(m, factor, path)?));
                 }
                 Some(SuperpositionReference::Product(parts))
@@ -5791,6 +6009,9 @@ fn folded_real(m: &mut Module, id: NodeId) -> Option<f64> {
 }
 
 fn zero_mass(m: &mut Module, id: NodeId, check: MassCheck) -> bool {
+    if let Some(sign) = crate::canon::fixed_sign(m, id) {
+        return sign.is_eq();
+    }
     if let Some(value) = folded_real(m, id) {
         return value == 0.;
     }
@@ -5961,6 +6182,14 @@ fn check_weight(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
     let [weight, _] = *call.args else {
         return Ok(false);
     };
+    if op == BuiltinId::Weighted
+        && let Some(sign) = crate::canon::fixed_sign(m, weight)
+    {
+        if sign.is_lt() {
+            return Err(refuse(node, m, "a measure weight cannot be negative"));
+        }
+        return Ok(true);
+    }
     let Some(value) = folded_real(m, weight) else {
         return Ok(false);
     };
@@ -5979,7 +6208,7 @@ fn check_weight(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
 
 // A zero summand may be discarded only when all its weights and
 // normalizations are defined. Otherwise preserve the usual density checks.
-fn check_weights(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
+pub(crate) fn check_weights(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
     let mut valid = true;
     let mut pending = vec![law];
     let mut seen = std::collections::HashSet::new();
@@ -6209,6 +6438,12 @@ fn lower_normalize(
         return Ok(graph::call(m, BuiltinId::Add, &[density, correction]));
     }
 
+    if let Some((log_z, true)) = composite_log_mass(m, m_inner_resolved)? {
+        let density =
+            lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
+        return Ok(normalized_logdensity(m, density, log_z));
+    }
+
     // Closed-form Z for a truncated univariate measure: Z = CDF(hi) − CDF(lo),
     // via the builtin_touniform (CDF) transport (§06 "Density of composed
     // measures"). Extract the truncate/interval shape and its endpoints BEFORE any
@@ -6247,6 +6482,17 @@ fn lower_normalize(
             None
         }
     };
+
+    if let Some(cut) = graph::expect_call(m, m_inner_resolved, BuiltinId::Truncate)
+        && let [base, _] = *cut.args
+        && applied_point(m, base).is_some()
+        && let Some(mass) = closed_form_totalmass(m, m_inner_resolved)
+    {
+        let density =
+            lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
+        let log_z = log_nonnegative_mass(m, mass);
+        return Ok(normalized_logdensity(m, density, log_z));
+    }
 
     if let Some((base, lo, hi)) = truncate_shape
         && let Some(log_z) = integral::positive_count_log_mass(m, base, lo, hi)
@@ -6558,7 +6804,9 @@ fn scalar_weight_guard(m: &mut Module, inner: NodeId) -> Option<(NodeId, NodeId)
         Node::Lit(Scalar::Int(value)) => Some(*value as f64),
         _ => None,
     };
-    let valid = if let Some(value) = literal {
+    let valid = if !logarithmic && let Some(log) = exponential_argument(m, weight) {
+        graph::call(m, BuiltinId::Isfinite, &[log])
+    } else if let Some(value) = literal {
         m.alloc(Node::Lit(Scalar::Bool(
             value.is_finite() && (logarithmic || value > 0.0),
         )))
@@ -6698,6 +6946,143 @@ pub(crate) fn ksuperpose_expanded_weights(
         args,
         shape.len(),
     ))
+}
+
+fn exponential_argument(m: &Module, weight: NodeId) -> Option<NodeId> {
+    let c = graph::expect_call(m, resolve_ref(m, weight).0, BuiltinId::Exp)?;
+    let [x] = *c.args else { return None };
+    Some(x)
+}
+
+/// Return the log of a single scalar factor, before multiplying by the base mass.
+pub(crate) fn component_logmass(m: &mut Module, id: NodeId) -> Result<NodeId, RefuseError> {
+    let law = resolve_ref_chain(m, id).0;
+    check_weight(m, law)?;
+    let Node::Call(call) = m.node(law) else {
+        return Err(refuse(law, m, "expected a weighted measure"));
+    };
+    let [w, _] = *call.args else {
+        return Err(refuse(law, m, "expected a scalar weight"));
+    };
+    if weight_is_variate_dependent(m, w) {
+        return Err(refuse(
+            law,
+            m,
+            "a variate-dependent weight needs an integral",
+        ));
+    }
+    if call.head.builtin() == Some(BuiltinId::Logweighted) {
+        return Ok(w);
+    }
+    Ok(match crate::canon::folded_weight(m, w) {
+        Some(crate::canon::FoldedWeight::Zero) => {
+            m.alloc(Node::Lit(Scalar::Real(f64::NEG_INFINITY)))
+        }
+        Some(crate::canon::FoldedWeight::Log(log)) => log,
+        None => exponential_argument(m, w).unwrap_or_else(|| log_nonnegative_mass(m, w)),
+    })
+}
+
+/// The flag selects log-space normalization only when a weight needs it.
+/// Ordinary mixtures keep their simpler linear normalizer.
+fn composite_log_mass(m: &mut Module, law: NodeId) -> Result<Option<(NodeId, bool)>, RefuseError> {
+    let node = resolve_ref_chain(m, law).0;
+    let Node::Call(c) = m.node(node).clone() else {
+        return Ok(None);
+    };
+    match (c.head.builtin(), c.args.as_ref()) {
+        (Some(op @ (BuiltinId::Weighted | BuiltinId::Logweighted)), &[w, base])
+            if !weight_is_variate_dependent(m, w) =>
+        {
+            let Some((inner, special)) = composite_log_mass(m, base)? else {
+                return Ok(None);
+            };
+            let log = component_logmass(m, node)?;
+            let required = special
+                || op == BuiltinId::Logweighted
+                || exponential_argument(m, w).is_some()
+                || matches!(
+                    crate::canon::folded_weight(m, w),
+                    Some(crate::canon::FoldedWeight::Log(_))
+                );
+            Ok(Some((
+                graph::call(m, BuiltinId::Add, &[log, inner]),
+                required,
+            )))
+        }
+        (Some(BuiltinId::Iid), &[base, _]) if iid_static_size(m, node).is_some() => {
+            let n = iid_static_size(m, node).unwrap();
+            let Some((log, _)) = composite_log_mass(m, base)? else {
+                return Ok(None);
+            };
+            let count = m.alloc(Node::Lit(Scalar::Int(n as i64)));
+            Ok(Some((graph::call(m, BuiltinId::Mul, &[log, count]), true)))
+        }
+        (Some(BuiltinId::Joint), _) => {
+            let mut logs = Vec::new();
+            for part in c
+                .args
+                .iter()
+                .copied()
+                .chain(c.named.iter().map(|a| a.value))
+            {
+                let Some((log, _)) = composite_log_mass(m, part)? else {
+                    return Ok(None);
+                };
+                logs.push(log);
+            }
+            Ok(Some((fold_add(m, &logs), true)))
+        }
+        (Some(BuiltinId::Pushfwd), &[_, base, ..]) => {
+            Ok(composite_log_mass(m, base)?.map(|(log, _)| (log, true)))
+        }
+        (Some(BuiltinId::Truncate), &[base, set]) => {
+            let base = resolve_ref(m, base).0;
+            if let Some(parts) =
+                graph::expect_call(m, base, BuiltinId::Superpose).map(|p| p.args.to_vec())
+            {
+                let cuts: Vec<_> = parts
+                    .iter()
+                    .map(|&law| graph::call(m, BuiltinId::Truncate, &[law, set]))
+                    .collect();
+                let sum = graph::call(m, BuiltinId::Superpose, &cuts);
+                return Ok(composite_log_mass(m, sum)?.map(|(log, _)| (log, true)));
+            }
+            if let Some(op @ (BuiltinId::Weighted | BuiltinId::Logweighted)) = builtin_op(m, base)
+                && let Some(w) = graph::expect_call(m, base, op)
+                && let [weight, inner] = *w.args
+                && !weight_is_variate_dependent(m, weight)
+            {
+                let cut = graph::call(m, BuiltinId::Truncate, &[inner, set]);
+                let law = graph::call(m, op, &[weight, cut]);
+                return Ok(composite_log_mass(m, law)?.map(|(log, _)| (log, true)));
+            }
+            if let Some(interval) = integral::stable_interval(m, node) {
+                return Ok(Some((
+                    graph::call(m, BuiltinId::LogIntervalMass, &interval),
+                    false,
+                )));
+            }
+            Ok(closed_form_totalmass(m, node).map(|mass| (log_nonnegative_mass(m, mass), false)))
+        }
+        (Some(BuiltinId::Superpose), parts) if !parts.is_empty() => {
+            let mut required = false;
+            let mut terms = Vec::with_capacity(parts.len());
+            for &part in parts {
+                let Some((log, special)) = composite_log_mass(m, part)? else {
+                    return Ok(None);
+                };
+                terms.push(log);
+                required |= special;
+            }
+            let logs = graph::call(m, BuiltinId::Vector, &terms);
+            Ok(Some((
+                graph::call(m, BuiltinId::Logsumexp, &[logs]),
+                required,
+            )))
+        }
+        _ => Ok(closed_form_totalmass(m, node).map(|mass| (log_nonnegative_mass(m, mass), false))),
+    }
 }
 
 /// Keep the same component masses in density normalization and sampling.
@@ -7910,6 +8295,78 @@ fn image_volume(m: &mut Module, at: Option<NodeId>, volume: NodeId) -> NodeId {
     let Some(at) = at else { return volume };
     let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
     graph::call(m, BuiltinId::Ifelse, &[at, zero, volume])
+}
+
+/// A scalar image can have a density without a single inverse. Count
+/// the mass of each quantization cell or sum the two square roots.
+fn folded_scalar_image(
+    m: &mut Module,
+    map: NodeId,
+    base: NodeId,
+    v: NodeId,
+) -> Option<Result<NodeId, RefuseError>> {
+    let base = resolve_ref_chain(m, base).0;
+    if !is_atomless_scalar_leaf(m, base) {
+        return None;
+    }
+    let f = crate::kernel::resolve_reified(m, map)?;
+    let [(_, input)] = *f.inputs.as_slice() else {
+        return None;
+    };
+    let Node::Call(call) = m.node(f.body) else {
+        return None;
+    };
+    match (call.head.builtin(), call.args.as_ref()) {
+        (Some(op @ (BuiltinId::Floor | BuiltinId::Ceil | BuiltinId::Round)), [x])
+            if is_ref_to(m, *x, input) =>
+        {
+            let offset = match op {
+                BuiltinId::Floor => 0.,
+                BuiltinId::Ceil => 1.,
+                _ => 0.5,
+            };
+            let low = m.alloc(Node::Lit(Scalar::Real(offset)));
+            let high = m.alloc(Node::Lit(Scalar::Real(1. - offset)));
+            let lo = graph::call(m, BuiltinId::Sub, &[v, low]);
+            let hi = graph::call(m, BuiltinId::Add, &[v, high]);
+            let score = graph::call(m, BuiltinId::LogIntervalMass, &[base, lo, hi]);
+            let rounded = graph::call(m, BuiltinId::Floor, &[v]);
+            let diff = graph::call(m, BuiltinId::Sub, &[v, rounded]);
+            let hit = graph::call(m, BuiltinId::Iszero, &[diff]);
+            return Some(Ok(gate_density(m, hit, score)));
+        }
+        (Some(BuiltinId::Mul), [x, y])
+            if (is_ref_to(m, *x, input) && static_real(m, *y) == Some(0.))
+                || (is_ref_to(m, *y, input) && static_real(m, *x) == Some(0.)) =>
+        {
+            let hit = graph::call(m, BuiltinId::Iszero, &[v]);
+            let zero = m.alloc(Node::Lit(Scalar::Real(0.)));
+            let point = gate_density(m, hit, zero);
+            return Some(empty_image_density(m, base).map(|witness| {
+                let check = zero_log_density(m, witness);
+                sum_terms(m, &[point, check])
+            }));
+        }
+        (Some(BuiltinId::Mul), [x, y]) if is_ref_to(m, *x, input) && is_ref_to(m, *y, input) => {}
+        (Some(BuiltinId::Pow), [x, k])
+            if is_ref_to(m, *x, input) && static_real(m, *k) == Some(2.) => {}
+        _ => return None,
+    }
+    Some((|| {
+        let zero = m.alloc(Node::Lit(Scalar::Real(0.)));
+        let two = m.alloc(Node::Lit(Scalar::Real(2.)));
+        let inside = graph::call(m, BuiltinId::Ge, &[v, zero]);
+        let safe = graph::call(m, BuiltinId::Ifelse, &[inside, v, two]);
+        let root = graph::call(m, BuiltinId::Sqrt, &[safe]);
+        let neg = graph::call(m, BuiltinId::Neg, &[root]);
+        let a = lower_measure_density(m, base, root)?;
+        let b = lower_measure_density(m, base, neg)?;
+        let combined = sum_terms(m, &[a, b]);
+        let volume = graph::call(m, BuiltinId::Mul, &[two, root]);
+        let log_volume = graph::call(m, BuiltinId::Log, &[volume]);
+        let density = graph::call(m, BuiltinId::Sub, &[combined, log_volume]);
+        Ok(gate_density(m, inside, density))
+    })())
 }
 
 /// `logdensityof(pushfwd(bij, M), v)` = `logdensityof(M, f_inv(v)) - logvol(f_inv(v))`
@@ -9701,8 +10158,10 @@ pub(crate) fn apply_deferred_score(m: &mut Module, id: NodeId) -> Option<NodeId>
     let Node::Call(call) = m.node(id) else {
         return None;
     };
-    let CallHead::User(callee) = call.head else {
-        return None;
+    let callee = match call.head {
+        CallHead::User(callee) => callee,
+        CallHead::Builtin(BuiltinId::Broadcast) => *call.args.first()?,
+        _ => return None,
     };
     let callee = resolve_ref_chain(m, callee).0;
     let function = graph::expect_call(m, callee, BuiltinId::Functionof)?;
@@ -9725,6 +10184,19 @@ pub(crate) fn apply_deferred_score(m: &mut Module, id: NodeId) -> Option<NodeId>
                     if !visited.insert(law) {
                         continue;
                     }
+                    // A callable can hide a broadcast under another measure
+                    // operation. Inspect its definition before choosing axes.
+                    if let Node::Call(call) = m.node(law)
+                        && let CallHead::User(callee) = call.head
+                        && let Some(body) = graph::expect_call(
+                            m,
+                            resolve_ref_chain(m, callee).0,
+                            BuiltinId::Functionof,
+                        )
+                        .and_then(|f| f.args.first())
+                    {
+                        laws.push(*body);
+                    }
                     if dynamic_product(m, law)
                         || (builtin_op(m, law) == Some(BuiltinId::Broadcast)
                             && (matches!(m.type_of(law), Some(Type::Measure { domain, .. }) if **domain == Type::Deferred)
@@ -9735,6 +10207,9 @@ pub(crate) fn apply_deferred_score(m: &mut Module, id: NodeId) -> Option<NodeId>
                                     )
                                 })))
                     {
+                        if builtin_op(m, id) == Some(BuiltinId::Broadcast) {
+                            return broadcast::apply_cell_score(m, id);
+                        }
                         return crate::kernel::reduce_kernel_application(m, id);
                     }
                     if let Node::Call(inner) = m.node(law) {
@@ -9746,6 +10221,7 @@ pub(crate) fn apply_deferred_score(m: &mut Module, id: NodeId) -> Option<NodeId>
                                 .chain(inner.named.iter().map(|a| a.value))
                                 .filter(|&arg| {
                                     matches!(m.type_of(arg), Some(Type::Measure { .. }))
+                                        || matches!(m.node(arg), Node::Call(call) if matches!(call.head, CallHead::User(_)))
                                 }),
                         );
                     }
@@ -11121,21 +11597,59 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
         }
         return closed_form_totalmass(m, inner);
     }
-    if let Some(broadcast) = graph::expect_call(m, node, BuiltinId::Broadcast)
-        && let Some((&head, args)) = broadcast.args.split_first()
-        && crate::kernel::resolve_reified(m, head).is_some()
-        && args
-            .iter()
-            .chain(broadcast.named.iter().map(|arg| &arg.value))
-            .all(|&arg| matches!(m.type_of(arg), Some(Type::Scalar(_))))
+    if let Some(mass) = broadcast::product_mass(m, node) {
+        return Some(mass);
+    }
+    if let Some(iid) = graph::expect_call(m, node, BuiltinId::Iid)
+        && let Some(&law) = iid.args.first()
+        && let Some(size) = iid_static_size(m, node)
+        && let Some(mass) = closed_form_totalmass(m, law)
     {
-        let call = m.alloc(Node::Call(Call {
-            head: CallHead::User(head),
-            args: args.into(),
-            named: broadcast.named.clone(),
-            inputs: None,
-        }));
-        return closed_form_totalmass(m, call);
+        let n = m.alloc(Node::Lit(Scalar::Int(size as i64)));
+        return Some(graph::call(m, BuiltinId::Pow, &[mass, n]));
+    }
+    if let Some(c) = graph::expect_call(m, node, BuiltinId::Joint) {
+        let fields: Vec<_> = c
+            .args
+            .iter()
+            .copied()
+            .chain(c.named.iter().map(|a| a.value))
+            .collect();
+        let mut product = m.alloc(Node::Lit(Scalar::Real(1.0)));
+        for field in fields {
+            let mass = closed_form_totalmass(m, field)?;
+            product = graph::call(m, BuiltinId::Mul, &[product, mass]);
+        }
+        return Some(product);
+    }
+
+    // Restriction distributes over addition even when the summands
+    // have no common density. Add masses, without comparing references.
+    if let Some(cut) = graph::expect_call(m, node, BuiltinId::Truncate)
+        && let [base, set] = *cut.args
+        && let Some(parts) = graph::expect_call(m, resolve_ref(m, base).0, BuiltinId::Superpose)
+            .filter(|sum| !sum.args.is_empty())
+            .map(|sum| sum.args.to_vec())
+    {
+        let mut masses = Vec::with_capacity(parts.len());
+        for part in parts {
+            let restricted = graph::call(m, BuiltinId::Truncate, &[part, set]);
+            masses.push(closed_form_totalmass(m, restricted)?);
+        }
+        return Some(fold_add(m, &masses));
+    }
+
+    if let Some(cut) = graph::expect_call(m, node, BuiltinId::Truncate)
+        && let [base, set] = *cut.args
+        && let Some(op @ (BuiltinId::Weighted | BuiltinId::Logweighted)) =
+            builtin_op(m, resolve_ref(m, base).0)
+        && let Some(w) = graph::expect_call(m, resolve_ref(m, base).0, op)
+        && let [factor, inner] = *w.args
+        && !weight_is_variate_dependent(m, factor)
+    {
+        let restricted = graph::call(m, BuiltinId::Truncate, &[inner, set]);
+        let weighted = graph::call(m, op, &[factor, restricted]);
+        return closed_form_totalmass(m, weighted);
     }
 
     if let Some(cut) = graph::expect_call(m, node, BuiltinId::Truncate)
@@ -11151,6 +11665,19 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
 
     if let Some(log_mass) = flatppl_model_analysis::posterior::conjugate_log_evidence(m, node) {
         return Some(graph::call(m, BuiltinId::Exp, &[log_mass]));
+    }
+
+    if let Some(cut) = graph::expect_call(m, node, BuiltinId::Truncate)
+        && let [base, set] = *cut.args
+        && let Some(&inner) = graph::expect_call(m, resolve_ref(m, base).0, BuiltinId::Iid)
+            .and_then(|iid| iid.args.first())
+        && let Some(n) = iid_static_size(m, resolve_ref(m, base).0)
+        && let Some(&size) = graph::expect_call(m, resolve_ref(m, set).0, BuiltinId::Ordered)
+            .and_then(|s| s.args.first())
+        && flatppl_infer::fixed_int_value(m, size) == Some(n as i64)
+        && applied_point(m, inner).is_some()
+    {
+        return Some(m.alloc(Node::Lit(Scalar::Real(if n > 1 { 0.0 } else { 1.0 }))));
     }
 
     if let Some(correction) = tilt::ordered_log_factorial(m, node, tilt::Use::Mass) {
@@ -11200,9 +11727,24 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
             return None;
         }
         let inner = closed_form_totalmass(m, base)?;
-        return Some(graph::call(m, BuiltinId::Mul, &[w, inner]));
+        let valid = check_weight(m, node).ok()?;
+        let mass = graph::call(m, BuiltinId::Mul, &[w, inner]);
+        if valid {
+            return Some(mass);
+        }
+        let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+        let nonnegative = graph::call(m, BuiltinId::Ge, &[w, zero]);
+        return Some(exponential_tilt::guard(m, mass, nonnegative));
     }
 
+    if let Some(c) = graph::expect_call(m, node, BuiltinId::Logweighted)
+        && let [w, base] = *c.args
+        && !weight_is_variate_dependent(m, w)
+    {
+        let inner = closed_form_totalmass(m, base)?;
+        let factor = graph::call(m, BuiltinId::Exp, &[w]);
+        return Some(graph::call(m, BuiltinId::Mul, &[factor, inner]));
+    }
     let bounded_reference = matches!(
         m.type_of(node),
         Some(Type::Measure {
@@ -11424,14 +11966,7 @@ fn lower_broadcast_kernel(
     // A scalar point has no broadcast axes to reduce, even if a parameter
     // only acquires its shape when the enclosing function is applied.
     let point = known_type(m, obs);
-    let scalar_cell = matches!(point, None | Some(Type::Any | Type::Deferred))
-        && fields.iter().all(|&(_, arg)| {
-            matches!(
-                m.type_of(arg),
-                None | Some(Type::Any | Type::Deferred | Type::Scalar(_))
-            )
-        });
-    if matches!(point, Some(Type::Scalar(_))) || scalar_cell {
+    if matches!(point, Some(Type::Scalar(_))) {
         Ok(per_cell)
     } else {
         Ok(graph::call(m, BuiltinId::Sum, &[per_cell]))
@@ -11615,20 +12150,9 @@ fn emit_kernel_broadcast_per_cell(
 
 /// `logdensityof(joint(M₁,…,Mₖ), v)` — the positional `cat` form of `joint`
 /// (§06 "Joint composition", §06 "Density of composed measures"). This is
-/// `Σ logdensityof(Mᵢ, get0(v, i))`: each law is scored independently.
-///
-/// **Scope:** scalar or record variates. Records route their fields through
-/// [`lower_keyword_joint`]. For scalars,
-/// `joint`'s variate is the positional `cat`
-/// of the component variates; for scalar-variate components the destructuring is
-/// `get0(v, i)`, one slot per component. Vector component variates need
-/// `cat`-slice routing, which this does not build — a component whose measure domain is
-/// non-scalar (e.g. `iid(Normal, 2)`, domain array[2]) is refused HERE, up front, by
-/// inspecting each component's own measure domain kind. This is NOT left to the
-/// downstream recursive call: `build_density_term`'s domain check compares the
-/// measure domain against the value `get0(v, i)`, which infers to
-/// `%deferred`/`%unknown`, so that guard would be skipped and the extra slots
-/// silently dropped.
+/// Score each component at its slice of the concatenated point. Scalar
+/// components take one index, vectors take a contiguous range (even when
+/// their length is one), and records route through [`lower_keyword_joint`].
 ///
 /// Keyword `joint(name₁ = M₁, …)` (named components → RECORD variate) shares
 /// the `joint` op name with the positional form, so it also reaches this
@@ -11735,49 +12259,50 @@ fn lower_joint(
         let value = build_record(m, &values);
         return lower_keyword_joint(m, node, &components, value, origin);
     }
-    // Guard the scalar-only restriction HERE, before the recursion. `get0(v, i)`
-    // assigns each component ONE scalar slot of the positional `cat` variate; a
-    // non-scalar component (e.g. `iid(Normal, 2)`, domain array[2] → Vector) would
-    // be silently mislowered — its extra slots dropped, `get0`-of-scalar nested
-    // into a single slot. The downstream `build_density_term` domain check does
-    // NOT catch this: `get0(v, i)` infers to `%deferred`/`%unknown`, so its guard
-    // is skipped. The COMPONENT's own measure domain, by contrast, is known
-    // (`iid(Normal,2)` → array[2]), so we can refuse it precisely here.
-    //
-    // **Fail-closed on an unknown/deferred component domain.** A component
-    // whose measure domain inference has NOT resolved to `Some(Type::Measure {
-    // domain, .. })` — so `component_kind` is `None` — is refused too, not
-    // waved through. Only a component CONFIRMED `Some(VariateKind::Scalar)` is
-    // accepted. Waving through the `None` case would repeat exactly the
-    // mislowering hazard this guard exists to close: an untyped component's
-    // true arity is unknown, so `get0(v, i)` might silently drop its extra
-    // `cat` slots if it turns out to be non-scalar. Per refuse-don't-mislower,
-    // "unconfirmed" and "confirmed non-scalar" both refuse; only "confirmed
-    // scalar" lowers.
-    for &mi in inner.iter() {
-        let (mi_resolved, _) = resolve_ref(m, mi);
-        let component_kind = match m.type_of(mi_resolved) {
-            Some(Type::Measure { domain, .. }) => variate_kind(domain),
-            _ => None,
-        };
-        if component_kind != Some(VariateKind::Scalar) {
-            return Err(refuse(
-                mi,
-                m,
-                if component_kind.is_some() {
-                    "unsupported positional joint: cannot split the point for a non-scalar component"
-                } else {
-                    "unsupported positional joint: cannot split the point into the required component shapes because one shape is unknown"
-                },
-            ));
-        }
-    }
+    let mut offset = 0usize;
     let mut terms = Vec::with_capacity(inner.len());
-    for (i, &mi) in inner.iter().enumerate() {
-        let idx = m.alloc(Node::Lit(Scalar::Int(i as i64)));
+    for mi in inner {
+        let resolved = resolve_ref_chain(m, mi).0;
+        let domain = match known_type(m, resolved) {
+            Some(Type::Measure { domain, .. }) => *domain,
+            _ => Type::Deferred,
+        };
+        let start = m.alloc(Node::Lit(Scalar::Int(offset as i64)));
+        let idx = match &domain {
+            Type::Scalar(_) => {
+                offset += 1;
+                start
+            }
+            Type::Array { shape, elem }
+                if matches!(elem.as_ref(), Type::Scalar(_))
+                    && matches!(shape.as_ref(), [Dim::Static(_)]) =>
+            {
+                let Dim::Static(n) = shape[0] else {
+                    unreachable!()
+                };
+                let size = m.alloc(Node::Lit(Scalar::Int(n.into())));
+                let zeros = graph::call(m, BuiltinId::Zeros, &[size]);
+                let range = graph::call(m, BuiltinId::Indicesof0, &[zeros]);
+                offset += n as usize;
+                tilt::elementwise(m, BuiltinId::Add, &[range, start])
+            }
+            _ => {
+                return Err(refuse(
+                    mi,
+                    m,
+                    if variate_kind(&domain).is_none() {
+                        "unsupported positional joint: cannot split the point into the required component shapes because one shape is unknown"
+                    } else {
+                        "unsupported positional joint: cannot split the point without scalar or fixed vector domains"
+                    },
+                ));
+            }
+        };
         let elem = graph::call(m, BuiltinId::Get0, &[v, idx]);
+        m.set_type(elem, domain);
         terms.push(lower_measure_density(m, mi, elem)?);
     }
+    refuse_point_length_mismatch(m, v, offset)?;
     Ok(fold_add(m, &terms))
 }
 

@@ -1081,7 +1081,11 @@ fn apply_rule(
                 )
             })
             .ok_or_else(|| {
-                crate::density::refuse(target_node, m, "totalmass needs a closed-form mass")
+                crate::density::check_weights(m, measure)
+                    .err()
+                    .unwrap_or_else(|| {
+                        crate::density::refuse(target_node, m, "totalmass needs a closed-form mass")
+                    })
             })??;
         let root = if let Some(exp) = graph::expect_call(m, root, BuiltinId::Exp)
             && let [log_mass] = *exp.args

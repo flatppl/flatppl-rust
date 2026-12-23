@@ -334,3 +334,118 @@ fn a_kernel_returning_its_random_input_keeps_the_joint_law() {
         lowered_score(&format!("{direct}\n{query}"))
     );
 }
+
+#[test]
+fn conditional_points_use_the_range_of_the_observed_parent() {
+    for atom in ["a", "2.0 * a", "exp(a)"] {
+        let src = format!(
+            "v ~ Normal(0.0, 2.0)\na = v\nd ~ Dirac({atom})\n\
+             lp = logdensityof(lawof(record(d = d, v = v)), record(d = 0.5, v = 0.5))"
+        );
+        let err = determinize(&parse_infer(&src)).unwrap_err();
+        assert!(err.reason.contains("uncountably"), "{src}\n{err:?}");
+    }
+    let fixed = lowered_score(
+        "v ~ Dirac(0.5)\nd ~ Dirac(v)\nlp = logdensityof(lawof(record(v = v, d = d)), record(v = 0.5, d = 0.5))",
+    );
+    assert_eq!(fixed.matches("Dirac").count(), 2, "{fixed}");
+    for atom in ["floor(v)", "v - v", "1.0"] {
+        let src = format!(
+            "v ~ Normal(0.0, 2.0)\nd ~ Dirac({atom})\n\
+             lp = logdensityof(lawof(record(v = v, d = d)), record(v = 0.5, d = 0.0))"
+        );
+        let score = lowered_score(&src);
+        assert!(
+            score.contains("Dirac") && score.contains("Normal"),
+            "{score}"
+        );
+    }
+}
+
+#[test]
+fn conditional_copies_share_the_input_in_maps_and_observation_means() {
+    let model = "z ~ Normal(0.0, 1.0)\nx ~ lawof(z)\nK = kernelof(x, z = z)\n\
+                 v ~ Normal(0.0, 2.0)\nu ~ K(v)\nt ~ K(v)";
+    let score = |expression| {
+        lowered_score(&format!(
+            "{model}\nlp = logdensityof(lawof({expression}), 0.5)"
+        ))
+    };
+    assert_eq!(score("u + t"), score("2 * v"));
+    let marginal = lowered_score(&format!(
+        "{model}\ny ~ Normal(u + v, 1.0)\nlp = logdensityof(lawof(y), 0.5)"
+    ));
+    assert_eq!(marginal.matches("Normal").count(), 1, "{marginal}");
+    let square = lowered_score(&format!(
+        "{model}\nd ~ Dirac(v * v)\nlp = logdensityof(lawof(d), 0.5)"
+    ));
+    assert_eq!(square.matches("Normal").count(), 2, "{square}");
+    assert!(square.contains("logsumexp"), "{square}");
+}
+
+#[test]
+fn countable_coordinates_condition_on_one_preimage() {
+    for (fields, point) in [
+        ("v, b = v", "2, b = 2"),
+        ("v, b = v", "2, b = 3"),
+        ("2 * v, b = 3 * v", "4, b = 6"),
+    ] {
+        let score = lowered_score(&format!(
+            "v ~ Poisson(1.0)\nlp = logdensityof(lawof(record(a = {fields})), record(a = {point}))"
+        ));
+        assert_eq!(score.matches("Poisson").count(), 1, "{score}");
+        assert!(score.contains("Dirac"), "{score}");
+    }
+    let score = lowered_score(
+        "v ~ Poisson(1.0)\nq ~ Poisson(2.0)\n\
+         lp = logdensityof(lawof(record(b = v + q, a = v)), record(a = 2, b = 5))",
+    );
+    assert_eq!(score.matches("Poisson").count(), 2, "{score}");
+}
+
+#[test]
+fn carried_coordinates_condition_the_other_kernel_outputs() {
+    let model = "z ~ Normal(0.0, 1.0)\ny ~ Normal(z, 1.0)\n\
+                 K = kernelof(record(z = 2.0 * z, y = y), z = z)";
+    let query = "record(z = 1.0, y = 0.7)";
+    let actual = lowered_score(&format!(
+        "{model}\nv ~ Normal(0.0, 2.0)\nu ~ K(v)\nlp = logdensityof(lawof(u), {query})"
+    ));
+    let composed = lowered_score(&format!(
+        "{model}\nlp = logdensityof(kchain(Normal(0.0, 2.0), K), {query})"
+    ));
+    assert_eq!(actual, composed);
+    assert_eq!(actual.matches("Normal").count(), 2, "{actual}");
+}
+
+#[test]
+fn the_zero_scale_slice_carries_the_atom_of_a_scale_family() {
+    for (prior, scale) in [("Poisson(3.0)", "2"), ("Normal(0.0, 1.0)", "2.0")] {
+        let model = format!("t ~ {prior}\nz ~ Normal(0.0, 1.0)\nK = kernelof(t * z, t = t)");
+        let score = lowered_score(&format!("{model}\nlp = logdensityof(K({scale}), 0.5)"));
+        assert!(score.contains("Normal"), "{score}");
+        for point in ["0.0", "0.5"] {
+            lowered_score(&format!("{model}\nlp = logdensityof(K(0), {point})"));
+        }
+    }
+}
+
+#[test]
+fn observing_a_point_exposes_the_hidden_parent_to_its_other_children() {
+    let model = "z ~ Poisson(3.0)\nx ~ lawof(z)\nK = kernelof(x, z = z)\n\
+                 v ~ Poisson(1.0)\nu ~ K(v)\ny ~ Normal(v, 1.0)";
+    let score = |first| {
+        lowered_score(&format!(
+            "{model}\nlp = logdensityof(lawof(record(u = {first}, y = y)), record(u = 2, y = 0.5))"
+        ))
+    };
+    assert_eq!(score("u"), score("v"));
+}
+
+#[test]
+fn a_kernel_with_a_private_parent_can_be_sampled_in_an_iid_product() {
+    let src = "m ~ Normal(0.0, 1.0)\nz ~ Normal(m, 1.0)\ny ~ Normal(z, 1.0)\n\
+               K = kernelof(y, m = m)\nd = rand(iid(K(3.0), 5), rnginit(0))";
+    let out = lowered(src);
+    assert!(out.contains("Normal") && out.contains("5"), "{out}");
+}

@@ -179,6 +179,11 @@ fn independent(m: &Module, value: NodeId, targets: &[Option<Symbol>]) -> bool {
         && measure_stochastic_ancestors(m, value, &[]).is_empty()
 }
 
+/// Slope and intercept of a scalar observation mean in one latent.
+pub fn scalar_affine(m: &mut Module, value: NodeId, latent: Symbol) -> Option<[NodeId; 2]> {
+    affine(m, value, &[Some(latent)], 0)?.try_into().ok()
+}
+
 /// Coefficients followed by the offset. Stop at reified targets and promoted
 /// inputs before following aliases. Refuse nonlinear uses of the coefficients.
 fn affine(

@@ -87,9 +87,44 @@ fn ordered_mass_accepts_invertible_location_scale_maps() {
 }
 
 #[test]
+fn collapsed_laws_have_zero_mass_in_strict_order() {
+    let point = lower("z = totalmass(truncate(iid(Dirac(1.0),3),ordered(3)))");
+    assert_eq!(call_arg(&pir_binding(&point, "z"), "%bind", 1), "0.0");
+    for scale in ["0.0", "sin(0.0)"] {
+        let law = format!("iid(locscale(Normal(0.0, 1.0), 2.0, {scale}), 3)");
+        let pir = lower(&format!("z = totalmass(truncate({law}, ordered(3)))"));
+        let z = call_arg(&pir_binding(&pir, "z"), "%bind", 1);
+        let correction = call_arg(&call_arg(&z, "exp", 0), "neg", 0);
+        let valid = if pir_head(&correction) == "ifelse" {
+            call_arg(&correction, "ifelse", 1)
+        } else {
+            correction
+        };
+        assert_eq!(valid, "inf", "{pir}");
+        for query in [
+            "normalize(truncate(source_law, ordered(3)))",
+            "tilt(source_law, Lebesgue(ordered(3)))",
+        ] {
+            let src = format!("source_law = {law}\ns = logdensityof({query}, [0.1, 0.2, 0.3])");
+            let mut m = flatppl_syntax::parse(&src).unwrap();
+            let _ = flatppl_infer::infer(&mut m);
+            assert!(determinize(&m).is_err(), "{src}");
+        }
+    }
+}
+
+#[test]
 fn ordered_factorial_requires_an_atomless_probability_law() {
     for law in [
-        "Dirac(1.0)",
+        "normalize(truncate(m, ordered(3)))",
+        "tilt(m, Lebesgue(ordered(3)))",
+    ] {
+        let source = format!("m = iid(Dirac(1.0), 3)\ns = logdensityof({law},[0.1,0.2,0.3])");
+        let mut m = flatppl_syntax::parse(&source).unwrap();
+        let _ = flatppl_infer::infer(&mut m);
+        assert!(determinize(&m).is_err(), "{source}");
+    }
+    for law in [
         "Normal(0.0, 0.0)",
         "Exponential(-1.0)",
         "weighted(2.0, Normal(0.0, 1.0))",
@@ -122,8 +157,6 @@ fn ordered_factorial_requires_an_atomless_probability_law() {
         "Uniform(interval(0.2, 0.1 + 0.1))",
         "Uniform(interval(1.0, 0.25 + 0.25))",
         "Beta(1.0, tan(0.0))",
-        "locscale(Normal(0.0, 1.0), 2.0, 0.0)",
-        "locscale(Normal(0.0, 1.0), 2.0, sin(0.0))",
     ] {
         for query in [
             "totalmass(truncate(source_law, s))",

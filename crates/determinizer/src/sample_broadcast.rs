@@ -228,14 +228,9 @@ impl Scope {
                 });
             }
             Some(BuiltinId::Normalize) => {
-                if let Some((base, negative)) = restricted::symmetric_half(m, measure) {
-                    return self.sample_map(m, base, rng, sample_name, |m, point| {
-                        let value = graph::call(m, BuiltinId::Abs, &[point]);
-                        if negative {
-                            graph::call(m, BuiltinId::Neg, &[value])
-                        } else {
-                            value
-                        }
+                if let Some(half) = restricted::symmetric_half(m, measure) {
+                    return self.sample_map(m, half.base, rng, sample_name, |m, point| {
+                        half.fold(m, point, false)
                     });
                 }
                 if let Some((tag, parameters)) = restricted::parameters(m, measure) {

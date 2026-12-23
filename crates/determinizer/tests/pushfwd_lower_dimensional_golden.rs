@@ -2302,6 +2302,54 @@ s=densityof(K(2),{x})"
         phi(0.5).ln(),
     );
     let single = phi(0.5).ln();
+    // An unresolved call gets its axes from the arguments. Integrate the
+    // terms of a product by multiplication and those of a sum by addition.
+    let pair = single + phi(1.3).ln();
+    for (body, expected) in [
+        ("logdensityof(g(t),x)", pair),
+        ("1.0 + logdensityof(g(t),x)", 1.0 + pair),
+        ("densityof(g(t),x)", pair.exp()),
+        ("logdensityof(weighted(2.0,g(t)),x)", pair + 2.0f64.ln()),
+        ("logdensityof(normalize(weighted(2.0,g(t))),x)", pair),
+    ] {
+        add(
+            format!("g(t) = Normal.(t,1.0)\nf(t,x) = {body}\ns = f([1.0,2.0],[0.5,0.7])"),
+            expected,
+        );
+    }
+    for (measure, expected) in [
+        ("K.([1.0,3.0])", 3.0),
+        ("joint(K(2.0),K(3.0))", 6.0),
+        ("iid(K(3.0),2)", 9.0),
+    ] {
+        add(
+            format!("K(m) = weighted(m,Normal(0.0,1.0))\ns = totalmass({measure})"),
+            expected,
+        );
+    }
+    let mixture = phi(0.0) + phi(1.0);
+    add("T = 1.0e-200 * 1.0e-200\ns = logdensityof(normalize(superpose(weighted(T,truncate(Normal(0.0,1.0),interval(0.0,inf))),weighted(T,Normal(1.0,1.0)))),0.0)".into(),(mixture / 1.5).ln());
+    add("s = logdensityof(normalize(superpose(logweighted(-1000.0,Normal(0.0,1.0)),weighted(exp(-1000.0),Normal(1.0,1.0)))),0.0)".into(), (mixture/2.0).ln());
+    add(
+        "s = logdensityof(normalize(truncate(Dirac(1.0), interval(1.0,2.0))),1.0)".into(),
+        0.0,
+    );
+    add(
+        "s = totalmass(truncate(weighted(2.0,Dirac(0.5)),interval(0.0,1.0)))".into(),
+        2.0,
+    );
+    add(
+        "s = totalmass(truncate(superpose(Dirac(0.5),Dirac(1.5)),interval(0.0,1.0)))".into(),
+        1.0,
+    );
+    for scale in ["0.0", "sin(0.0)"] {
+        add(
+            format!(
+                "s = totalmass(truncate(iid(locscale(Normal(0.0,1.0),2.0,{scale}),3),ordered(3)))"
+            ),
+            0.0,
+        );
+    }
     for (body, expected) in [
         ("1.0 + logdensityof(Normal.(t,1.0),x)", 1.0 + single),
         ("-logdensityof(Normal.(t,1.0),x)", -single),
@@ -2324,6 +2372,8 @@ s=densityof(K(2),{x})"
     add("a = elementof(reals)\nK = functionof(truncate(iid(locscale(Normal(0.0,1.0),0.0,a),3),ordered(3)),a=a)\ns = totalmass(K(1.5))".into(), 1.0/6.0);
     for law in [
         "Normal(0.0,exp(-1000.0))",
+        "locscale(Normal(0.0,1.0),0.0,-(1.0e-200*1.0e-200))",
+        "Uniform(interval(1.0,1.0+1.0e-200*1.0e-200))",
         "Uniform(interval(0.0,1.0e-200*1.0e-150))",
         "locscale(Normal(0.0,1.0),0.0,true)",
     ] {
@@ -2439,5 +2489,23 @@ const { makeMatCtx } = require('./test/_materialise-helpers.ts');
         } else {
             assert!((value - want).abs() < 2e-12, "{src}\n{value} vs {want}");
         }
+    }
+}
+
+#[test]
+fn negative_weights_do_not_define_total_mass() {
+    for law in [
+        "K(-3.0)",
+        "K.(-3.0)",
+        "superpose(K(-3.0), Normal(0.0,1.0))",
+        "weighted(-3.0,Normal(0.0,1.0))",
+    ] {
+        let why = refusal(&format!(
+            "K(m) = weighted(m,Normal(0.0,1.0))\ns = totalmass({law})"
+        ));
+        assert!(
+            why.contains("closed-form mass") || why.contains("weight cannot be negative"),
+            "{law}: {why}"
+        );
     }
 }

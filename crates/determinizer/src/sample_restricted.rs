@@ -40,32 +40,134 @@ fn normalized_inner(m: &Module, measure: NodeId) -> Option<NodeId> {
     else {
         return None;
     };
-    Some(resolve_ref(m, inner).0)
+    let mut inner = crate::density::resolve_ref_chain(m, inner).0;
+    for _ in 0..=m.node_count() {
+        let Node::Call(call) = m.node(inner) else {
+            break;
+        };
+        let [weight, base] = *call.args else {
+            break;
+        };
+        let op = call.head.builtin();
+        if !matches!(op, Some(BuiltinId::Weighted | BuiltinId::Logweighted)) {
+            break;
+        }
+        let w = crate::density::static_real(m, weight)?;
+        if !w.is_finite() || (op == Some(BuiltinId::Weighted) && w <= 0.) {
+            return None;
+        }
+        inner = crate::density::resolve_ref_chain(m, base).0;
+    }
+    Some(inner)
 }
 
-/// Reflect a centered, symmetric continuous law onto either half-line.
-/// Symmetry gives each half mass 1/2, so folding the sample normalizes it.
-pub(super) fn symmetric_half(m: &mut Module, measure: NodeId) -> Option<(NodeId, bool)> {
-    let inner = normalized_inner(m, measure)?;
-    let (base, lo, hi) = interval_restriction(m, inner)?;
-    let lower = crate::density::static_real(m, lo)?;
-    let upper = crate::density::static_real(m, hi)?;
-    let negative = if lower == 0.0 && upper == f64::INFINITY {
-        false
-    } else if lower == f64::NEG_INFINITY && upper == 0.0 {
-        true
-    } else {
-        return None;
-    };
+pub(super) struct HalfLine {
+    pub base: NodeId,
+    center: NodeId,
+    negative: bool,
+}
+
+impl HalfLine {
+    pub fn fold(&self, m: &mut Module, point: NodeId, batch: bool) -> NodeId {
+        let apply = if batch {
+            crate::density::tilt::elementwise
+        } else {
+            graph::call
+        };
+        let shifted = crate::density::static_real(m, self.center) != Some(0.);
+        let delta = if shifted {
+            apply(m, BuiltinId::Sub, &[point, self.center])
+        } else {
+            point
+        };
+        let distance = apply(m, BuiltinId::Abs, &[delta]);
+        if shifted {
+            let op = if self.negative {
+                BuiltinId::Sub
+            } else {
+                BuiltinId::Add
+            };
+            apply(m, op, &[self.center, distance])
+        } else if self.negative {
+            apply(m, BuiltinId::Neg, &[distance])
+        } else {
+            distance
+        }
+    }
+}
+
+fn symmetry_center(m: &mut Module, base: NodeId) -> Option<NodeId> {
+    let base = resolve_ref(m, base).0;
     let location = match builtin_op(m, base)? {
         BuiltinId::Dist(DistId::Cauchy | DistId::Laplace) => "location",
-        BuiltinId::Dist(DistId::Logistic) => "mu",
-        BuiltinId::Dist(DistId::StudentT) => return Some((base, negative)),
+        BuiltinId::Dist(DistId::Logistic | DistId::Normal) => "mu",
+        BuiltinId::Dist(DistId::StudentT) => return Some(m.alloc(Node::Lit(Scalar::Real(0.)))),
+        BuiltinId::Locscale => {
+            let (law, shift, scale) = scalar_locscale(m, base).ok()?;
+            let k = crate::density::static_real(m, scale)?;
+            if k == 0. || !k.is_finite() {
+                return None;
+            }
+            let center = symmetry_center(m, law)?;
+            let c = crate::density::static_real(m, center)?;
+            if c == 0. {
+                return Some(shift);
+            }
+            let x = crate::density::static_real(m, shift)? + k * c;
+            return Some(m.alloc(Node::Lit(Scalar::Real(x))));
+        }
         _ => return None,
     };
     let (_, args) = split_kernel_constructor(m, base)?;
-    let center = flatppl_infer::constructors::find_parameter(m, &args, location)?;
-    (crate::density::static_real(m, center) == Some(0.0)).then_some((base, negative))
+    flatppl_infer::constructors::find_parameter(m, &args, location)
+}
+
+/// A continuous law symmetric about the cut has mass 1/2 on either side.
+/// Folding one draw onto that side gives the normalized restriction.
+pub(super) fn symmetric_half(m: &mut Module, measure: NodeId) -> Option<HalfLine> {
+    use crate::density::static_real;
+    let inner = normalized_inner(m, measure)?;
+    let [base, support] = *graph::expect_call(m, inner, BuiltinId::Truncate)?.args else {
+        return None;
+    };
+    let base = resolve_ref(m, base).0;
+    let support = resolve_ref(m, support).0;
+    // Keep the native Normal interval draw and its established key stream.
+    if builtin_op(m, base) == Some(BuiltinId::Dist(DistId::Normal))
+        && builtin_op(m, support) == Some(BuiltinId::Interval)
+    {
+        return None;
+    }
+    let center = symmetry_center(m, base)?;
+    let at_center = |x| {
+        m.structural_eq(center, x)
+            || static_real(m, x).is_some_and(|v| Some(v) == static_real(m, center))
+    };
+    let negative = if matches!(
+        m.const_ref(support),
+        Some(flatppl_core::ConstRef::Builtin(
+            BuiltinId::Posreals | BuiltinId::Nonnegreals
+        ))
+    ) && static_real(m, center) == Some(0.)
+    {
+        false
+    } else {
+        let [lo, hi] = *graph::expect_call(m, support, BuiltinId::Interval)?.args else {
+            return None;
+        };
+        if at_center(lo) && static_real(m, hi) == Some(f64::INFINITY) {
+            false
+        } else if static_real(m, lo) == Some(f64::NEG_INFINITY) && at_center(hi) {
+            true
+        } else {
+            return None;
+        }
+    };
+    Some(HalfLine {
+        base,
+        center,
+        negative,
+    })
 }
 
 fn interval_restriction(m: &Module, measure: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
