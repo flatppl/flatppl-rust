@@ -2359,20 +2359,31 @@ fn applying_a_reified_derived_law_preserves_its_marginal() {
             "(%field sigma 1.4142135623730951)",
         ),
     ] {
-        let reified = flatppl_flatpir::write(&determinize_src(&format!(
-            "\
-mu = elementof(reals)
-a = draw(Normal(mu = mu, sigma = 1.0))
-b = {body}
-lp = logdensityof(functionof(lawof(b), mu = mu)(mu = mu), 0.5)"
-        )));
-        let plain = flatppl_flatpir::write(&determinize_src(&format!(
-            "\
-mu = elementof(reals)
-a = draw(Normal(mu = mu, sigma = 1.0))
-b = {body}
-lp = logdensityof(lawof(b), 0.5)"
-        )));
+        // A kernel application instantiates its own draws. Compare the
+        // requested marginal without asking for the original draw as output.
+        let score = |measure: &str| {
+            let src = format!(
+                "mu = elementof(reals)\na ~ Normal(mu, 1.0)\nb = {body}\nlp = logdensityof({measure}, 0.5)"
+            );
+            let mut m = flatppl_syntax::parse(&src).unwrap();
+            let errors = flatppl_infer::infer(&mut m);
+            assert!(
+                errors
+                    .iter()
+                    .all(|d| d.severity != flatppl_infer::Severity::Error),
+                "{errors:?}"
+            );
+            let roots = [m.intern("lp")];
+            let out = flatppl_determinizer::determinize_with_roots(
+                &m,
+                &flatppl_infer::ModuleBundle::new(),
+                Some(&roots),
+            )
+            .unwrap();
+            flatppl_flatpir::write(&out)
+        };
+        let reified = score("functionof(lawof(b), mu = mu)(mu = mu)");
+        let plain = score("lawof(b)");
         assert_eq!(
             reified, plain,
             "the applied law must lower as `lawof(b)` for b = {body}:\nreified:\n{reified}\nplain:\n{plain}"
@@ -2574,13 +2585,15 @@ w = y + 1.0
 lp = logdensityof(lawof(y), 0.3)",
             "(%bind w 1.3)",
         ),
-        // A reified body.
+        // The point pins the draw from the applied kernel.
         (
             "\
 mu = elementof(reals)
 y ~ Normal(mu, 1.0)
-w = y + 1.0
-lp = logdensityof(functionof(lawof(y))(mu = 0.0), 0.3)",
+K = functionof(lawof(y))
+x ~ K(mu = 0.0)
+w = x + 1.0
+lp = logdensityof(lawof(x), 0.3)",
             "(%bind w 1.3)",
         ),
         // A `likelihoodof` kernel, scored at the baked observation.
