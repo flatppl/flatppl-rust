@@ -736,7 +736,7 @@ fn arrow_typed_columns_read_past_every_layout() {
     assert_eq!(returned(&out), vec![want]);
 }
 
-/// A JSON integer beyond int64 refuses only when selected.
+/// The selected domain determines whether a large JSON number fits.
 #[test]
 fn an_unselected_json_integer_beyond_int64_reads() -> Result<(), Box<dyn std::error::Error>> {
     let dir = directory("bigint");
@@ -745,11 +745,11 @@ fn an_unselected_json_integer_beyond_int64_reads() -> Result<(), Box<dyn std::er
         r#"{"a": [1.5], "big": [9223372036854775808]}"#,
     )?;
     let path = dir.join("query.flatppl");
-    let read = |field: &str| {
+    let read = |field: &str, domain: &str| {
         Context::default()
             .parse(
                 &format!(
-                    "data = load_data(\"data.json\", cartprod({field} = cartpow(reals, 1)))\noutputs = data.{field}"
+                    "data = load_data(\"data.json\", cartprod({field} = cartpow({domain}, 1)))\noutputs = data.{field}"
                 ),
                 None,
                 path.to_str(),
@@ -762,8 +762,9 @@ fn an_unselected_json_integer_beyond_int64_reads() -> Result<(), Box<dyn std::er
         .parse("outputs = [1.5]", None, None)?
         .compile(&EmitOptions::default())?
         .stablehlo;
-    assert_eq!(read("a")?, literal);
-    let err = read("big").expect_err("must refuse");
+    assert_eq!(read("a", "reals")?, literal);
+    assert_eq!(returned(&read("big", "reals")?)[0][0], 2.0_f64.powi(63));
+    let err = read("big", "integers").expect_err("must refuse");
     assert!(
         err.contains("integer 9223372036854775808 exceeds int64"),
         "{err}"
@@ -985,6 +986,37 @@ fn text_inputs_keep_their_decimal_value_until_domain_selection()
         ] {
             let err = compile(text, set, Dtype::F64).unwrap_err();
             assert!(err.contains(message) && err.contains(&file), "{err}");
+        }
+        for (text, expected) in [
+            ("100000000000000000000", 1e20),
+            ("9223372036854775808", 2.0_f64.powi(63)),
+            ("18446744073709551615", 2.0_f64.powi(64)),
+            ("-9223372036854775809", -2.0_f64.powi(63)),
+            ("1e19", 1e19),
+        ] {
+            assert_eq!(
+                returned(&compile(text, "reals", Dtype::F64)?)[0][0],
+                expected
+            );
+            let err = compile(text, "integers", Dtype::F64).unwrap_err();
+            assert!(err.contains("exceeds int64"), "{err}");
+        }
+        for (text, dtype, range) in [
+            ("1e400", Dtype::F64, "Float64"),
+            ("-1e400", Dtype::F64, "Float64"),
+            ("1e39", Dtype::F32, "Float32"),
+        ] {
+            let err = compile(text, "reals", dtype).unwrap_err();
+            assert!(err.contains(range) && err.contains("range"), "{err}");
+        }
+        for (text, interval, expected, outside) in [
+            ("0.2", "interval(0.1, 0.2)", 0.2_f32, "0.200000001"),
+            ("0.7", "interval(0.7, 1.0)", 0.7_f32, "0.699999999"),
+        ] {
+            let result = compile(text, interval, Dtype::F32)?;
+            assert_eq!(returned(&result)[0][0] as f32, expected);
+            let err = compile(outside, interval, Dtype::F32).unwrap_err();
+            assert!(err.contains("outside"), "{err}");
         }
         let err = compile("1e-50", "posreals", Dtype::F32).unwrap_err();
         assert!(err.contains("Float32") && err.contains("posreals"), "{err}");

@@ -15,8 +15,8 @@ pub(crate) enum Datum {
     Bool(bool),
     Int(i64),
     Real(f64),
-    /// A JSON number written with a fraction or an exponent. JSON has one
-    /// number type, so its value, not its spelling, decides its set.
+    /// A JSON number outside the compact integer representation or
+    /// with a sign on zero. Keep the token until its domain is known.
     Number(String),
     /// A binary32 (or narrower) value, kept at its source precision.
     Real32(f32),
@@ -132,7 +132,7 @@ fn json_datum(json: &RawValue, depth: usize) -> serde_json::Result<Datum> {
         _ if text == "-0" || text.contains(['.', 'e', 'E']) => Datum::Number(text.into()),
         _ => match text.parse() {
             Ok(i) => Datum::Int(i),
-            Err(_) => Datum::Unreadable(format!("integer {text} exceeds int64")),
+            Err(_) => Datum::Number(text.into()),
         },
     })
 }

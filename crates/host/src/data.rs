@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use flatppl_core::decimal::parts;
 use flatppl_core::{
     CallHead, Dim, Module, Node, NodeId, RefNs, Scalar, ScalarType, Symbol, Type, ValueSet,
 };
@@ -174,7 +175,7 @@ pub fn load_fixed_data_for_dtype(
                 .map_err(fail)?;
             if matches!(dtype, Dtype::F32) {
                 let mut rounded = value.clone();
-                round_to_f32(&mut rounded);
+                round_to_f32(&mut rounded).map_err(fail)?;
                 rounded
                     .validated(module, node)
                     .map_err(|e| fail(format!("Float32 conversion: {e}")))?;
@@ -197,21 +198,29 @@ pub fn load_fixed_data_for_dtype(
     Ok(())
 }
 
-fn round_to_f32(value: &mut Constant) {
-    match value {
-        Constant::Real(x) => *value = Constant::Real32(*x as f32),
-        Constant::Complex(x, y) => {
-            *x = f64::from(*x as f32);
-            *y = f64::from(*y as f32);
+fn round_to_f32(value: &mut Constant) -> Result<(), String> {
+    fn rounded(x: f64) -> Result<f32, String> {
+        let y = x as f32;
+        if x.is_finite() && y.is_infinite() {
+            return Err(format!("value {x} exceeds the Float32 range"));
         }
-        Constant::Array { data, .. } => data.iter_mut().for_each(round_to_f32),
+        Ok(y)
+    }
+    match value {
+        Constant::Real(x) => *value = Constant::Real32(rounded(*x)?),
+        Constant::Complex(x, y) => {
+            *x = f64::from(rounded(*x)?);
+            *y = f64::from(rounded(*y)?);
+        }
+        Constant::Array { data, .. } => data.iter_mut().try_for_each(round_to_f32)?,
         Constant::Table(fields) | Constant::Record(fields) => {
             for (_, field) in fields {
-                round_to_f32(field);
+                round_to_f32(field)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn element_set(set: &ValueSet) -> &ValueSet {
@@ -370,25 +379,6 @@ fn scalar_value(datum: &Datum, kind: ScalarType, set: &ValueSet) -> Result<Const
     }
 }
 
-/// Interpret a decimal as significant digits with the point after `places`
-/// digits. Saturate extreme exponents without ever expanding them.
-fn decimal(text: &str) -> (String, i64) {
-    let magnitude = text.trim_start_matches(['+', '-']);
-    let (mantissa, exponent) = magnitude.split_once(['e', 'E']).unwrap_or((magnitude, "0"));
-    let exp = exponent.parse::<i64>().unwrap_or_else(|_| {
-        if exponent.starts_with('-') {
-            i64::MIN
-        } else {
-            i64::MAX
-        }
-    });
-    let point = mantissa.find('.').unwrap_or(mantissa.len());
-    let digits = mantissa.replace('.', "");
-    let significant = digits.trim_start_matches('0');
-    let places = (point as i64 - (digits.len() - significant.len()) as i64).saturating_add(exp);
-    (significant.trim_end_matches('0').into(), places)
-}
-
 fn untyped_number(
     text: &str,
     kind: ScalarType,
@@ -401,15 +391,25 @@ fn untyped_number(
     let Some(x) = text.parse::<f64>().ok().filter(|x| !x.is_nan()) else {
         return Err(format!("{} is not a value of its declared set", shown()));
     };
+    let magnitude = text.trim_start_matches(['+', '-']);
+    let explicit_infinity =
+        magnitude.eq_ignore_ascii_case("inf") || magnitude.eq_ignore_ascii_case("infinity");
     if kind == ScalarType::Integer {
+        if explicit_infinity {
+            return Err(format!("{} is not an integer", shown()));
+        }
         if let Ok(i) = text.parse() {
             return Ok(Constant::Integer(i));
         }
-        let (digits, places) = decimal(text);
+        let (digits, places) = parts(text);
         if digits.is_empty() {
             return Ok(Constant::Integer(0));
         }
-        if (digits.len() as i64..=19).contains(&places) {
+        let places = places.unwrap_or(if x == 0.0 { i64::MIN } else { i64::MAX });
+        if places < digits.len() as i64 {
+            return Err(format!("{} is not an integer", shown()));
+        }
+        if places <= 19 {
             let mut integer = if text.starts_with('-') {
                 String::from("-")
             } else {
@@ -421,10 +421,13 @@ fn untyped_number(
                 return Ok(Constant::Integer(i));
             }
         }
-        return Err(format!("{} is not an integer", shown()));
+        return Err(format!("integer {text} exceeds int64"));
+    }
+    if x.is_infinite() && !explicit_infinity {
+        return Err(format!("{} exceeds the Float64 range", shown()));
     }
     // A correctly rounded value can cross a closed bound only by landing on it.
-    if x == 0.0 && !decimal(text).0.is_empty() {
+    if x == 0.0 && !parts(text).0.is_empty() {
         if x.is_sign_negative()
             && matches!(
                 set,
@@ -441,8 +444,8 @@ fn untyped_number(
         }
     }
     if x == 1.0 && matches!(set, ValueSet::UnitInterval) {
-        let (digits, places) = decimal(text);
-        if places == 1 && digits.len() > 1 {
+        let (digits, places) = parts(text);
+        if places == Some(1) && digits.len() > 1 {
             return Err(format!("{} is outside {set}", shown()));
         }
     }
