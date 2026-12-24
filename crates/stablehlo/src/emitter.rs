@@ -283,7 +283,7 @@ pub struct Emitter<'m> {
     /// Proven output demand for top-level scans in this query.
     scan_demand: Option<OnceLock<flatppl_optimise::ScanOutputDemand>>,
     /// Terminal values are not interchangeable with full scan histories.
-    scan_terminals: HashMap<NodeId, Value>,
+    scan_terminals: HashMap<NodeId, sequences::Components>,
     /// The scalar item and its inclusive bounds during a scan callback.
     scan_index: Option<(String, i64, i64)>,
     /// The fan-out batch shape, set by [`crate::registry::lower_sample`] around
@@ -393,8 +393,7 @@ impl<'m> Emitter<'m> {
         rules: &crate::RulePolicy,
     ) -> Self {
         let mut emitter = Self::with_options_and_rules(m, opts, rules);
-        emitter.scan_demand = (opts.target.serial_scans() && rules.enables_ruleset("scan-demand"))
-            .then(OnceLock::new);
+        emitter.scan_demand = rules.enables_ruleset("scan-demand").then(OnceLock::new);
         emitter
     }
 
@@ -2512,6 +2511,7 @@ impl<'m> Emitter<'m> {
             ty: a.ty.clone(),
             elem: a.elem,
         };
+        self.copy_range(a, &out);
         // Reverse has no view recipe, so remember its fixed values here.
         if let Some(values) = self.fixed_reversed(a, dims) {
             self.remember_constant(&out.ssa, values);
@@ -5920,7 +5920,7 @@ impl<'m> Emitter<'m> {
                         crate::ops::lower_bare_arith(self, id, &name, &call.args)
                     } else if matches!(name.as_str(), "get0" | "get") {
                         if let Some(value) = self.lower_scan_terminal(id, &call.args) {
-                            return value;
+                            return value.and_then(|parts| parts.tensor(id));
                         }
                         // `get0(builtin_sample(...), k)` / `get((%ref self
                         // <shared-latent>), k)`: a projection of a sampled
