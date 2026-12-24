@@ -607,52 +607,6 @@ pub(crate) fn data_only_cached(
     cache.get(&root) == Some(&true)
 }
 
-#[cfg(test)]
-mod proof_tests {
-    use super::*;
-
-    #[test]
-    fn local_proofs_do_not_escape_their_reification_scope() {
-        let mut m = Module::new();
-        let name = m.intern("v");
-        let local = m.alloc(Node::Ref(Ref {
-            ns: RefNs::Local,
-            name,
-        }));
-        let head = flatppl_core::BuiltinId::Functionof;
-        let function = m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(head),
-            args: vec![local].into(),
-            named: vec![].into(),
-            inputs: Some(Inputs::Spec(
-                vec![(
-                    name,
-                    Ref {
-                        ns: RefNs::Local,
-                        name,
-                    },
-                )]
-                .into(),
-            )),
-        }));
-        let mut proofs = HashMap::new();
-        assert!(data_only_cached(
-            &m,
-            function,
-            &HashSet::new(),
-            &HashSet::new(),
-            &mut proofs
-        ));
-        assert!(!data_only_cached(
-            &m,
-            local,
-            &HashSet::new(),
-            &HashSet::new(),
-            &mut proofs
-        ));
-    }
-}
-
 struct Factor {
     constructor: Symbol,
     parameters: Vec<(Symbol, NodeId)>,
@@ -2045,4 +1999,50 @@ fn score_references(m: &Module, output: NodeId, boundary: &HashSet<Symbol>) -> H
         }
     }
     reached
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn local_proofs_do_not_escape_their_reification_scope() {
+        let mut m = Module::new();
+        let name = m.intern("v");
+        let local = m.alloc(Node::Ref(Ref {
+            ns: RefNs::Local,
+            name,
+        }));
+        let head = flatppl_core::BuiltinId::Functionof;
+        let function = m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(head),
+            args: vec![local].into(),
+            named: vec![].into(),
+            inputs: Some(Inputs::Spec(
+                vec![(
+                    name,
+                    Ref {
+                        ns: RefNs::Local,
+                        name,
+                    },
+                )]
+                .into(),
+            )),
+        }));
+        let mut proofs = HashMap::new();
+        assert!(data_only_cached(
+            &m,
+            function,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut proofs
+        ));
+        assert!(!data_only_cached(
+            &m,
+            local,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut proofs
+        ));
+    }
 }
