@@ -4373,9 +4373,32 @@ impl<'m> Emitter<'m> {
         matches!(self.dtype, Dtype::F64) || i32::try_from(i).is_ok()
     }
 
-    /// The integer a literal `neg(Lit(Int(p)))` spells, when `p` alone does not
-    /// fit the width. The parser writes `-2147483648` this way, and only the
-    /// negated value has to fit.
+    /// Convert a long decimal literal to the target integer directly. A
+    /// floating intermediate would lose low bits above 2^53 or reject i64::MAX.
+    pub(crate) fn decimal_integer(&self, id: NodeId) -> Result<Option<i64>, EmitError> {
+        let Some((Scalar::Decimal(text), negative)) = self.m.written_literal(id) else {
+            return Ok(None);
+        };
+        let (digits, point) = flatppl_core::decimal::parts(text);
+        if let Some(size) = point
+            && (digits.len() as i64..=19).contains(&size)
+            && let Ok(n) = digits.parse::<i128>()
+        {
+            let magnitude = n * 10_i128.pow((size as usize - digits.len()) as u32);
+            if let Ok(value) = i64::try_from(if negative { -magnitude } else { magnitude })
+                && self.int_fits(value)
+            {
+                return Ok(Some(value));
+            }
+        }
+        Err(EmitError::at(
+            id,
+            "`integer(x)` requires an integral value within the emitted integer width",
+        ))
+    }
+
+    /// The magnitude of the minimum signed integer exceeds the positive
+    /// range. Only the negated value has to fit.
     fn negated_wide_literal(&self, id: NodeId) -> Option<i64> {
         let Node::Call(call) = self.m.node(id) else {
             return None;
@@ -4391,6 +4414,7 @@ impl<'m> Emitter<'m> {
         }
         match self.m.node(arg) {
             Node::Lit(Scalar::Int(p)) if !self.int_fits(*p) => p.checked_neg(),
+            Node::Lit(Scalar::BigInt(p)) => p.parse::<i128>().ok()?.checked_neg()?.try_into().ok(),
             _ => None,
         }
     }
@@ -5951,6 +5975,10 @@ impl<'m> Emitter<'m> {
             };
         }
         match m.node(id) {
+            Node::Lit(Scalar::BigInt(i)) => {
+                Err(EmitError::at(id, format!("integer {i} exceeds i64")))
+            }
+            Node::Lit(Scalar::Decimal(_)) => Err(EmitError::at(id, "real literal overflows f64")),
             Node::Lit(Scalar::Int(i)) if !self.int_fits(*i) => Err(wide_integer(id, *i)),
             Node::Lit(Scalar::Int(i)) => Ok(self.int_value_const(*i)),
             Node::Lit(Scalar::Real(x)) => Ok(self.constant(*x, MlirTy::Scalar)),

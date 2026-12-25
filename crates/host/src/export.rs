@@ -8,7 +8,7 @@ use flatppl_core::{
 };
 use flatppl_stablehlo::{
     BatchSpec, Dtype, ElemKind, EmitError, EmitOptions, Emitter, Lowered, MlirTy, RulePolicy,
-    Value, check_query_inputs, mlir_type_of, optimise_query_with_rules,
+    Value, check_query_inputs_for_dtype, mlir_type_of, optimise_query_with_rules,
 };
 use serde::Serialize;
 
@@ -148,7 +148,7 @@ pub fn emit_query(
     {
         declared[start..].rotate_left(summaries.len());
     }
-    check_query_inputs(&module, &[output_node], &names, &[])?;
+    check_query_inputs_for_dtype(&module, &[output_node], &names, &[], dtype)?;
     // Canonicalization may inline output bindings. Describe their authored names.
     let source = source.unwrap_or(&module);
     let declared_output = binding(source, "outputs")

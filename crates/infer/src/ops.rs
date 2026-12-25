@@ -36,8 +36,8 @@ pub(crate) const MAX_STRUCTURAL_RANK: usize = 64;
 
 pub(crate) fn literal_type(s: &Scalar) -> Type {
     match s {
-        Scalar::Int(_) => Type::Scalar(ScalarType::Integer),
-        Scalar::Real(_) => Type::Scalar(ScalarType::Real),
+        Scalar::Int(_) | Scalar::BigInt(_) => Type::Scalar(ScalarType::Integer),
+        Scalar::Real(_) | Scalar::Decimal(_) => Type::Scalar(ScalarType::Real),
         Scalar::Bool(_) => Type::Scalar(ScalarType::Boolean),
         // Strings have no FlatPIR value type (paths / field names — metadata);
         // `Any` keeps them neutral in joins, and literals never emit `%meta`.
@@ -1135,12 +1135,24 @@ fn op_rule(
 
         // ---- set constructors (spec §03) — set objects have no first-class
         // type; consumers (`elementof`, `truncate`, …) read them structurally.
+        Some(BuiltinId::Interval) => {
+            // An unrepresentable bound must not turn a declared interval
+            // into an unknown set and disable validation of loaded data.
+            if let Some(node) = args
+                .iter()
+                .map(|a| a.0)
+                .chain(named.iter().map(|a| a.1))
+                .find_map(|node| checked_written_scalar(inf, node)?.err())
+            {
+                let message = "interval bound exceeds the finite f64 range";
+                inf.diags.push(crate::Diagnostic::error_at(node, message));
+                Type::Failed(message.into())
+            } else {
+                Type::Any
+            }
+        }
         Some(
-            BuiltinId::Interval
-            | BuiltinId::Cartprod
-            | BuiltinId::Stdsimplex
-            | BuiltinId::Ordered
-            | BuiltinId::Zerosum,
+            BuiltinId::Cartprod | BuiltinId::Stdsimplex | BuiltinId::Ordered | BuiltinId::Zerosum,
         ) => Type::Any,
         // `cartpow(S, size)` takes exactly a set and a size; the size is an
         // integer (1-D) or a vector of positive integers (multi-axis), §03
@@ -9978,6 +9990,11 @@ fn describe_seed(ty: &Type) -> String {
 /// self-referential binding is a well-formed parse whose cycle a later pass
 /// reports, and this runs before that.
 fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
+    checked_written_scalar(inf, node)?.ok()
+}
+
+/// Distinguish an unknown value from a finite literal outside binary64.
+fn checked_written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<Result<f64, NodeId>> {
     /// Alias hops to follow before giving up. Any real chain is far shorter.
     const MAX_ALIAS_HOPS: usize = 64;
     let mut node = node;
@@ -9989,6 +10006,13 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
         }
         let v = match inf.module.node(node) {
             Node::Lit(Scalar::Int(n)) => Some(*n as f64),
+            Node::Lit(Scalar::BigInt(text) | Scalar::Decimal(text)) => {
+                let value = text.parse::<f64>().ok()?;
+                if !value.is_finite() {
+                    return Some(Err(node));
+                }
+                Some(value)
+            }
             Node::Lit(Scalar::Real(x)) => Some(*x),
             Node::Lit(Scalar::Bool(b)) => Some(f64::from(*b)),
             Node::Const(c) => match inf.module.const_of(*c) {
@@ -10020,7 +10044,7 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
             }
             _ => return None,
         };
-        return v.map(|v| if negate { -v } else { v });
+        return v.map(|v| Ok(if negate { -v } else { v }));
     }
     None
 }
@@ -10278,11 +10302,33 @@ fn refuse_lossy_literal_conversion(
         return None;
     }
     let (node, _, _) = args.first()?;
-    let value = written_literal(inf, *node)?;
-    let representable = if op == BuiltinId::Integer {
-        value.fract() == 0.0
-    } else {
-        value == 0.0 || value == 1.0
+    let (literal, negated) = inf.module.written_literal(*node)?;
+    let (value, representable) = match literal {
+        Scalar::Decimal(text) => {
+            // A non-shortest decimal may round to an integer, even to 0 or 1.
+            let (digits, point) = flatppl_core::decimal::parts(text);
+            let integral = point.is_some_and(|p| p >= digits.len() as i64);
+            let sign = if negated { "-" } else { "" };
+            (
+                format!("{sign}{text}"),
+                op == BuiltinId::Integer && integral,
+            )
+        }
+        _ => {
+            let number = match literal {
+                Scalar::Int(n) => *n as f64,
+                Scalar::Real(x) => *x,
+                Scalar::Bool(b) => f64::from(*b),
+                _ => return None,
+            };
+            let x = if negated { -number } else { number };
+            let valid = if op == BuiltinId::Integer {
+                x.fract() == 0.0
+            } else {
+                x == 0.0 || x == 1.0
+            };
+            (x.to_string(), valid)
+        }
     };
     if representable {
         return None;
@@ -10302,26 +10348,6 @@ fn refuse_lossy_literal_conversion(
     Some(Type::Failed(
         format!("{name}: unrepresentable literal").into(),
     ))
-}
-
-/// The value of a numeric or boolean literal, possibly negated, as written. Unlike
-/// [`written_scalar`] it does not follow a binding.
-fn written_literal(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
-    match inf.module.node(node) {
-        Node::Lit(Scalar::Int(n)) => Some(*n as f64),
-        Node::Lit(Scalar::Real(x)) => Some(*x),
-        Node::Lit(Scalar::Bool(b)) => Some(f64::from(*b)),
-        Node::Call(c) => {
-            let CallHead::Builtin(op) = c.head else {
-                return None;
-            };
-            if op != BuiltinId::Neg || c.args.len() != 1 {
-                return None;
-            }
-            written_literal(inf, c.args[0]).map(|x| -x)
-        }
-        _ => None,
-    }
 }
 
 /// Refuse a real or complex index (or an array of them) in a `get` / `get0` /
@@ -11482,6 +11508,8 @@ fn param_dim(inf: &Inferencer<'_, '_>, args: &[ArgInfo], named: &[NamedInfo], kw
 
 pub(crate) fn literal_valueset(s: &Scalar) -> ValueSet {
     match s {
+        Scalar::BigInt(_) => ValueSet::PosIntegers,
+        Scalar::Decimal(_) => ValueSet::PosReals,
         Scalar::Int(n) if *n > 0 => ValueSet::PosIntegers,
         Scalar::Int(n) if *n == 0 => ValueSet::NonNegIntegers,
         Scalar::Int(_) => ValueSet::Integers,
@@ -12334,7 +12362,7 @@ fn literal_weights_sum_to_one(inf: &Inferencer<'_, '_>, weights: &[NodeId]) -> b
     fn exact_sum_is_one(inf: &Inferencer<'_, '_>, weights: &[NodeId]) -> Option<bool> {
         let parsed: Option<Vec<(i128, u32)>> = weights
             .iter()
-            .map(|&w| decimal_literal(inf.module.node(w)))
+            .map(|&w| decimal_literal(inf.module.authored_node(w)))
             .collect();
         let parsed = parsed?;
         // A negative weight makes the component a signed measure, not a measure.
@@ -12410,6 +12438,11 @@ fn contains_opaque_value_source(inf: &Inferencer<'_, '_>, node: NodeId) -> bool 
 fn decimal_literal(node: &Node) -> Option<(i128, u32)> {
     match node {
         Node::Lit(Scalar::Int(n)) => Some((*n as i128, 0)),
+        Node::Lit(Scalar::Decimal(text)) => {
+            let (digits, point) = flatppl_core::decimal::parts(text);
+            let scale = (digits.len() as i64).checked_sub(point?)?;
+            Some((digits.parse().ok()?, scale.try_into().ok()?))
+        }
         Node::Lit(Scalar::Real(r)) if r.is_finite() => {
             // `{}` on an f64 is the shortest decimal that round-trips, i.e. what
             // the model wrote, and never exponent notation.
@@ -12469,7 +12502,7 @@ fn is_complement_of(inf: &Inferencer<'_, '_>, part: NodeId, whole_minus: NodeId)
     if op != BuiltinId::Sub || c.args.len() != 2 || !c.named.is_empty() {
         return false;
     }
-    let subtrahend_is_one = match inf.module.node(c.args[0]) {
+    let subtrahend_is_one = match inf.module.authored_node(c.args[0]) {
         Node::Lit(Scalar::Int(n)) => *n == 1,
         Node::Lit(Scalar::Real(r)) => *r == 1.0,
         _ => false,

@@ -159,7 +159,7 @@ fn render_node(module: &Module, id: NodeId) -> String {
                     }
                 }
             },
-            RenderStep::Node(id) => match module.node(id) {
+            RenderStep::Node(id) => match module.authored_node(id) {
                 Node::Lit(lit) => out.push_str(&render_scalar(lit)),
                 Node::Const(sym) => out.push_str(module.resolve(*sym)),
                 Node::Hole => out.push('_'),
@@ -198,6 +198,7 @@ fn render_node(module: &Module, id: NodeId) -> String {
 
 fn render_scalar(lit: &Scalar) -> String {
     match lit {
+        Scalar::BigInt(text) | Scalar::Decimal(text) => text.to_string(),
         // Its unsigned magnitude exceeds the largest integer atom.
         Scalar::Int(i64::MIN) => format!("(sub (neg {}) 1)", i64::MAX),
         Scalar::Int(n) if *n < 0 => format!("(neg {})", -n),
