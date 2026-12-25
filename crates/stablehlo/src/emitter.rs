@@ -821,7 +821,16 @@ impl<'m> Emitter<'m> {
             let (re, im) = crate::complex::binary_parts(self, op, left, right);
             return self.join_complex(&re, &im);
         }
-        let target = if elem_rank(a.elem) >= elem_rank(b.elem) {
+        // §03 embeds booleans as 0 and 1 in arithmetic. Even a pair
+        // of predicates needs integer width for the sum or difference.
+        let target = if a.elem == ElemKind::Bool
+            && b.elem == ElemKind::Bool
+            && matches!(
+                op,
+                "stablehlo.add" | "stablehlo.subtract" | "stablehlo.multiply"
+            ) {
+            ElemKind::Int
+        } else if elem_rank(a.elem) >= elem_rank(b.elem) {
             a.elem
         } else {
             b.elem
@@ -955,6 +964,10 @@ impl<'m> Emitter<'m> {
     }
 
     pub fn neg(&mut self, a: &Value) -> Value {
+        if a.elem == ElemKind::Bool {
+            let integer = self.convert(a, ElemKind::Int);
+            return self.unary("stablehlo.negate", &integer);
+        }
         self.unary("stablehlo.negate", a)
     }
     pub fn log(&mut self, a: &Value) -> Value {
@@ -967,6 +980,10 @@ impl<'m> Emitter<'m> {
         self.unary_real("stablehlo.sqrt", a)
     }
     pub fn abs(&mut self, a: &Value) -> Value {
+        // Both absolute value and squaring preserve 0 and 1.
+        if a.elem == ElemKind::Bool {
+            return self.convert(a, ElemKind::Real);
+        }
         if a.elem == ElemKind::Complex {
             let (re, im) = crate::complex::split(self, a);
             return crate::complex::magnitude(self, &re, &im);
@@ -1045,6 +1062,10 @@ impl<'m> Emitter<'m> {
     /// polymorphic through [`Emitter::mul`], so an integer operand keeps an
     /// integer square.
     pub fn abs2(&mut self, a: &Value) -> Value {
+        // Both absolute value and squaring preserve 0 and 1.
+        if a.elem == ElemKind::Bool {
+            return self.convert(a, ElemKind::Real);
+        }
         if a.elem == ElemKind::Complex {
             let (re, im) = crate::complex::split(self, a);
             return crate::complex::squared_magnitude(self, &re, &im);

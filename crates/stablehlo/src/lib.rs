@@ -362,6 +362,8 @@ impl EmitOptions {
 /// pyhf helpers, so a source derivative reads their portable bodies.
 const SOURCE_DERIVATIVE_RETAINED: &[MemberId] = &[
     MemberId::SpecialFunctions(SpecialFunctions::LogNdtr),
+    MemberId::SpecialFunctions(SpecialFunctions::LogGammainc),
+    MemberId::SpecialFunctions(SpecialFunctions::LogGammaincc),
     MemberId::Splines(Splines::InterpLinear),
     MemberId::Splines(Splines::InterpCubic),
     MemberId::Splines(Splines::InterpPchip),
@@ -443,6 +445,8 @@ pub const LOWERING_OPTIONS: flatppl_determinizer::LoweringOptions<'static> =
         }),
         retain_standard_functions: &[
             MemberId::SpecialFunctions(SpecialFunctions::LogNdtr),
+            MemberId::SpecialFunctions(SpecialFunctions::LogGammainc),
+            MemberId::SpecialFunctions(SpecialFunctions::LogGammaincc),
             MemberId::Splines(Splines::InterpLinear),
             MemberId::Splines(Splines::InterpCubic),
             MemberId::Splines(Splines::InterpPchip),
