@@ -18,7 +18,9 @@
 //! a host build.
 
 pub mod bundle;
+mod identity;
 pub use bundle::{ZipBundle, pack_bundle};
+pub use identity::graph_hash_str;
 mod derivatives;
 pub use derivatives::expand_derivatives_str;
 mod inference;
@@ -232,6 +234,16 @@ mod wasm {
     #[wasm_bindgen]
     pub fn export_math(request: &str) -> Result<String, JsError> {
         super::export_math_str(request).map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen]
+    pub fn input_digest(bytes: &[u8]) -> String {
+        flatppl_graph_hash::digest_bytes(bytes)
+    }
+
+    #[wasm_bindgen]
+    pub fn graph_hash(request: &str) -> Result<String, JsError> {
+        super::graph_hash_str(request).map_err(|error| JsError::new(&error))
     }
 
     #[wasm_bindgen]
