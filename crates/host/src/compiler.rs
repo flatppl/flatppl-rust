@@ -544,7 +544,10 @@ impl LoadedModule {
                 self.source(),
             )
         })?;
-        crate::load_fixed_data(&mut lowered, |source| self.read_data(source)).map_err(|error| {
+        crate::load_fixed_data_for_dtype(&mut lowered, options.dtype, |source| {
+            self.read_data(source)
+        })
+        .map_err(|error| {
             // Lowering appends nodes and never renumbers, so only nodes of the
             // typed root module index its source.
             let node = error.node.filter(|id| id.index() < typed.node_count());
@@ -797,7 +800,7 @@ impl Context {
             Diagnostic::new("prepare_normal_coordinate", module.source_name(), message)
         };
         let (mut lowered, _) = self.analyze_model(module, data_inputs)?;
-        crate::load_fixed_data(&mut lowered, |source| module.read_data(source))
+        crate::load_fixed_data_for_dtype(&mut lowered, dtype, |source| module.read_data(source))
             .map_err(|error| fail(error.to_string()))?;
         let precision = real_precision(dtype);
         let plan = flatppl_determinizer::prepare_normal_coordinate_at_path(
@@ -830,7 +833,7 @@ impl Context {
             Diagnostic::new("prepare_normal_coordinates", module.source_name(), message)
         };
         let (mut lowered, _) = self.analyze_model(module, data_inputs)?;
-        crate::load_fixed_data(&mut lowered, |source| module.read_data(source))
+        crate::load_fixed_data_for_dtype(&mut lowered, dtype, |source| module.read_data(source))
             .map_err(|error| fail(error.to_string()))?;
         let precision = real_precision(dtype);
         let plan = flatppl_determinizer::prepare_normal_coordinates(
