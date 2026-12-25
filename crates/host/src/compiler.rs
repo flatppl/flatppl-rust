@@ -14,10 +14,10 @@ use flatppl_pyhf::PyhfOptions;
 use flatppl_stablehlo::{BatchSpec, Dtype, EmitOptions, RulePolicy};
 use serde::Serialize;
 
-use crate::Constant;
 use crate::export::{Export, emit_prepared, emit_query};
 use crate::inspect::{self, BindingKind, Domain, InputInfo};
 use crate::posterior::{PosteriorTrace, PosteriorUpdate};
+use crate::{Constant, DerivativeMode};
 
 fn real_precision(dtype: Dtype) -> flatppl_determinizer::RealPrecision {
     match dtype {
@@ -289,7 +289,7 @@ impl LoadedModule {
         options: &EmitOptions,
         rules: &RulePolicy,
     ) -> Result<Export, Diagnostic> {
-        self.compile_export(options, None, false, rules)
+        self.compile_export(options, None, false, rules, &[])
     }
 
     /// Compile independent calls over explicit host batch axes.
@@ -308,7 +308,7 @@ impl LoadedModule {
         batch: &BatchSpec,
         rules: &RulePolicy,
     ) -> Result<Export, Diagnostic> {
-        self.compile_export(options, Some(batch), false, rules)
+        self.compile_export(options, Some(batch), false, rules, &[])
     }
 
     /// Compile fixed-data likelihood summaries into an optional zero-input
@@ -323,7 +323,7 @@ impl LoadedModule {
         options: &EmitOptions,
         rules: &RulePolicy,
     ) -> Result<Export, Diagnostic> {
-        self.compile_export(options, None, true, rules)
+        self.compile_export(options, None, true, rules, &[])
     }
 
     /// Batch a prepared score. The batch spec covers every physical argument,
@@ -343,7 +343,30 @@ impl LoadedModule {
         batch: &BatchSpec,
         rules: &RulePolicy,
     ) -> Result<Export, Diagnostic> {
-        self.compile_export(options, Some(batch), true, rules)
+        self.compile_export(options, Some(batch), true, rules, &[])
+    }
+
+    /// Apply source derivatives in order to the live part of a query.
+    /// Tangent and cotangent inputs precede any shared fixed-data summaries.
+    pub fn compile_source(
+        &self,
+        options: &EmitOptions,
+        batch: Option<&BatchSpec>,
+        prepare_fixed_data: bool,
+        derivatives: &[(DerivativeMode, Vec<String>)],
+    ) -> Result<Export, Diagnostic> {
+        let options = EmitOptions {
+            source_derivative: true,
+            restrict_enzyme_compatible: false,
+            ..*options
+        };
+        self.compile_export(
+            &options,
+            batch,
+            prepare_fixed_data,
+            &RulePolicy::default(),
+            derivatives,
+        )
     }
 
     fn compile_export(
@@ -352,11 +375,12 @@ impl LoadedModule {
         batch: Option<&BatchSpec>,
         prepare_fixed_data: bool,
         rules: &RulePolicy,
+        derivatives: &[(DerivativeMode, Vec<String>)],
     ) -> Result<Export, Diagnostic> {
         if options.lowering_options().share_normal_scale
             && let Some(score) = &self.shared_normal_scale_score
         {
-            return score.compile_export(options, batch, prepare_fixed_data, rules);
+            return score.compile_export(options, batch, prepare_fixed_data, rules, derivatives);
         }
         let typed = &self.typed;
         let lowered = self.lower_query(options, None, rules)?;
@@ -378,17 +402,37 @@ impl LoadedModule {
         } else {
             None
         };
+        // Differentiate the prepared score, keeping the summary arguments fixed.
+        // Its output tuple, unlike the primal's, supplies its own ABI names.
+        let source = derivatives.is_empty().then_some(typed);
+        let differentiate = |mut score: Module| {
+            let lowering = options.lowering_options();
+            for (mode, names) in derivatives {
+                let wrt: Vec<_> = names.iter().map(String::as_str).collect();
+                let transform = match mode {
+                    DerivativeMode::Gradient => flatppl_autodiff::gradient_with_options,
+                    DerivativeMode::Jvp => flatppl_autodiff::jvp_with_options,
+                    DerivativeMode::Vjp => flatppl_autodiff::vjp_with_options,
+                };
+                score = transform(&score, &wrt, &lowering)
+                    .map_err(|error| locate("autodiff", error.node, error.to_string()))?;
+            }
+            Ok::<_, Diagnostic>(score)
+        };
         match split {
-            Some(prepared) => {
-                emit_prepared(prepared, typed, options, batch, rules, self.chart_density)
+            Some(mut prepared) => {
+                drop(lowered);
+                prepared.score = differentiate(prepared.score)?;
+                emit_prepared(prepared, source, options, batch, rules, self.chart_density)
             }
             None => emit_query(
-                lowered,
-                Some(typed),
+                differentiate(lowered)?,
+                source,
                 options,
                 batch,
                 rules,
                 self.chart_density,
+                &[],
             ),
         }
         .map_err(|e| locate("stablehlo", e.node, e.msg))
