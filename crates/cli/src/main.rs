@@ -1699,7 +1699,14 @@ fn determinize_cmd(
     }
     let mut lowered =
         lowered.map_err(|e| Failure::Refuse(refuse_message(input, &source, &module, &e)))?;
-    load_fixed_data(&mut lowered, &resolver, input, &source, &module)?;
+    load_fixed_data(
+        &mut lowered,
+        &resolver,
+        input,
+        &source,
+        &module,
+        flatppl_host::Dtype::F64,
+    )?;
     if let Some((path, data_inputs)) = preparation {
         if !sufficient_statistics {
             return Err(Failure::Usage(
@@ -1777,7 +1784,14 @@ fn autodiff_cmd(
         lower_expression_requests(&surface, &bundle, None, &options, &RulePolicy::default())?;
     let mut lowered = flatppl_autodiff::determinize_query_with_options(&surface, &bundle, &options)
         .map_err(|e| Failure::Refuse(refuse_message(input, &source, &surface, &e)))?;
-    load_fixed_data(&mut lowered, &resolver, input, &source, &surface)?;
+    load_fixed_data(
+        &mut lowered,
+        &resolver,
+        input,
+        &source,
+        &surface,
+        flatppl_host::Dtype::F64,
+    )?;
     if explain_rules {
         // Report the keys before the transform, so a refusal still names them.
         let wrt: Vec<_> = wrt.iter().map(String::as_str).collect();
@@ -1946,7 +1960,7 @@ fn stablehlo_cmd(
     }
     let mut lowered =
         lowered.map_err(|e| Failure::Refuse(refuse_message(input, &source, &module, &e)))?;
-    load_fixed_data(&mut lowered, &resolver, input, &source, &module)?;
+    load_fixed_data(&mut lowered, &resolver, input, &source, &module, opts.dtype)?;
     #[cfg(feature = "autodiff")]
     if source_ad {
         lowered = differentiate(&lowered, ad.0, ad.1, &lowering)?;
@@ -2080,7 +2094,14 @@ fn stan_cmd(
                 .map(|data| loaded.intern(&data.binding))
                 .collect();
             flatppl_core::graph::retain_reachable(&mut loaded, &roots);
-            load_fixed_data(&mut loaded, &resolver, input, &source, &module)?;
+            load_fixed_data(
+                &mut loaded,
+                &resolver,
+                input,
+                &source,
+                &module,
+                flatppl_host::Dtype::F64,
+            )?;
             flatppl_stan::complete_data(&mut program, &loaded).map_err(refuse)?;
         }
         let json = serde_json::Value::Object(program.data.clone());
@@ -2113,9 +2134,10 @@ fn load_fixed_data(
     input: &Path,
     source: &str,
     surface: &flatppl_core::Module,
+    dtype: flatppl_host::Dtype,
 ) -> Result<(), Failure> {
     use flatppl_core::Idx;
-    flatppl_host::load_fixed_data(module, |source| {
+    flatppl_host::load_fixed_data_for_dtype(module, dtype, |source| {
         resolver
             .read_bytes(&Location::parse(source))
             .map_err(|error| match error {
