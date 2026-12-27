@@ -462,8 +462,12 @@ fn bind_inputs(
     // Rebuild that structure from the declared schema once, retaining the
     // projection bindings above for callers that read individual leaves.
     for ((_, node), field) in declared.iter().zip(inputs) {
-        if matches!(field.value, Schema::Record { .. } | Schema::Table { .. }) {
-            let path = input_path(module, *node, roots, paths).expect("declared input path");
+        let path = input_path(module, *node, roots, paths).expect("declared input path");
+        if matches!(field.value, Schema::Tensor { .. }) {
+            // Per-cell density builders resolve references before reading the tensor.
+            let target = module.alias_target(path.0).expect("declared input binding");
+            emitter.bind(module.binding(target).rhs, values[&path].clone());
+        } else if matches!(field.value, Schema::Record { .. } | Schema::Table { .. }) {
             let Lowered::Record(fields) = input_value(&field.value, &path, values) else {
                 unreachable!("record and table schemas lower to records")
             };

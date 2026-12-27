@@ -7793,8 +7793,9 @@ fn refuse_aggregate_operand<'a>(
     None
 }
 
-/// A placeholder can still introduce collection axes. Set expressions have
-/// type Any but denote one set, even when its elements are arrays.
+/// A placeholder can still introduce collection axes. Sets and built-in
+/// callables (including kernel tags in lowered densities) also have type
+/// Any, but §04 holds them constant across the broadcast.
 fn unresolved_broadcast_axes(
     inf: &mut Inferencer<'_, '_>,
     args: &[ArgInfo],
@@ -7804,10 +7805,15 @@ fn unresolved_broadcast_axes(
         .map(|(id, ty, _)| (*id, ty))
         .chain(named.iter().map(|(_, id, ty, _)| (*id, ty)))
         .any(|(id, ty)| match ty {
-            Type::Any => matches!(
-                set_expr_valueset(inf, Some(id)),
-                ValueSet::Unknown | ValueSet::Deferred
-            ),
+            Type::Any => {
+                let operand = resolve_binding_refs(inf, id);
+                !matches!(inf.module.node(operand), Node::Const(_))
+                    && inf.module_catalogue_ref(operand).is_none()
+                    && matches!(
+                        set_expr_valueset(inf, Some(operand)),
+                        ValueSet::Unknown | ValueSet::Deferred
+                    )
+            }
             Type::Deferred | Type::Var(_) | Type::TVector { .. } => true,
             _ => false,
         })
