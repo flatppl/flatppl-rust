@@ -6801,7 +6801,9 @@ fn lower_normalize(
         let log_z = normalizer?;
         let density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
-        return Ok(normalized_logdensity(m, density, log_z));
+        // The general mass route has the same domain as a closed-form
+        // sum, including mixtures with an implicit unit weight.
+        return Ok(checked_mass_ratio(m, density, log_z));
     }
 
     // No closed-form or numerical rule covers this measure.

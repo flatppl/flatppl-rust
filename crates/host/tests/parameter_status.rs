@@ -33,6 +33,12 @@ fn mapped_measure_gradients_keep_the_mass_check() {
             "logdensityof(K.(p), [0.7, 0.2, -0.4])",
         ),
         (
+            "w = elementof(reals)\n\
+             m ~ normalize(superpose(weighted(w, Normal(0.0, 1.0)), Normal(1.0, 1.0)))\n\
+             K = kernelof(m, w = w)",
+            "logdensityof(K.(p), [0.7, 0.2, -0.4])",
+        ),
+        (
             "f = w -> totalmass(truncate(iid(Normal(0.0, w), 2), ordered(2)))",
             "sum(f.(p))",
         ),
