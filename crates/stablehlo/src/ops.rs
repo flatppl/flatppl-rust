@@ -1960,6 +1960,7 @@ fn lower_ifelse(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, E
         return choice;
     }
     let c = lower_predicate(e, c, "ifelse condition")?;
+    e.check_measure_guard(id, &c);
     // The two BRANCHES must share an orientation: selecting between a row and a
     // column is not defined, and neither the `broadcast_pair` below nor
     // `Emitter::select` can see the difference (both are `tensor<nxf32>`).

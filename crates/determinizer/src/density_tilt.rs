@@ -150,7 +150,7 @@ fn valid_parameters(m: &mut Module, checks: Vec<Check>) -> Option<NodeId> {
 /// A normalized type alone does not establish that its divisor exists.
 /// Some(false) is a zero mass, admissible as a summand. None leaves the
 /// normalization unproved, so a mass query must not erase the constructor.
-fn finite_mass_positive(m: &mut Module, node: NodeId) -> Option<bool> {
+pub(super) fn finite_mass_positive(m: &mut Module, node: NodeId) -> Option<bool> {
     let node = resolve_ref_chain(m, node).0;
     if matches!(
         known_type(m, node),
@@ -508,7 +508,7 @@ pub(super) fn ordered_log_factorial(m: &mut Module, node: NodeId, purpose: Use) 
         };
     }
     Some(match valid {
-        Some(valid) => exponential_tilt::guard(m, correction, valid),
+        Some(valid) => exponential_tilt::checked_mass(m, correction, valid),
         None => correction,
     })
 }

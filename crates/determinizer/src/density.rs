@@ -6125,7 +6125,11 @@ fn zero_measure(m: &mut Module, law: NodeId, check: MassCheck) -> bool {
         {
             zero_measure(m, *inner, check)
         }
-        (Some(BuiltinId::Truncate), [inner, _]) => zero_measure(m, *inner, check),
+        (Some(BuiltinId::Truncate), [inner, _]) => {
+            zero_measure(m, *inner, check)
+                || (matches!(check, MassCheck::CannotNormalize)
+                    && tilt::finite_mass_positive(m, node) == Some(false))
+        }
         (Some(BuiltinId::Normalize), [inner]) if matches!(check, MassCheck::At(_)) => {
             zero_measure(m, *inner, check)
         }
@@ -6521,7 +6525,7 @@ fn lower_normalize(
     if let Some((log_z, true)) = composite_log_mass(m, m_inner_resolved)? {
         let density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
-        return Ok(normalized_logdensity(m, density, log_z));
+        return Ok(checked_mass_ratio(m, density, log_z));
     }
 
     // Closed-form Z for a truncated univariate measure: Z = CDF(hi) − CDF(lo),
@@ -6571,14 +6575,14 @@ fn lower_normalize(
         let density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
         let log_z = log_nonnegative_mass(m, mass);
-        return Ok(normalized_logdensity(m, density, log_z));
+        return Ok(checked_mass_ratio(m, density, log_z));
     }
 
     if let Some((base, lo, hi)) = truncate_shape
         && let Some(log_z) = integral::positive_count_log_mass(m, base, lo, hi)
     {
         let density = lower_measure_density(m, m_inner, v)?;
-        return Ok(normalized_logdensity(m, density, log_z));
+        return Ok(checked_mass_ratio(m, density, log_z));
     }
     // A discrete law keeps the atoms of S, a static interval or a §03 named set.
     if let Some((base, lo, hi)) = integral::discrete_truncate(m, m_inner_resolved)
@@ -6586,7 +6590,7 @@ fn lower_normalize(
     {
         let density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
-        return Ok(graph::call(m, BuiltinId::Sub, &[density, log_z]));
+        return Ok(checked_mass_ratio(m, density, log_z));
     }
 
     if non_interval_truncation_set {
@@ -6745,7 +6749,7 @@ fn lower_normalize(
             Some(logs) => graph::call(m, BuiltinId::Logsumexp, &[logs]),
             None => graph::call(m, BuiltinId::Log, &[z]),
         };
-        return Ok(graph::call(m, BuiltinId::Sub, &[sup_density, log_z]));
+        return Ok(normalized_mixture_density(m, sup_density, z, log_z));
     }
 
     // Proper components have unit mass, so the normalizer sums the weights
@@ -6754,7 +6758,7 @@ fn lower_normalize(
         let mix_density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
         let log_z = graph::call(m, BuiltinId::Log, &[z]);
-        return Ok(graph::call(m, BuiltinId::Sub, &[mix_density, log_z]));
+        return Ok(normalized_mixture_density(m, mix_density, z, log_z));
     }
 
     // Closed-form Z for a POLYNOMIAL DENSITY over a bounded interval:
@@ -6808,6 +6812,28 @@ fn lower_normalize(
                  `totalmass` is not FlatPDL"
             .to_string(),
     })
+}
+
+fn normalized_mixture_density(m: &mut Module, density: NodeId, z: NodeId, log_z: NodeId) -> NodeId {
+    // Keep a proved positive sum in its original form. A sum of live
+    // component masses can vanish even when each summand is admissible.
+    if crate::canon::fixed_sign(m, z).is_some_and(|sign| sign.is_gt()) {
+        return graph::call(m, BuiltinId::Sub, &[density, log_z]);
+    }
+    checked_mass_ratio(m, density, log_z)
+}
+
+fn checked_mass_ratio(m: &mut Module, density: NodeId, log_z: NodeId) -> NodeId {
+    let score = graph::call(m, BuiltinId::Sub, &[density, log_z]);
+    with_normalizer_check(m, score, log_z)
+}
+
+fn with_normalizer_check(m: &mut Module, value: NodeId, log_z: NodeId) -> NodeId {
+    if static_real(m, log_z).is_some_and(f64::is_finite) {
+        return value;
+    }
+    let finite = graph::call(m, BuiltinId::Isfinite, &[log_z]);
+    exponential_tilt::checked_mass(m, value, finite)
 }
 
 fn normalized_logdensity(m: &mut Module, density: NodeId, log_z: NodeId) -> NodeId {
@@ -11779,6 +11805,20 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
 
     if let Some(mass) = recognize_markov_ksuperpose(m, node) {
         return Some(mass);
+    }
+
+    // The unit-mass identity for normalize applies only when its denominator
+    // exists. Retain the same check as the score for an exact mass expression.
+    if let Some(&inner) =
+        graph::expect_call(m, node, BuiltinId::Normalize).and_then(|call| call.args.first())
+    {
+        check_normalization(m, node, inner).ok()?;
+        if tilt::finite_mass_positive(m, inner) != Some(true)
+            && let Some((log_z, _)) = composite_log_mass(m, inner).ok()?
+        {
+            let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
+            return Some(with_normalizer_check(m, one, log_z));
+        }
     }
 
     if matches!(
