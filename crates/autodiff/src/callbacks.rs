@@ -787,6 +787,9 @@ impl Scope<'_> {
         if let Some(cell) = self.lifted.get(&node) {
             return Some(cell.clone());
         }
+        // The lifted arithmetic supplies the derivative. The original
+        // scalar conditional also reports an invalid mass for its row.
+        self.retain_primal |= self.module.is_measure_guard(node);
         let cell = if !self.depends(node, 0)? && self.module.type_of(node).is_some_and(scalar) {
             Cell::scalar(node)
         } else {
