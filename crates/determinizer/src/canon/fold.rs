@@ -1022,14 +1022,14 @@ fn fold_scalar(
             _ => None,
         };
         if let (Some(a), Some(b)) = (as_f(l), as_f(r)) {
-            let rf = match op.as_str() {
+            let rf = canonical_real(match op.as_str() {
                 "add" => a + b,
                 "sub" => a - b,
                 "mul" => a * b,
                 "divide" => a / b,
                 "pow" if is_whole_small(b) => a.powi(b as i32),
                 _ => return None,
-            };
+            });
             // Keep a nonzero product or quotient available to log-density
             // lowering even if the corresponding real literal underflows.
             if rf == 0.
@@ -1065,11 +1065,11 @@ fn fold_scalar(
         && c.named.is_empty()
         && let Some(Scalar::Real(a)) = &child_scalars[0]
     {
-        let r = match op.as_str() {
+        let r = canonical_real(match op.as_str() {
             "neg" => -a,
             "sqrt" => a.sqrt(),
             _ => return None,
-        };
+        });
         // A negative `neg` result means `id` is already the canonical
         // `(neg <positive>)` shape (§11 "Literal values"): replacing it
         // here would just rebuild that same shape under a fresh id every
@@ -1084,6 +1084,12 @@ fn fold_scalar(
         return Some(Scalar::Real(r));
     }
     None
+}
+
+// Arithmetic can produce either sign of NaN. Use one NaN before caching the
+// result or deciding whether its sign needs a negation in the graph.
+fn canonical_real(value: f64) -> f64 {
+    if value.is_nan() { f64::NAN } else { value }
 }
 
 /// Materialize a real fold result as canonical IR: §11 "Literal values"
