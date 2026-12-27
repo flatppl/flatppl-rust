@@ -35,6 +35,17 @@ pub(crate) struct PositiveDefiniteFactor {
 const MAX_STATIC_FACTOR: usize = 64;
 
 impl Emitter<'_> {
+    pub(crate) fn check_measure_guard(&mut self, id: NodeId, valid: &Value) {
+        if self.m.is_measure_guard(id)
+            && !self
+                .constants
+                .get(&valid.ssa)
+                .is_some_and(|values| values.iter().all(|v| matches!(v, Scalar::Bool(true))))
+        {
+            self.record_parameter_validity(valid);
+        }
+    }
+
     pub(crate) fn record_parameter_validity(&mut self, valid: &Value) {
         if self.check_parameters {
             self.record_runtime_error(valid, PARAMETER_DOMAIN_STATUS);

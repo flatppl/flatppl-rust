@@ -794,7 +794,9 @@ impl<'a> Project<'a> {
                 return Some(i);
             }
         }
-        let allowed = !boundary && (!stochastic || stan_matrix || glm);
+        // A measure guard also reports a failed predicate to the caller.
+        // Rewriting it as an ordinary ifelse can discard that check.
+        let allowed = !boundary && !m.is_measure_guard(id) && (!stochastic || stan_matrix || glm);
         let term = match m.node(id) {
             Node::Lit(Scalar::Bool(b)) if allowed => Term::Boolean(*b),
             Node::Lit(Scalar::Real(x)) if allowed => Term::Real(x.to_bits() as i64),

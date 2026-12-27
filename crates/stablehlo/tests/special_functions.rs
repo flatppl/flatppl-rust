@@ -403,6 +403,35 @@ fn normal_log_cdf_compacts_only_fixed_infinite_lanes() {
 }
 
 #[test]
+fn interval_integration_keeps_the_declared_result_arity() {
+    let source = "lo = -0.3\nhi = inf\nx = 0.4\ninputs = (lo, hi, x)\n\
+                  outputs = logdensityof(normalize(truncate(Gamma(2, 1.3), interval(lo, hi))), x)";
+    let options = EmitOptions {
+        integration: Some(Default::default()),
+        ..Default::default()
+    };
+    let m = determinize_with(source, &options.lowering_options());
+    let out = flatppl_stablehlo::emit(&m, Mode::LogDensity, &options).unwrap();
+    assert!(!out.contains("flatppl.runtime_status"), "{out}");
+}
+
+#[test]
+fn ordered_truncated_elements_emit_without_quadrature() {
+    for (law, cut) in [
+        ("Gamma(2.0, 1.0)", "interval(0.0, 1.0)"),
+        ("Gamma(2.5, 1.0)", "interval(90.0, 91.0)"),
+        ("Uniform(interval(0.0, 2.0))", "interval(0.05, 0.5)"),
+    ] {
+        let source = format!(
+            "x = elementof(ordered(3))\ninputs = x\n\
+             d = normalize(truncate({law}, {cut}))\n\
+             outputs = logdensityof(tilt(iid(d, 3), Lebesgue(ordered(3))), x)"
+        );
+        emit_with(&source, Mode::LogDensity, Dtype::F64).unwrap();
+    }
+}
+
+#[test]
 fn normal_interval_mass_uses_only_endpoint_cdfs() {
     let source = "\
 mu = elementof(reals)

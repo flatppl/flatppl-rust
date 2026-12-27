@@ -110,6 +110,17 @@ fn integer_values_have_no_derivative_coordinate() {
 }
 
 #[test]
+fn a_single_categorical_observation_differentiates_the_selected_log_probability() {
+    // d log(p[2]) / dp[2] = 1 / 0.5. The other entries do not enter the score.
+    for law in ["Categorical.([p])", "iid(Categorical(p), 1)"] {
+        let source = format!(
+            "p = [0.25, 0.5, 0.25]\nscore = logdensityof({law}, [2])\noutputs = gradient(score, p).p\n"
+        );
+        close(&folded(&source), &[0.0, 2.0, 0.0], law);
+    }
+}
+
+#[test]
 fn nested_products_give_the_derivatives_of_a_cube() {
     // y = x^3 at x = 2: y' = 12, y'' = 12, y''' = 6.
     let cube = "x = 2.0\ny = x * x * x\n";

@@ -12,7 +12,9 @@ pub(crate) use flatppl_core::graph::retain_reachable;
 mod flatten;
 pub(crate) use flatten::{authored_container, project, project_tuple};
 mod fold;
-pub(crate) use fold::folded_scalar;
+pub(crate) use fold::{
+    FoldedWeight, fixed_cmp, fixed_sign, folded_scalar, folded_weight, nonzero_tiny, positive_tiny,
+};
 mod inline;
 pub(crate) use inline::{
     expand_composed_call, inline_expression, inline_user_calls, normalize_call_wrappers,

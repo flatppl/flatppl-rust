@@ -102,6 +102,45 @@ fn source_gradient_keeps_query_inputs_and_appends_derivatives_in_request_order()
 }
 
 #[test]
+fn singleton_density_gradients_keep_the_parameter_shape() {
+    for (domain, score, shape) in [
+        (
+            "cartpow(stdsimplex(3),1)",
+            "logdensityof(Categorical.(p),[2])",
+            &[1, 3][..],
+        ),
+        (
+            "stdsimplex(3)",
+            "logdensityof(iid(Categorical(p),1),[2])",
+            &[3],
+        ),
+        (
+            "cartpow(cartpow(reals,3),1)",
+            "logdensityof(MvNormal.(p,[eye(3)]),[[0.0,1.0,2.0]])",
+            &[1, 3],
+        ),
+    ] {
+        let source = format!("p=elementof({domain})\ninputs=p\noutputs={score}");
+        let grad = Context::default()
+            .parse(&source, None, None)
+            .unwrap()
+            .compile_source(
+                &EmitOptions::default(),
+                None,
+                true,
+                &[(DerivativeMode::Gradient, vec!["p".into()])],
+            )
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        let output = serde_json::to_value(&grad.output).unwrap();
+        assert_eq!(
+            output["items"][1]["shape"],
+            serde_json::json!(shape),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn derivative_counts_fixed_pairs_but_keeps_live_selectors() {
     let source = format!(
         "p=elementof(cartpow(stdsimplex(3),2))\nrows={:?}\ny={:?}\ninputs=p\noutputs=logdensityof(Categorical.(p[rows]),y)",

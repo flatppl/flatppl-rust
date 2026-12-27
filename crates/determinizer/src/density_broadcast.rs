@@ -656,6 +656,60 @@ pub(crate) fn flat_coordinates(m: &mut Module, index: NodeId, shape: &[u32]) -> 
     coordinates
 }
 
+/// Specialize a score callback at its cell types before choosing the
+/// reduction. Its inputs can be vectors even when each call is scalar.
+pub(super) fn apply_cell_score(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    let c = graph::expect_call(m, id, BuiltinId::Broadcast)?;
+    let (&head, args) = c.args.split_first()?;
+    let args = args.to_vec();
+    let named: Vec<_> = c.named.iter().map(|n| (n.name, n.value)).collect();
+    let bound = bind_call(m, CallHead::User(head), &args, &named).ok()?;
+    let query = crate::kernel::reduce_kernel_application(m, bound.measure)?;
+    let Node::Call(c) = m.node(query) else {
+        return None;
+    };
+    let [base, point] = *c.args else { return None };
+    let op = c.head.builtin()?;
+    if !matches!(op, BuiltinId::Logdensityof | BuiltinId::Densityof) {
+        return None;
+    }
+    let mut score = lower_measure_density(m, base, point).ok()?;
+    if op == BuiltinId::Densityof {
+        score = graph::call(m, BuiltinId::Exp, &[score]);
+    }
+    if bound.inputs.is_empty() {
+        return Some(score);
+    }
+    let rank = broadcast_collection_shape(m, &bound.args)?.len();
+    Some(map_body(m, score, bound.inputs, bound.args, rank))
+}
+
+fn product_cell(m: &mut Module, id: NodeId) -> Option<BoundCall> {
+    let c = graph::expect_call(m, id, BuiltinId::Broadcast)?;
+    let (&head, args) = c.args.split_first()?;
+    crate::kernel::resolve_reified(m, head)?;
+    let args = args.to_vec();
+    let named: Vec<_> = c.named.iter().map(|n| (n.name, n.value)).collect();
+    bind_call(m, CallHead::User(head), &args, &named).ok()
+}
+
+pub(super) fn cell_measure(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    Some(product_cell(m, id)?.measure)
+}
+
+/// Broadcasting a measure callable forms the independent product of the
+/// cell laws. Its mass is the product over the broadcast axes only.
+pub(super) fn product_mass(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    let bound = product_cell(m, id)?;
+    let mass = closed_form_totalmass(m, bound.measure)?;
+    if bound.inputs.is_empty() {
+        return Some(mass);
+    }
+    let rank = broadcast_collection_shape(m, &bound.args)?.len();
+    let terms = map_body(m, mass, bound.inputs, bound.args, rank);
+    Some(graph::call(m, BuiltinId::Prod, &[terms]))
+}
+
 struct BoundCall {
     measure: NodeId,
     inputs: Vec<(Symbol, Ref)>,

@@ -673,6 +673,16 @@ pub(crate) fn lower_interval_mass(
         unreachable!("kernel_and_input returns a constructor tag");
     };
     let ctor = m.const_ref(kernel).and_then(CatalogueId::of_const);
+    if ctor == Some(CatalogueId::Base(BuiltinId::Dist(DistId::Uniform)))
+        && let Some((a, b)) = bounds(m, base)
+    {
+        let (left, right) = intersect_bin_interval(m, lo, hi, a, b);
+        let width = graph::call(m, BuiltinId::Sub, &[right, left]);
+        let length = graph::call(m, BuiltinId::Sub, &[b, a]);
+        let log_width = log_nonnegative_mass(m, width);
+        let log_length = graph::call(m, BuiltinId::Log, &[length]);
+        return Ok(graph::call(m, BuiltinId::Sub, &[log_width, log_length]));
+    }
     if ctor == Some(CatalogueId::Base(BuiltinId::Dist(DistId::Normal)))
         && options.retains(MemberId::SpecialFunctions(
             members::SpecialFunctions::LogNdtr,
@@ -733,6 +743,19 @@ pub(crate) fn lower_interval_mass(
         let valid = graph::call(m, BuiltinId::Lt, &[log_z, inf]);
         let nan = m.alloc(Node::Lit(Scalar::Real(f64::NAN)));
         return Ok(graph::call(m, BuiltinId::Ifelse, &[valid, log_z, nan]));
+    }
+    // Keep an explicitly requested interval integration on its original ABI.
+    // The incomplete gamma functions carry a separate convergence status.
+    if ctor == Some(CatalogueId::Base(BuiltinId::Dist(DistId::Gamma)))
+        && options.retains(MemberId::SpecialFunctions(
+            members::SpecialFunctions::LogGammainc,
+        ))
+        && options.retains(MemberId::SpecialFunctions(
+            members::SpecialFunctions::LogGammaincc,
+        ))
+        && let Some(log_mass) = gamma_log_mass(m, input, lo, hi, options.compact_log_cdf_difference)
+    {
+        return Ok(log_mass);
     }
     // Infinite endpoints have constant CDF values. Emitting their location/scale
     // arithmetic would introduce infinity * zero in otherwise finite gradients.
@@ -893,6 +916,58 @@ fn log_survival_gap(m: &mut Module, x: NodeId) -> NodeId {
     graph::call(m, BuiltinId::Ifelse, &[large, zero, log_mass])
 }
 
+/// Gamma(shape, rate) has CDF P(shape, rate*x). In the right tail subtract
+/// survival probabilities instead, before both CDFs round to one.
+fn gamma_log_mass(
+    m: &mut Module,
+    input: NodeId,
+    lo: NodeId,
+    hi: NodeId,
+    compact: bool,
+) -> Option<NodeId> {
+    let shape = find_field(m, input, "shape")?;
+    let rate = find_field(m, input, "rate")?;
+    let alias = graph::special_functions_alias(m);
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.)));
+    let endpoint = |m: &mut Module, x| {
+        let x = graph::call(m, BuiltinId::Max, &[x, zero]);
+        let finite = graph::call(m, BuiltinId::Isfinite, &[x]);
+        let safe = graph::call(m, BuiltinId::Ifelse, &[finite, x, zero]);
+        let scaled = graph::call(m, BuiltinId::Mul, &[rate, safe]);
+        graph::call(m, BuiltinId::Ifelse, &[finite, scaled, x])
+    };
+    let tail = |m: &mut Module, x, upper| {
+        let member = if upper {
+            members::SpecialFunctions::LogGammaincc
+        } else {
+            members::SpecialFunctions::LogGammainc
+        };
+        let callee = graph::member_ref(m, alias, MemberId::SpecialFunctions(member));
+        m.alloc(Node::Call(Call {
+            head: CallHead::User(callee),
+            args: Box::new([shape, x]),
+            named: Box::default(),
+            inputs: None,
+        }))
+    };
+    let a = endpoint(m, lo);
+    let b = endpoint(m, hi);
+    if static_real(m, lo).is_some_and(|x| x <= 0.) {
+        return Some(tail(m, b, false));
+    }
+    if static_real(m, hi) == Some(f64::INFINITY) {
+        return Some(tail(m, a, true));
+    }
+    let right = graph::call(m, BuiltinId::Ge, &[a, shape]);
+    let p_lo = tail(m, a, false);
+    let p_hi = tail(m, b, false);
+    let q_lo = tail(m, a, true);
+    let q_hi = tail(m, b, true);
+    let larger = graph::call(m, BuiltinId::Ifelse, &[right, q_lo, p_hi]);
+    let smaller = graph::call(m, BuiltinId::Ifelse, &[right, q_hi, p_lo]);
+    Some(log_cdf_difference(m, larger, smaller, compact))
+}
+
 fn normal_log_mass(
     m: &mut Module,
     mu: NodeId,
@@ -985,9 +1060,19 @@ fn normal_log_mass_difference(
     let y = graph::call(m, BuiltinId::Ifelse, &[right, lower_inf, y]);
     let log_x = log_cdf(m, x);
     let log_y = log_cdf(m, y);
+    log_cdf_difference(m, log_x, log_y, compact_difference)
+}
+
+fn log_cdf_difference(
+    m: &mut Module,
+    log_x: NodeId,
+    log_y: NodeId,
+    compact_difference: bool,
+) -> NodeId {
     if compact_difference {
         return graph::call(m, BuiltinId::LogCdfDifference, &[log_x, log_y]);
     }
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
     let difference = graph::call(m, BuiltinId::Sub, &[log_y, log_x]);
     let nonempty = graph::call(m, BuiltinId::Lt, &[difference, zero]);
     let minus_one = m.alloc(Node::Lit(Scalar::Real(-1.0)));

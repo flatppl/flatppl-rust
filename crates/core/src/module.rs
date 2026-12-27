@@ -86,6 +86,9 @@ pub struct Module {
     /// Optimizer-generated likelihood choices whose compact arms rely on
     /// their runtime predicates. Kept out of serialized IR.
     guarded_likelihoods: HashSet<NodeId>,
+    /// Generated ifelse nodes whose predicate checks that a measure is defined.
+    /// The portable expression retains its NaN branch without this annotation.
+    measure_guards: HashSet<NodeId>,
     /// Continuous changes of variables. The right operand of each marked
     /// subtraction is a forward log-volume. Never serialized.
     volume_subtractions: HashSet<NodeId>,
@@ -287,6 +290,14 @@ impl Module {
     /// Whether a generated likelihood branch requires lazy evaluation.
     pub fn is_guarded_likelihood(&self, id: NodeId) -> bool {
         self.guarded_likelihoods.contains(&id)
+    }
+
+    pub fn mark_measure_guard(&mut self, id: NodeId) {
+        self.measure_guards.insert(id);
+    }
+
+    pub fn is_measure_guard(&self, id: NodeId) -> bool {
+        self.measure_guards.contains(&id)
     }
 
     pub fn mark_volume_subtraction(&mut self, id: NodeId) {
