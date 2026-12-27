@@ -37,4 +37,4 @@ ureq = { version = "3", optional = true }
 
 # `geteuid` for the cache ownership check.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["user"], optional = true }
+nix = { version = "0.32", default-features = false, features = ["user"], optional = true }
