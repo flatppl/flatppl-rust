@@ -57,9 +57,12 @@ fn tilt_refuses_nonexchangeable_ordering_and_unknown_sum_laws() {
 
 #[test]
 fn joint_vector_component_requires_its_full_slice() {
-    let src = "d = joint(iid(Normal(0.0, 1.0), 2), Normal(0.0, 1.0))";
-    let good = parse_infer(&format!("{src}\nlp = logdensityof(d, [0.5, -0.3, 1.2])"));
-    determinize(&good).expect("two vector slots and a scalar");
+    let src = "d = joint(iid(Normal(0.0, 1.0), 2), iid(Normal(0.0, 1.0), 1))";
+    let mut good =
+        flatppl_syntax::parse(&format!("{src}\nlp = logdensityof(d, [0.5, -0.3, 1.2])")).unwrap();
+    let diagnostics = flatppl_infer::infer(&mut good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    determinize(&good).expect("concatenated vectors of lengths two and one");
     for point in ["[0.5, -0.3]", "[0.5, -0.3, 1.2, 0.9]"] {
         let bad = parse_infer(&format!("{src}\nlp = logdensityof(d, {point})"));
         determinize(&bad).expect_err("wrong total length");
