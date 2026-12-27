@@ -8643,7 +8643,6 @@ fn lower_pushfwd(
             }
             (bij.args[1], bij.args[2], bij.args[0], false)
         } else {
-            refuse_variate_kind_mismatch(m, &domain, v)?;
             // Not an explicit bijection: try analytic synthesis (§06 case 1).
             let carrier = image_carrier(m, m_inner, &support)?;
             if reference_measure(&domain) == Some(Reference::Lebesgue) {
@@ -8655,7 +8654,11 @@ fn lower_pushfwd(
                 }
             }
             match crate::invert::derive_bijection(m, bij_resolved, &domain, &support, carrier)? {
-                Some(bij) => (bij.f_inv, bij.logvol, bij_resolved, true),
+                Some(bij) => {
+                    // Only a recognised inverse establishes that the map preserves kind.
+                    refuse_variate_kind_mismatch(m, &domain, v)?;
+                    (bij.f_inv, bij.logvol, bij_resolved, true)
+                }
                 None => {
                     return Err(refuse(
                         bij_resolved,

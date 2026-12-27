@@ -2718,7 +2718,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
             _ => Err(refuse(
                 cur,
                 m,
-                "add needs exactly one variate-independent shift",
+                "unsupported forward map: the inverse rule for add needs exactly one variate-independent shift",
             )),
         },
         // Affine subtract: `u − c` (shift) or `c − u` (reflect+shift).
@@ -2731,7 +2731,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
             _ => Err(refuse(
                 cur,
                 m,
-                "sub needs exactly one variate-independent shift",
+                "unsupported forward map: the inverse rule for sub needs exactly one variate-independent shift",
             )),
         },
         // An odd positive integer power is a bijection of the reals (§06), so it
