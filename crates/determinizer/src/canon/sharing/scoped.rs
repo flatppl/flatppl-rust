@@ -31,6 +31,14 @@ pub(super) fn share_locals(m: &mut Module, id: NodeId) -> Option<NodeId> {
     }
     let root = *call.args.first()?;
     let (order, uses) = cell_graph(m, root);
+    // Let lift_broadcast handle nested tensors on the enclosing map.
+    // A scalar binding here would hide the array and its batch axes.
+    if order
+        .iter()
+        .any(|&node| super::is_numeric_broadcast(m, node))
+    {
+        return None;
+    }
     let locals: HashMap<_, _> = order
         .iter()
         .filter_map(|&node| match m.node(node) {
