@@ -7221,14 +7221,14 @@ pub(crate) fn stable_component_logs(m: &mut Module, weights: &[NodeId]) -> Optio
 }
 
 /// §06 requires each scalar weight to be nonnegative, even when the sum
-/// is positive. Carry an invalid weight through to the normalizer check.
+/// is positive. A total mass query has no later normalizer check.
 fn weighted_mass(m: &mut Module, law: NodeId, weight: NodeId, mass: NodeId) -> Option<NodeId> {
     if check_weight(m, law).ok()? {
         return Some(mass);
     }
     let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
     let nonnegative = graph::call(m, BuiltinId::Ge, &[weight, zero]);
-    Some(exponential_tilt::guard(m, mass, nonnegative))
+    Some(exponential_tilt::checked_mass(m, mass, nonnegative))
 }
 
 /// Return the weighted masses in summand order. A weight depending on

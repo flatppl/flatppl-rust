@@ -97,6 +97,22 @@ fn normalization_checks_for_positive_finite_mass() {
 }
 
 #[test]
+fn total_mass_checks_weights_even_without_normalization() {
+    // At w = -0.5 the sum would still be positive. At w = 0 the law is valid.
+    for law in [
+        "weighted(w, Normal(0.0, 1.0))",
+        "superpose(weighted(w, Normal(0.0, 1.0)), weighted(1.0, Normal(1.0, 1.0)))",
+        "superpose(Normal(0.0, 1.0), weighted(w, Normal(1.0, 1.0)))",
+    ] {
+        let ir = emit(&format!(
+            "w = elementof(reals)\ninputs = w\noutputs = totalmass({law})"
+        ));
+        assert!(checked(&ir), "{law}: {ir}");
+        assert!(ir.contains("stablehlo.compare GE, %arg0,"), "{law}: {ir}");
+    }
+}
+
+#[test]
 fn a_positive_total_cannot_hide_a_negative_mixture_weight() {
     // At w = -0.5 the total is still 0.5. Check w itself, allowing zero.
     for (a, b) in [("w", "1.0"), ("1.0", "w")] {
