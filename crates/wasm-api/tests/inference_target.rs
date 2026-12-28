@@ -350,6 +350,52 @@ P = bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))";
 }
 
 #[test]
+fn fisher_accepts_exponential_mixture_weights() {
+    for components in [
+        "weighted(exp(x),Binomial(1,0.5)),weighted(1.0,Dirac(0))",
+        "weighted(1.0,Binomial(1,0.5)),weighted(exp(x),Dirac(0))",
+        "weighted(exp(x),Binomial(1,0.5)),weighted(exp(-x),Dirac(0))",
+        "weighted(exp(x),Binomial(2,0.4)),weighted(1.5,Dirac(0)),weighted(0.5,Binomial(1,0.2))",
+    ] {
+        let source = format!(
+            "x~Normal(0,1)
+M=normalize(superpose({components}))
+y~iid(M,3)
+P=bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))"
+        );
+        let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+        assert!(target["fisher"].is_object());
+    }
+}
+
+#[test]
+fn fisher_names_unsupported_iid_mixtures() {
+    for (first, second, data) in [
+        ("Poisson(1.0)", "Poisson(3.0)", "[0,1,1]"),
+        ("Poisson(1.0)", "Dirac(0)", "[0,1,1]"),
+        ("Normal(0,1)", "Normal(3,1)", "[0.0,1.0,1.0]"),
+    ] {
+        let source = format!(
+            "x~Normal(0,1)
+p=invlogit(x)
+M=normalize(superpose(weighted(p,{first}),weighted(1-p,{second})))
+y~iid(M,3)
+P=bayesupdate(likelihoodof(kernelof(y,x),{data}),lawof((x=x)))"
+        );
+        assert_eq!(prepare(&source, "P")["dimension"], 1);
+        let response = prepare_inference_target_str(
+            &json!({"source":source,"target":"P","fisher":true}).to_string(),
+        )
+        .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            response["error"]["message"],
+            "Fisher information is unavailable for this mixture likelihood."
+        );
+    }
+}
+
+#[test]
 fn fisher_counts_a_shared_dispersion_once_per_observation() {
     for (shape, count) in [("x", 3), ("2.0", 0)] {
         let source = format!(

@@ -1,8 +1,7 @@
 use super::*;
 
-// A mixture score belongs to the marginal outcome. Sum the component
-// masses before differentiation, including coincident atoms.
-pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)> {
+// Recognize the mixture separately from the available ways to integrate it.
+pub(super) fn components(m: &Module, term: NodeId) -> Option<(Iid, NodeId)> {
     let rows = Iid::new(m, term)?;
     // Inspect the valid arm to identify the components. The probability
     // expression below still evaluates the guarded broadcast at each outcome.
@@ -15,16 +14,24 @@ pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)>
     let [values] = *call(m, score, "logsumexp")?.args else {
         return None;
     };
+    Some((rows, values))
+}
+
+// A mixture score belongs to the marginal outcome. Sum the component
+// masses before differentiation, including coincident atoms.
+pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)> {
+    let (rows, values) = components(m, term)?;
     if let Some(repeated) = call(m, values, "broadcast") {
         return fixed_normals(m, &rows, repeated);
     }
     let entries = &call(m, values, "vector")?.args;
     let mut max = 0;
     for &entry in entries.iter() {
-        let [log_w, k] = *call(m, entry, "add")?.args else {
+        // Only the factor determines the support bound. The original score
+        // retains the log weight, which for exp(x) is already x.
+        let [_, k] = *call(m, entry, "add")?.args else {
             return None;
         };
-        call(m, log_w, "log")?;
         let f = factor(m, k)?;
         if !rows.data(m, f.observed) {
             return None;
