@@ -845,6 +845,14 @@ impl Scope<'_> {
     }
 
     fn call(&mut self, node: NodeId, call: Call) -> Option<Cell> {
+        // A retained standard function can depend on captured scalars
+        // alone, as in a log CDF shared by all observations. Check its
+        // operands and result before sharing the call across rows.
+        if let CallHead::User(head) = call.head
+            && graph::callee_member(self.module, head).is_some()
+        {
+            return self.invariant_cell(node);
+        }
         let CallHead::Builtin(op) = call.head else {
             return None;
         };
