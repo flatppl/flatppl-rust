@@ -29,6 +29,34 @@ fn determinize_lowers_a_gaussian_to_stdout() {
     );
 }
 
+#[test]
+fn determinize_preserves_normal_interval_tails_in_both_formats() {
+    let dir = common::Scratch::new("interval-tail");
+    let input = dir.path("score.flatppl");
+    std::fs::write(
+        &input,
+        "p = elementof(reals)\ninputs = p\n\
+         outputs = logdensityof(normalize(truncate(Normal(0.0, 1.0), \
+         interval(p, p + 1.0))), p + 0.5)\n",
+    )
+    .unwrap();
+    // At p = 20 even binary64 rounds both ordinary CDFs to one.
+    for form in ["flatppl", "flatpir"] {
+        let out = flatppl()
+            .args(["determinize", "--emit", form])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("log_ndtr"), "{text}");
+    }
+}
+
 /// `densityof` has no dedicated `builtin_*` primitive (§07 lists six
 /// `builtin_*`, only `builtin_logdensityof` for density); it lowers as
 /// `exp(<the logdensityof lowering>)` (§06). Self-contained CLI-corpus

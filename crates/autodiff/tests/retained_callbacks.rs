@@ -49,6 +49,22 @@ outputs = logdensityof(likelihood, record(mu = mu, sigma = sigma))
     };
     let module = determinize_query_with_options(&surface, &ModuleBundle::new(), &options).unwrap();
     assert!(gradient(&module, &["mu", "sigma"]).is_ok());
+
+    // Both serialized formats retain log CDFs but expand the difference.
+    let portable = flatppl_determinizer::LoweringOptions {
+        retain_standard_functions: &[flatppl_core::MemberId::SpecialFunctions(
+            flatppl_core::member::members::SpecialFunctions::LogNdtr,
+        )],
+        ..Default::default()
+    };
+    let module = flatppl_determinizer::determinize_with_options(
+        &surface,
+        &ModuleBundle::new(),
+        None,
+        &portable,
+    )
+    .unwrap();
+    check_transforms(&flatppl_syntax::print(&module), &["mu", "sigma"]);
 }
 
 #[test]
