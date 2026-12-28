@@ -54,6 +54,19 @@ fn determinize_preserves_normal_interval_tails_in_both_formats() {
         );
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("log_ndtr"), "{text}");
+        if form == "flatpir" {
+            let pir = dir.path("score.flatpir");
+            std::fs::write(&pir, text).unwrap();
+            let converted = flatppl()
+                .arg("convert")
+                .arg(&pir)
+                .arg(dir.path("roundtrip.flatppl"))
+                .output()
+                .unwrap();
+            let diagnostics = String::from_utf8_lossy(&converted.stderr);
+            assert!(converted.status.success(), "{diagnostics}");
+            assert!(!diagnostics.contains("unused-binding"), "{diagnostics}");
+        }
     }
 }
 
