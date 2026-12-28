@@ -55,21 +55,14 @@ pub(super) fn share_broadcasts(m: &mut Module, lift_scopes: bool) -> bool {
         } else {
             crate::driver::rebuild_with_children(m, id, &replacements)
         };
-        if lift_scopes {
-            let function = graph::expect_call(m, rhs, BuiltinId::Functionof).is_some();
-            if (function || is_numeric_broadcast(m, rhs))
-                && !contains_integral(m, rhs, &mut integral_free)
-            {
-                let lifted = if function {
-                    scoped::share_locals(m, rhs)
-                } else {
-                    scoped::lift_broadcast(m, rhs)
-                };
-                if let Some(lifted) = lifted {
-                    changed = true;
-                    rhs = lifted;
-                }
-            }
+        if lift_scopes
+            && is_numeric_broadcast(m, id)
+            && !contains_integral(m, rhs, &mut integral_free)
+            && let Some(lifted) =
+                scoped::lift_broadcast(m, rhs).or_else(|| scoped::share_locals(m, rhs))
+        {
+            changed = true;
+            rhs = lifted;
         }
         let replacement =
             if uses[id.index()] > 1 && closed.as_ref().is_some_and(|nodes| nodes[id.index()]) {

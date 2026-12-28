@@ -21,7 +21,12 @@ struct Input {
 /// Preserve sharing inside a callback without introducing a top-level
 /// binding for a free local. An ordinary call binds a shared value once.
 /// Its other live arguments cross the new lexical boundary explicitly.
-pub(super) fn share_locals(m: &mut Module, id: NodeId) -> Option<NodeId> {
+pub(super) fn share_locals(m: &mut Module, broadcast: NodeId) -> Option<NodeId> {
+    // Only factor the element function of this map. Other consumers of a
+    // callback (e.g. a scan carrying a joint state) can project its fields
+    // separately, re-evaluating the whole call for each field.
+    let map = flatppl_core::graph::expect_call(m, broadcast, BuiltinId::Broadcast)?;
+    let id = *map.args.first()?;
     let call = flatppl_core::graph::expect_call(m, id, BuiltinId::Functionof)?;
     let Some(Inputs::Spec(params)) = &call.inputs else {
         return None;
@@ -150,7 +155,9 @@ pub(super) fn share_locals(m: &mut Module, id: NodeId) -> Option<NodeId> {
         }
         body = apply_cell(m, body, &scope, false)?;
     }
-    Some(rebuild_with_children(m, id, &[body]))
+    let mut args = m.node(broadcast).children();
+    args[0] = rebuild_with_children(m, id, &[body]);
+    Some(rebuild_with_children(m, broadcast, &args))
 }
 
 pub(super) fn lift_broadcast(m: &mut Module, id: NodeId) -> Option<NodeId> {
