@@ -31,12 +31,22 @@ pub(super) fn share_locals(m: &mut Module, id: NodeId) -> Option<NodeId> {
     }
     let root = *call.args.first()?;
     let (order, uses) = cell_graph(m, root);
-    // Let lift_broadcast handle nested tensors on the enclosing map.
-    // A scalar binding here would hide the array and its batch axes.
-    if order
-        .iter()
-        .any(|&node| super::is_numeric_broadcast(m, node))
-    {
+    // Keep nested arrays visible to lift_broadcast. Small cells already
+    // print cheaply, while introducing calls there can multiply the work
+    // of later inlining and differentiation passes. Use the same expansion
+    // budget as the source derivative writer. Count paths, not unique nodes.
+    const EXPANDED_BODY_LIMIT: usize = 4096;
+    let mut expanded = HashMap::new();
+    for &node in &order {
+        if super::is_numeric_broadcast(m, node) {
+            return None;
+        }
+        let cost = cell_children(m, node)
+            .iter()
+            .fold(1usize, |n, c| n.saturating_add(expanded[c]));
+        expanded.insert(node, cost);
+    }
+    if expanded[&root] <= EXPANDED_BODY_LIMIT {
         return None;
     }
     let locals: HashMap<_, _> = order
@@ -62,9 +72,11 @@ pub(super) fn share_locals(m: &mut Module, id: NodeId) -> Option<NodeId> {
     let mut mapped = HashMap::new();
     let mut sizes = HashMap::new();
     let mut calls = HashSet::new();
-    let mut defs = Vec::new();
+    let mut defs: Vec<Vec<(usize, NodeId)>> = Vec::new();
+    let mut levels = HashMap::new();
     for node in order {
         let children = cell_children(m, node);
+        let level = children.iter().map(|c| levels[c]).max().unwrap_or(0);
         let size = children
             .iter()
             .fold(1usize, |n, c| n.saturating_add(sizes[c]));
@@ -110,13 +122,18 @@ pub(super) fn share_locals(m: &mut Module, id: NodeId) -> Option<NodeId> {
                 reference,
                 values,
             });
-            defs.push(rhs);
+            if level == defs.len() {
+                defs.push(Vec::new());
+            }
+            defs[level].push((scope.len() - 1, rhs));
+            levels.insert(node, level + 1);
             mapped.insert(node, values);
             sizes.insert(node, 1);
         } else {
             if has_call {
                 calls.insert(node);
             }
+            levels.insert(node, level);
             mapped.insert(node, rhs);
             sizes.insert(node, size);
         }
@@ -125,10 +142,13 @@ pub(super) fn share_locals(m: &mut Module, id: NodeId) -> Option<NodeId> {
         return None;
     }
     let mut body = mapped[&root];
-    for rhs in defs.into_iter().rev() {
-        scope.last_mut()?.values = rhs;
+    // Independent terms belong in the same call. Nest only dependencies,
+    // since each nested call requires another contextual inference pass.
+    for group in defs.into_iter().rev() {
+        for (index, rhs) in group {
+            scope[index].values = rhs;
+        }
         body = apply_cell(m, body, &scope, false)?;
-        scope.pop();
     }
     Some(rebuild_with_children(m, id, &[body]))
 }
