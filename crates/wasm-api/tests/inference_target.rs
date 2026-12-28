@@ -339,6 +339,17 @@ P=bayesupdate(likelihoodof(kernelof(y,x),[1,2]),lawof((x=x)))";
 }
 
 #[test]
+fn fisher_accepts_normalized_mixtures_with_a_common_weight_scale() {
+    let source = "x ~ Normal(0,1)
+p = invlogit(x)
+M = normalize(superpose(weighted(2*p,Binomial(1,0.5)),weighted(2*(1-p),Dirac(0))))
+y ~ iid(M,3)
+P = bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+    assert_eq!(target["dimension"], 1);
+}
+
+#[test]
 fn fisher_counts_a_shared_dispersion_once_per_observation() {
     for (shape, count) in [("x", 3), ("2.0", 0)] {
         let source = format!(

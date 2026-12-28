@@ -4,7 +4,14 @@ use super::*;
 // masses before differentiation, including coincident atoms.
 pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)> {
     let rows = Iid::new(m, term)?;
-    let score = call(m, rows.body, "sub").map_or(rows.body, |c| c.args[0]);
+    // Inspect the valid arm to identify the components. The probability
+    // expression below still evaluates the guarded broadcast at each outcome.
+    let body = if m.is_measure_guard(rows.body) {
+        call(m, rows.body, "ifelse")?.args[1]
+    } else {
+        rows.body
+    };
+    let score = call(m, body, "sub").map_or(body, |c| c.args[0]);
     let [values] = *call(m, score, "logsumexp")?.args else {
         return None;
     };
