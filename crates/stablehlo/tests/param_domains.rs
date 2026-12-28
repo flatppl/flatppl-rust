@@ -97,6 +97,19 @@ fn normalization_checks_for_positive_finite_mass() {
 }
 
 #[test]
+fn a_positive_total_cannot_hide_a_negative_mixture_weight() {
+    // At w = -0.5 the total is still 0.5. Check w itself, allowing zero.
+    for (a, b) in [("w", "1.0"), ("1.0", "w")] {
+        let law = format!(
+            "normalize(superpose(weighted({a}, Normal(0.0, 1.0)), weighted({b}, Normal(1.0, 1.0))))"
+        );
+        let ir = emit(&density("w = elementof(reals)", &law, "reals"));
+        assert!(checked(&ir), "{law}: {ir}");
+        assert!(ir.contains("stablehlo.compare GE, %arg0,"), "{law}: {ir}");
+    }
+}
+
+#[test]
 fn unit_mass_of_a_normalized_law_requires_a_nonempty_cut() {
     let ir = emit(
         "x = elementof(reals)\ninputs = x\noutputs = totalmass(normalize(truncate(Dirac(x), interval(1.5, 2.0))))",

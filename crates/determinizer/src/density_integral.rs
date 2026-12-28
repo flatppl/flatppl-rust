@@ -20,7 +20,7 @@ pub(crate) fn stable_interval(m: &Module, measure: NodeId) -> Option<[NodeId; 3]
     if !matches!(
         builtin_op(m, base),
         Some(
-            BuiltinId::Dist(DistId::Normal)
+            BuiltinId::Dist(DistId::Normal | DistId::LogNormal | DistId::Logistic)
                 | BuiltinId::Dist(DistId::Exponential)
                 | BuiltinId::Dist(DistId::Weibull)
         )
@@ -683,27 +683,47 @@ pub(crate) fn lower_interval_mass(
         let log_length = graph::call(m, BuiltinId::Log, &[length]);
         return Ok(graph::call(m, BuiltinId::Sub, &[log_width, log_length]));
     }
-    if ctor == Some(CatalogueId::Base(BuiltinId::Dist(DistId::Normal)))
-        && options.retains(MemberId::SpecialFunctions(
-            members::SpecialFunctions::LogNdtr,
-        ))
+    if let Some(CatalogueId::Base(BuiltinId::Dist(
+        law @ (DistId::Normal | DistId::LogNormal | DistId::Logistic),
+    ))) = ctor
+        && (law == DistId::Logistic
+            || options.retains(MemberId::SpecialFunctions(
+                members::SpecialFunctions::LogNdtr,
+            )))
+        && let Some(mu) = find_field(m, input, "mu")
+        && let Some(scale) = find_field(
+            m,
+            input,
+            if law == DistId::Logistic {
+                "s"
+            } else {
+                "sigma"
+            },
+        )
     {
-        let (mu, sigma) = (find_field(m, input, "mu"), find_field(m, input, "sigma"));
-        if let (Some(mu), Some(sigma)) = (mu, sigma) {
-            // Keep the distribution's parameter checks before replacing its
-            // CDF difference with a log-space calculation.
-            let witness = build_touniform(m, kernel, input, mu);
-            let valid = graph::call(m, BuiltinId::Isfinite, &[witness]);
-            return Ok(normal_log_mass(
-                m,
-                mu,
-                sigma,
-                lo,
-                hi,
-                valid,
-                options.compact_log_cdf_difference,
-            ));
-        }
+        // Preserve the constructor checks at an interior point. For a log
+        // transform the location is in log coordinates, not in the support.
+        let interior = if law == DistId::LogNormal {
+            m.alloc(Node::Lit(Scalar::Real(1.0)))
+        } else {
+            mu
+        };
+        let witness = build_touniform(m, kernel, input, interior);
+        let valid = graph::call(m, BuiltinId::Isfinite, &[witness]);
+        let bounds = if law == DistId::LogNormal {
+            [lo, hi].map(|x| log_support_bound(m, x))
+        } else {
+            [lo, hi]
+        };
+        return Ok(symmetric_log_mass(
+            m,
+            law,
+            mu,
+            scale,
+            bounds,
+            valid,
+            options.compact_log_cdf_difference,
+        ));
     }
     if let Some(log_mass) = survival_log_mass(m, ctor, input, lo, hi) {
         return Ok(log_mass);
@@ -968,12 +988,24 @@ fn gamma_log_mass(
     Some(log_cdf_difference(m, larger, smaller, compact))
 }
 
-fn normal_log_mass(
+// A cut below the support maps to the open end of the log axis.
+// Keep log's argument positive even in an inactive derivative branch.
+fn log_support_bound(m: &mut Module, x: NodeId) -> NodeId {
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
+    let left = graph::call(m, BuiltinId::Le, &[x, zero]);
+    let safe = graph::call(m, BuiltinId::Ifelse, &[left, one, x]);
+    let log_x = graph::call(m, BuiltinId::Log, &[safe]);
+    let inf = m.alloc(Node::Lit(Scalar::Real(f64::NEG_INFINITY)));
+    graph::call(m, BuiltinId::Ifelse, &[left, inf, log_x])
+}
+
+fn symmetric_log_mass(
     m: &mut Module,
+    law: DistId,
     mu: NodeId,
     sigma: NodeId,
-    lo: NodeId,
-    hi: NodeId,
+    [lo, hi]: [NodeId; 2],
     valid: NodeId,
     compact_difference: bool,
 ) -> NodeId {
@@ -986,10 +1018,15 @@ fn normal_log_mass(
     let valid = graph::call(m, BuiltinId::Land, &[valid, positive_scale]);
     let mu = graph::call(m, BuiltinId::Ifelse, &[valid, mu, zero]);
     let sigma = graph::call(m, BuiltinId::Ifelse, &[valid, sigma, one]);
-    let log_ndtr = normal_log_cdf_member(m);
+    let log_ndtr = (law != DistId::Logistic).then(|| normal_log_cdf_member(m));
     let apply = |m: &mut Module, x| {
         let nan = graph::call(m, BuiltinId::Isnan, &[x]);
         let safe = graph::call(m, BuiltinId::Ifelse, &[nan, zero, x]);
+        let Some(log_ndtr) = log_ndtr else {
+            let neg = graph::call(m, BuiltinId::Neg, &[safe]);
+            let softplus = graph::call(m, BuiltinId::Softplus, &[neg]);
+            return graph::call(m, BuiltinId::Neg, &[softplus]);
+        };
         m.alloc(Node::Call(Call {
             head: CallHead::User(log_ndtr),
             args: Box::new([safe]),
@@ -998,15 +1035,15 @@ fn normal_log_mass(
         }))
     };
     let (bound_lo, bound_hi) = (lo, hi);
-    let lo = standardized_normal_bound(m, mu, sigma, lo);
-    let hi = standardized_normal_bound(m, mu, sigma, hi);
+    let lo = standardized_bound(m, mu, sigma, lo);
+    let hi = standardized_bound(m, mu, sigma, hi);
     let log_mass = if static_real(m, bound_lo) == Some(f64::NEG_INFINITY) {
         apply(m, hi)
     } else if static_real(m, bound_hi) == Some(f64::INFINITY) {
         let reflected = graph::call(m, BuiltinId::Neg, &[lo]);
         apply(m, reflected)
     } else {
-        normal_log_mass_difference(m, lo, hi, bound_hi, compact_difference, apply)
+        symmetric_log_mass_difference(m, lo, hi, bound_hi, compact_difference, apply)
     };
     let nan_lo = graph::call(m, BuiltinId::Isnan, &[bound_lo]);
     let nan_hi = graph::call(m, BuiltinId::Isnan, &[bound_hi]);
@@ -1017,7 +1054,7 @@ fn normal_log_mass(
     graph::call(m, BuiltinId::Ifelse, &[valid, log_mass, nan])
 }
 
-fn standardized_normal_bound(m: &mut Module, mu: NodeId, sigma: NodeId, bound: NodeId) -> NodeId {
+fn standardized_bound(m: &mut Module, mu: NodeId, sigma: NodeId, bound: NodeId) -> NodeId {
     if static_real(m, bound).is_some_and(f64::is_infinite) {
         return bound;
     }
@@ -1033,7 +1070,7 @@ fn standardized_normal_bound(m: &mut Module, mu: NodeId, sigma: NodeId, bound: N
     graph::call(m, BuiltinId::Ifelse, &[finite, finite_z, endpoint])
 }
 
-fn normal_log_mass_difference(
+fn symmetric_log_mass_difference(
     m: &mut Module,
     lo: NodeId,
     hi: NodeId,
@@ -1077,7 +1114,7 @@ fn log_cdf_difference(
     let nonempty = graph::call(m, BuiltinId::Lt, &[difference, zero]);
     let minus_one = m.alloc(Node::Lit(Scalar::Real(-1.0)));
     let safe = graph::call(m, BuiltinId::Ifelse, &[nonempty, difference, minus_one]);
-    let log_ratio_complement = exponential_tilt::log1mexp(m, safe);
+    let log_ratio_complement = graph::call(m, BuiltinId::Log1mexp, &[safe]);
     let log_mass = graph::call(m, BuiltinId::Add, &[log_x, log_ratio_complement]);
     let neg_inf = m.alloc(Node::Lit(Scalar::Real(f64::NEG_INFINITY)));
     graph::call(m, BuiltinId::Ifelse, &[nonempty, log_mass, neg_inf])

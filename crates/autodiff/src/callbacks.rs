@@ -803,6 +803,11 @@ impl Scope<'_> {
                 _ => return None,
             }
         };
+        // The lifted conditional checks all rows together. Keep the
+        // status on that value so we need no second scalar primal.
+        if self.module.is_measure_guard(node) {
+            self.module.mark_measure_guard(cell.value);
+        }
         self.lifted.insert(node, cell.clone());
         Some(cell)
     }
@@ -840,6 +845,14 @@ impl Scope<'_> {
     }
 
     fn call(&mut self, node: NodeId, call: Call) -> Option<Cell> {
+        // A retained standard function can depend on captured scalars
+        // alone, as in a log CDF shared by all observations. Check its
+        // operands and result before sharing the call across rows.
+        if let CallHead::User(head) = call.head
+            && graph::callee_member(self.module, head).is_some()
+        {
+            return self.invariant_cell(node);
+        }
         let CallHead::Builtin(op) = call.head else {
             return None;
         };

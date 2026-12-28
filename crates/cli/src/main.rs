@@ -1672,7 +1672,13 @@ fn determinize_cmd(
     } else {
         Some(syms.as_slice())
     };
+    // Both text formats can express the standard log CDF. Subtracting
+    // rounded probabilities here loses the tails before the next compiler
+    // can choose its own precision.
     let lowering = flatppl_determinizer::LoweringOptions {
+        retain_standard_functions: &[flatppl_core::MemberId::SpecialFunctions(
+            flatppl_core::member::members::SpecialFunctions::LogNdtr,
+        )],
         disable_sufficient_statistics: !sufficient_statistics || preparation.is_some(),
         // Preparation reduces the likelihood below, and the stage follows it.
         disable_lowered_stage: preparation.is_some(),
