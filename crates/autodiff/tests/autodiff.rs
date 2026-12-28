@@ -437,6 +437,45 @@ outputs = lp
 }
 
 #[test]
+fn weighted_logsumexp_cancels_the_weight_before_division() {
+    use flatppl_core::{BuiltinId, ConstRef, Idx, Node, NodeId, graph};
+    for model in [
+        "p=elementof(nonnegreals)\noutputs=logdensityof(normalize(superpose(weighted(p,Normal(0.0,1.0)),weighted(1.0,Normal(1.0,1.0)))),0.0)",
+        "p=elementof(cartpow(nonnegreals,2))\noutputs=logdensityof(normalize(ksuperpose(Normal,p,[0.0,1.0],sigma=1.0)),0.0)",
+        "p=elementof(nonnegreals)\nm=normalize(superpose(weighted(p,Normal(0.0,1.0)),Normal(1.0,1.0)))\noutputs=logdensityof(iid(m,3),[0.0,0.5,1.0])",
+        "p=elementof(cartpow(reals,3))\nw=elementof(reals)\nm~normalize(superpose(weighted(w,Normal(0.0,1.0)),Normal(1.0,1.0)))\nK=kernelof(m,w=w)\noutputs=logdensityof(K.(p),[0.0,0.5,1.0])",
+    ] {
+        let module = lower(&format!("{model}\ninputs=p\n"));
+        for transform in [gradient, flatppl_autodiff::jvp, flatppl_autodiff::vjp] {
+            let d = transform(&module, &["p"]).unwrap();
+            let text = flatppl_syntax::print(&d);
+            let weight = d
+                .binding(d.binding_by_name(d.symbol("p").unwrap()).unwrap())
+                .rhs;
+            // At zero, the log numerator's partial is N0(x)/N1(x).
+            for i in 0..d.node_count() {
+                let Node::Call(call) = d.node(NodeId::from_usize(i)) else {
+                    continue;
+                };
+                let denominator = match (call.head.builtin(), call.args.as_ref()) {
+                    (Some(BuiltinId::Divide), [_, den]) => *den,
+                    (Some(BuiltinId::Broadcast), [f, _, den])
+                        if d.const_ref(*f) == Some(ConstRef::Builtin(BuiltinId::Divide)) =>
+                    {
+                        *den
+                    }
+                    _ => continue,
+                };
+                assert_ne!(graph::resolve_ref(&d, denominator).0, weight, "{text}");
+            }
+            let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+            assert_inferred(&mut reparsed);
+            flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+        }
+    }
+}
+
+#[test]
 fn beta_shape_gradients_broadcast_special_functions() {
     let module = lower(
         r#"

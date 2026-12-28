@@ -1422,6 +1422,19 @@ impl Scope<'_> {
             return None;
         };
         let terms = self.vector(values)?.into_vector()?;
+        // Keep weighted sums intact so the derivative can cancel each
+        // log-weight pole before the row reduction is expanded.
+        let columns: Vec<_> = terms.iter().map(|term| term.value).collect();
+        if crate::weighted_sum::weighted_columns(self.module, self.inputs, &columns) {
+            let shape = joined_shape(&terms)?;
+            let value = if shape.is_empty() {
+                let vector = graph::call(self.module, BuiltinId::Vector, &columns);
+                graph::call(self.module, BuiltinId::Logsumexp, &[vector])
+            } else {
+                map_vector(self.module, &columns, Some(BuiltinId::Logsumexp))
+            };
+            return Some(Cell { value, shape });
+        }
         let (first, rest) = terms.split_first()?;
         let mut result = first.clone();
         for next in rest {
@@ -2218,11 +2231,20 @@ pub(super) fn packed_rows(module: &Module, node: NodeId) -> Option<NodeId> {
 /// Pack one flat column per inner vector component. The callable's body only
 /// changes the array layering, which keeps the map visible in FlatPDL.
 pub(super) fn pack_vectors(module: &mut Module, columns: &[NodeId]) -> NodeId {
+    map_vector(module, columns, None)
+}
+
+pub(super) fn map_vector(
+    module: &mut Module,
+    columns: &[NodeId],
+    reduction: Option<BuiltinId>,
+) -> NodeId {
     let mut entries = Vec::with_capacity(columns.len());
     let body: Vec<_> = (0..columns.len())
         .map(|i| callback_input(module, &format!("component_{i}"), &mut entries))
         .collect();
     let body = graph::call(module, BuiltinId::Vector, &body);
+    let body = reduction.map_or(body, |op| graph::call(module, op, &[body]));
     let function = reify(module, body, entries);
     let args: Vec<_> = std::iter::once(function)
         .chain(columns.iter().copied())
@@ -2232,24 +2254,38 @@ pub(super) fn pack_vectors(module: &mut Module, columns: &[NodeId]) -> NodeId {
 
 pub(super) fn packed_vectors(module: &Module, node: NodeId) -> Option<&[NodeId]> {
     let (rows, cols) = tensor::nested_vector(module, node)?;
+    let args = mapped_vector(module, node, None)?;
+    (args.len() == cols as usize
+        && args
+            .iter()
+            .all(|&arg| tensor::real_shape(module, arg) == Some(&[Dim::Static(rows)])))
+    .then_some(args)
+}
+
+pub(super) fn mapped_vector(
+    module: &Module,
+    node: NodeId,
+    reduction: Option<BuiltinId>,
+) -> Option<&[NodeId]> {
     let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
     if !call.named.is_empty() {
         return None;
     }
     let (&head, args) = call.args.split_first()?;
-    if args.len() != cols as usize
-        || args
-            .iter()
-            .any(|&arg| tensor::real_shape(module, arg) != Some(&[Dim::Static(rows)]))
-    {
-        return None;
-    }
     let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
     let Some(Inputs::Spec(entries)) = function.inputs.as_ref() else {
         return None;
     };
     let [body] = *function.args else {
         return None;
+    };
+    let body = if let Some(op) = reduction {
+        let [vector] = *graph::expect_call(module, body, op)?.args else {
+            return None;
+        };
+        vector
+    } else {
+        body
     };
     let vector = graph::expect_call(module, body, BuiltinId::Vector)?;
     (entries.len() == args.len()

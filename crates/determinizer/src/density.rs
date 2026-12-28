@@ -7087,7 +7087,9 @@ pub(crate) fn component_logmass(m: &mut Module, id: NodeId) -> Result<NodeId, Re
             m.alloc(Node::Lit(Scalar::Real(f64::NEG_INFINITY)))
         }
         Some(crate::canon::FoldedWeight::Log(log)) => log,
-        None => exponential_argument(m, w).unwrap_or_else(|| log_nonnegative_mass(m, w)),
+        // Keep the live factor visible to the derivative of logsumexp.
+        // A separate zero branch would erase its one-sided derivative.
+        None => exponential_argument(m, w).unwrap_or_else(|| graph::call(m, BuiltinId::Log, &[w])),
     })
 }
 
@@ -7214,7 +7216,7 @@ pub(crate) fn stable_component_logs(m: &mut Module, weights: &[NodeId]) -> Optio
         .map(|(&w, fixed)| match fixed {
             Some(FoldedWeight::Log(log)) => log,
             Some(FoldedWeight::Zero) => m.alloc(Node::Lit(Scalar::Real(f64::NEG_INFINITY))),
-            None => log_nonnegative_mass(m, w),
+            None => graph::call(m, BuiltinId::Log, &[w]),
         })
         .collect();
     Some(graph::call(m, BuiltinId::Vector, &logs))
