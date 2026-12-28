@@ -7218,6 +7218,17 @@ pub(crate) fn stable_component_logs(m: &mut Module, weights: &[NodeId]) -> Optio
     Some(graph::call(m, BuiltinId::Vector, &logs))
 }
 
+/// §06 requires each scalar weight to be nonnegative, even when the sum
+/// is positive. Carry an invalid weight through to the normalizer check.
+fn weighted_mass(m: &mut Module, law: NodeId, weight: NodeId, mass: NodeId) -> Option<NodeId> {
+    if check_weight(m, law).ok()? {
+        return Some(mass);
+    }
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    let nonnegative = graph::call(m, BuiltinId::Ge, &[weight, zero]);
+    Some(exponential_tilt::guard(m, mass, nonnegative))
+}
+
 /// Return the weighted masses in summand order. A weight depending on
 /// the variate requires an integral, so the scalar product rule cannot apply.
 fn weighted_component_masses(m: &mut Module, node: NodeId) -> Option<Vec<NodeId>> {
@@ -7266,7 +7277,7 @@ fn weighted_component_masses(m: &mut Module, node: NodeId) -> Option<Vec<NodeId>
             let mass = closed_form_totalmass(m, base_resolved)?;
             graph::call(m, BuiltinId::Mul, &[weight, mass])
         };
-        weights.push(contribution);
+        weights.push(weighted_mass(m, comp_resolved, weight, contribution)?);
     }
     Some(weights)
 }
@@ -11859,14 +11870,8 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
             return None;
         }
         let inner = closed_form_totalmass(m, base)?;
-        let valid = check_weight(m, node).ok()?;
         let mass = graph::call(m, BuiltinId::Mul, &[w, inner]);
-        if valid {
-            return Some(mass);
-        }
-        let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
-        let nonnegative = graph::call(m, BuiltinId::Ge, &[w, zero]);
-        return Some(exponential_tilt::guard(m, mass, nonnegative));
+        return weighted_mass(m, node, w, mass);
     }
 
     if let Some(c) = graph::expect_call(m, node, BuiltinId::Logweighted)
