@@ -27,7 +27,8 @@ pub(super) fn weighted_columns(
 
 struct Partial {
     argument: NodeId,
-    numerator: Option<NodeId>, // None denotes log(1).
+    numerator: Option<NodeId>,          // None denotes log(1).
+    weighted: Option<(NodeId, NodeId)>, // weighted term and its log weight
     gate: Option<NodeId>,
 }
 
@@ -60,29 +61,30 @@ fn partials(
             }
             _ => (cell, None),
         };
-        let mut add = |argument, numerator| {
+        let mut add = |argument, numerator, weighted| {
             partials.push(Partial {
                 argument,
                 numerator,
+                weighted,
                 gate,
             })
         };
         if let Some(w) = log_arg(term) {
             weighted = true;
-            add(w, None);
+            add(w, None, None);
         } else if let Some((BuiltinId::Add, &[a, b], _)) = call(term)
             && (log_arg(a).is_some() || log_arg(b).is_some())
         {
             weighted = true;
             for (factor, other) in [(a, b), (b, a)] {
                 if let Some(w) = log_arg(factor) {
-                    add(w, Some(other));
+                    add(w, Some(other), Some((cell, factor)));
                 } else {
-                    add(factor, Some(term));
+                    add(factor, Some(term), None);
                 }
             }
         } else {
-            add(term, Some(term));
+            add(term, Some(term), None);
         }
     }
     weighted.then_some(partials)
@@ -137,14 +139,26 @@ impl WeightedSum {
                 .reduce(|a, b| tensor::broadcast(&mut emitter.module, BuiltinId::Max, &[a, b]))
                 .unwrap();
             let shift = emitter.name_adjoint("_ad_max", shift);
-            let shifted: Vec<_> = columns
-                .iter()
-                .map(|&x| tensor::broadcast(&mut emitter.module, BuiltinId::Sub, &[x, shift]))
-                .collect();
-            (
-                shift,
-                callbacks::map_vector(&mut emitter.module, &shifted, Some(BuiltinId::Logsumexp)),
-            )
+            // Match the primal logaddexp, including its saturation guard,
+            // so the forward pass and the partials share the same correction.
+            let m = &mut emitter.module;
+            let total = if let &[a, b] = columns.as_slice() {
+                let saturated = tensor::broadcast(m, BuiltinId::Isinf, &[shift]);
+                let zero = real(m, 0.);
+                let gap = tensor::broadcast(m, BuiltinId::Sub, &[a, b]);
+                let gap = tensor::broadcast(m, BuiltinId::Ifelse, &[saturated, zero, gap]);
+                let gap = tensor::broadcast(m, BuiltinId::Abs, &[gap]);
+                let gap = tensor::broadcast(m, BuiltinId::Neg, &[gap]);
+                let relative = tensor::broadcast(m, BuiltinId::Exp, &[gap]);
+                tensor::broadcast(m, BuiltinId::Log1p, &[relative])
+            } else {
+                let shifted: Vec<_> = columns
+                    .into_iter()
+                    .map(|x| tensor::broadcast(m, BuiltinId::Sub, &[x, shift]))
+                    .collect();
+                callbacks::map_vector(m, &shifted, Some(BuiltinId::Logsumexp))
+            };
+            (shift, total)
         } else {
             let terms = emitter.primal(self.terms);
             let shift = graph::call(&mut emitter.module, BuiltinId::Maximum, &[terms]);
@@ -186,8 +200,19 @@ impl Shifted<'_> {
             Some(id) => emitter.primal(id),
             None => real(&mut emitter.module, 0.),
         };
+        let weighted = p
+            .weighted
+            .map(|(cell, weight)| (emitter.primal(cell), emitter.primal(weight)));
         let m = &mut emitter.module;
-        let shifted = call(m, BuiltinId::Sub, &[log, self.shift]);
+        let mut shifted = call(m, BuiltinId::Sub, &[log, self.shift]);
+        if let Some((cell, weight)) = weighted {
+            // At the maximum, l_i - (log(w_i) + l_i) is exactly -log(w_i).
+            // Subtracting the large, rounded log densities loses that residual.
+            let gap = call(m, BuiltinId::Sub, &[cell, self.shift]);
+            let largest = call(m, BuiltinId::Iszero, &[gap]);
+            let residual = call(m, BuiltinId::Neg, &[weight]);
+            shifted = call(m, BuiltinId::Ifelse, &[largest, residual, shifted]);
+        }
         let ratio = call(m, BuiltinId::Sub, &[shifted, self.total]);
         let mut slope = call(m, BuiltinId::Exp, &[ratio]);
         if let Some(cond) = p.gate {
