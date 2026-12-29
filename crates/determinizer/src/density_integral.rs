@@ -292,6 +292,30 @@ pub(super) fn mass(m: &mut Module, measure: NodeId) -> Option<Result<NodeId, Ref
     })
 }
 
+/// A quadrature NaN is a numerical failure local to its lane. Use unit
+/// mass for that term only in the parameter check. Other terms in the
+/// same sum still need to report invalid weights.
+pub(super) fn log_mass_for_check(m: &mut Module, start: usize, log_z: NodeId) -> NodeId {
+    use flatppl_core::Idx;
+    let mut replacements = std::collections::HashMap::new();
+    for index in start..m.node_count() {
+        let id = NodeId::from_usize(index);
+        let unit = match builtin_op(m, id) {
+            Some(BuiltinId::LogIntegral) => 0.0,
+            Some(BuiltinId::MassIntegral) => 1.0,
+            _ => continue,
+        };
+        let unit = m.alloc(Node::Lit(Scalar::Real(unit)));
+        let failed = graph::call(m, BuiltinId::Isnan, &[id]);
+        let checked = graph::call(m, BuiltinId::Ifelse, &[failed, unit, id]);
+        replacements.insert(id, checked);
+    }
+    if replacements.is_empty() {
+        return log_z;
+    }
+    crate::driver::map_tree(m, log_z, &mut |_, id| replacements.get(&id).copied())
+}
+
 pub(crate) fn lebesgue_totalmass(
     m: &mut Module,
     measure: NodeId,
