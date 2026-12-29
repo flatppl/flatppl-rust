@@ -126,6 +126,7 @@ fn logit_derivatives_do_not_divide_by_rounded_tail_probabilities() {
     // in f64, but the score gradient is still counts - 2 * softmax(x).
     for (law, y) in [
         ("iid(Categorical0(softmax(x)), 2)", "[1, 1]"),
+        ("Categorical.([softmax(x), softmax(x)])", "[2, 2]"),
         ("Multinomial(2, softmax(x))", "[0, 2, 0]"),
     ] {
         let score = format!("x = [0.0, -1000.0, 0.0]\nscore = logdensityof({law}, {y})\n");
@@ -134,6 +135,22 @@ fn logit_derivatives_do_not_divide_by_rounded_tail_probabilities() {
         close(&folded(&reverse), &[-1.0, 2.0, -1.0], law);
         close(&folded(&forward), &[4.0], law);
     }
+}
+
+#[test]
+fn vector_rates_keep_the_log_link_until_the_derivative_boundary() {
+    let score = "x = -1000.0\np = exp(x)\nscore = logdensityof(Poisson.([p,p,p]),[1,2,0])\n";
+    close(
+        &folded(&format!("{score}outputs = gradient(score,x).x")),
+        &[3.0],
+        "log rate",
+    );
+    let rate = "x = 0.0\np = exp(x)\nscore = logdensityof(Poisson.([p,p,p]),[1,3,0])\n";
+    close(
+        &folded(&format!("{rate}outputs = gradient(score,p).p")),
+        &[1.0],
+        "rate",
+    );
 }
 
 #[test]

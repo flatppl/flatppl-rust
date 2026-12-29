@@ -12145,7 +12145,7 @@ fn family_per_cell(
             .map(|&(name, value)| NamedArg {
                 kind: NamedKind::Kwarg,
                 name,
-                value,
+                value: broadcast::vector_link(m, ctor_sym, name, value, obs).unwrap_or(value),
             })
             .collect();
         let kernel_inputs = m.alloc(Node::Call(Call {

@@ -95,6 +95,20 @@ fn lowered_laws_and_their_links_rebuild_unchanged() {
 }
 
 #[test]
+fn vector_links_stop_at_supplied_values() {
+    let score = |inputs: &str, values: &str| {
+        let m = lower_before_stage(&format!(
+            "q=elementof(reals)\np=invlogit(q)\nps={values}\ninputs={inputs}\noutputs=(p,ps,logdensityof(Bernoulli.(ps),[1,0]))"
+        ));
+        flatppl_optimise::optimise_lowered(&m, None, &RulePolicy::default())
+    };
+    assert!(score("q", "[p,invlogit(-q)]").is_some());
+    assert!(score("p", "[p,p]").is_none());
+    assert!(score("ps", "[p,p]").is_none());
+    assert!(score("q", "[p,0.5]").is_none());
+}
+
+#[test]
 fn fixed_counts_use_one_probability_and_omit_empty_terms() {
     let score = |trials: &str, counts: &str| {
         let module = lower_before_stage(&format!(

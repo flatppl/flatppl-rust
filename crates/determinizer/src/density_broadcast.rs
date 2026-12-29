@@ -8,6 +8,54 @@ use flatppl_core::ConstRef;
 use flatppl_core::Idx;
 use flatppl_core::graph;
 
+/// Expose the predictors to the log-score and derivative rules. Only the
+/// density parameter changes, so other consumers still read the original link.
+pub(super) fn vector_link(
+    m: &mut Module,
+    family: Symbol,
+    field: Symbol,
+    value: NodeId,
+    obs: NodeId,
+) -> Option<NodeId> {
+    let link = match (m.resolve(family), m.resolve(field)) {
+        ("Poisson" | "ContinuedPoisson", "rate") => BuiltinId::Exp,
+        ("Bernoulli" | "Binomial", "p") => BuiltinId::Invlogit,
+        ("Categorical" | "Categorical0", "p") => BuiltinId::Softmax,
+        _ => return None,
+    };
+    // Avoid collecting input boundaries for ordinary scalar and array parameters.
+    let vector = graph::expect_call(m, resolve_ref(m, value).0, BuiltinId::Vector)?;
+    graph::expect_call(m, resolve_ref(m, *vector.args.first()?).0, link)?;
+    let inputs = crate::query_analysis::input_names(m);
+    let resolve = |id| crate::canon::authored_container(m, id, &inputs);
+    let vector = graph::expect_call(m, resolve(value), BuiltinId::Vector)?;
+    let mut predictors = Vec::with_capacity(vector.args.len());
+    for &cell in &vector.args {
+        let call = graph::expect_call(m, resolve(cell), link)?;
+        let [x] = *call.args else { return None };
+        if !call.named.is_empty() || call.inputs.is_some() {
+            return None;
+        }
+        predictors.push(x);
+    }
+    // Let the observations supply the broadcast axis when a link is shared.
+    let first = *predictors.first()?;
+    if matches!(m.type_of(obs), Some(Type::Array {shape, ..})
+        if matches!(shape.as_ref(), [Dim::Static(n)] if *n as usize == predictors.len()))
+        && predictors.iter().all(|&x| x == first)
+    {
+        if link == BuiltinId::Softmax {
+            let p = vector.args[0];
+            return Some(graph::call(m, BuiltinId::Vector, &[p]));
+        }
+        predictors.truncate(1);
+    }
+    let eta = graph::call(m, BuiltinId::Vector, &predictors);
+    let name = m.intern(link.name());
+    let op = m.alloc(Node::Const(name));
+    Some(graph::call(m, BuiltinId::Broadcast, &[op, eta]))
+}
+
 pub(crate) fn query_head(m: &Module, id: NodeId) -> Option<BuiltinId> {
     let call = graph::expect_call(m, id, BuiltinId::Broadcast)?;
     let (head, _) = resolve_ref_chain(m, *call.args.first()?);
