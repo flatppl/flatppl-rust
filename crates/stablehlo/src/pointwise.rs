@@ -170,6 +170,37 @@ impl Emitter<'_> {
         Some(self.sub(&shifted, &scale))
     }
 
+    /// Reuse the smaller probability or its odds from the binary log score.
+    /// Recover only the larger tail by subtraction to preserve small gradients.
+    pub(super) fn shared_logistic(&mut self, x: &Value) -> Option<Value> {
+        let negates = |a: &Value, b: &Value| {
+            matches!(self.pointwise.get(&a.ssa).map(|p| &p.op),
+                Some(Pointwise::Unary(op, v)) if op == "stablehlo.negate" && v.ssa == b.ssa)
+        };
+        let z = match self.pointwise.get(&x.ssa).map(|p| &p.op) {
+            Some(Pointwise::Select(_, a, b)) if negates(a, b) => b,
+            Some(Pointwise::Select(_, a, b)) if negates(b, a) => a,
+            Some(Pointwise::Unary(op, a)) if op == "stablehlo.negate" => a,
+            _ => x,
+        };
+        let magnitude = self.cached_unary("stablehlo.abs", z)?;
+        let decay = self.cached_unary("stablehlo.negate", &magnitude)?;
+        let zero = self.scalar(0.0);
+        let one = self.scalar(1.0);
+        let positive = self.compare("GE", x, &zero);
+        if let Some(small) = self.cached_unary("stablehlo.logistic", &decay) {
+            let large = self.sub(&one, &small);
+            return Some(self.select(&positive, &large, &small));
+        }
+        let t = self.cached_unary("stablehlo.exponential", &decay)?;
+        let sum = self.add(&one, &t);
+        let den = self
+            .cached_unary("stablehlo.optimization_barrier", &sum)
+            .unwrap_or(sum);
+        let num = self.select(&positive, &one, &t);
+        Some(self.div(&num, &den))
+    }
+
     /// Recover a logit through layout operations that only copy its probability.
     /// Group summaries may select the exact stand-in probability 0.5 (logit 0).
     pub(crate) fn invlogit_operand(&mut self, p: &Value) -> Option<Value> {

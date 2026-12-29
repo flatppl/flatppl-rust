@@ -724,7 +724,18 @@ impl<'m> Emitter<'m> {
         if let Some(value) = self.fold_unary(op, a) {
             return value;
         }
-        if self.target == crate::Target::Cpu
+        // Unary maps commute with a change of logical axes. Evaluate the map
+        // on the source so that other views can share its physical result.
+        if self.source_derivative
+            && self.target == crate::Target::Cpu
+            && let Some(Pointwise::Reshape(input)) = self.pointwise.get(&a.ssa).map(|p| &p.op)
+            && input.ty == a.ty
+        {
+            let input = input.clone();
+            let out = self.unary(op, &input);
+            return self.axes_view(&out, self.axes_of(a));
+        }
+        let ssa = if self.target == crate::Target::Cpu
             && matches!(self.dtype, Dtype::F64)
             && matches!(
                 op,
@@ -732,18 +743,38 @@ impl<'m> Emitter<'m> {
             )
             && let Some(value) = self.repeated_unary(op, a)
         {
-            // A downstream density can still recover its log rate or logit.
-            self.remember_pointwise(&value.ssa, a, Pointwise::Unary(op.to_owned(), a.clone()));
-            return value;
-        }
-        let ty_text = a.ty.render(self.dtype, a.elem);
-        let ssa = self.pure_like(format!("{op} {} : {ty_text}", a.ssa), a);
+            value.ssa
+        } else if self.source_derivative
+            && op == "stablehlo.logistic"
+            // GPU f32 recomputes the sigmoid more cheaply than storing its tail.
+            && (self.target == crate::Target::Cpu || matches!(self.dtype, Dtype::F64))
+            && let Some(value) = self.shared_logistic(a)
+        {
+            value.ssa
+        } else {
+            self.pure_like(self.unary_rhs(op, a), a)
+        };
+        // A downstream density can still recover its log rate or logit.
         self.remember_pointwise(&ssa, a, Pointwise::Unary(op.to_owned(), a.clone()));
         Value {
             ssa,
             ty: a.ty.clone(),
             elem: a.elem,
         }
+    }
+
+    fn unary_rhs(&self, op: &str, a: &Value) -> String {
+        format!("{op} {} : {}", a.ssa, a.ty.render(self.dtype, a.elem))
+    }
+
+    fn cached_unary(&self, op: &str, a: &Value) -> Option<Value> {
+        let key = (self.unary_rhs(op, a), self.axes.get(&a.ssa).cloned());
+        let ssa = self.pure_ops.get(&key)?.clone();
+        Some(Value {
+            ssa,
+            ty: a.ty.clone(),
+            elem: a.elem,
+        })
     }
 
     /// Emit one elementwise binary op at `a`'s shape, with NO broadcasting —

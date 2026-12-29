@@ -1,4 +1,4 @@
-use flatppl_host::{Context, DerivativeMode, EmitOptions, Target};
+use flatppl_host::{Context, DerivativeMode, Dtype, EmitOptions, Target};
 
 #[test]
 fn expression_derivatives_compile_through_the_host_query_abi() {
@@ -33,6 +33,41 @@ fn bernoulli_logit_derivatives_share_one_sigmoid_for_both_outcomes() {
             .unwrap();
         let ir = query.compile(&EmitOptions::default()).unwrap().stablehlo;
         assert_eq!(ir.matches("stablehlo.logistic").count(), 1, "{ir}");
+    }
+}
+
+#[test]
+fn joint_bernoulli_score_reuses_its_exponential() {
+    let score = "x = elementof(cartpow(reals, 4))\ninputs = x\ny = [1, 0, 0, 1]\n";
+    for (x, y, target, dtype) in [
+        ("x", "y", Target::Cpu, Dtype::F64),
+        ("x", "y", Target::Gpu, Dtype::F64),
+        (
+            "array(x,[2,2],[1,2])",
+            "array(y,[2,2],[1,2])",
+            Target::Cpu,
+            Dtype::F32,
+        ),
+    ] {
+        let source = format!("{score}outputs = logdensityof(Bernoulli.(invlogit.({x})), {y})");
+        let query = Context::default().parse(&source, None, None).unwrap();
+        let opts = EmitOptions {
+            dtype,
+            target,
+            ..Default::default()
+        };
+        let ir = query
+            .compile_source(
+                &opts,
+                None,
+                true,
+                &[(DerivativeMode::Gradient, vec!["x".into()])],
+            )
+            .unwrap()
+            .stablehlo;
+        let exp = ir.matches("stablehlo.exponential").count();
+        let sigmoid = ir.matches("stablehlo.logistic").count();
+        assert_eq!(exp + sigmoid, 1, "{ir}");
     }
 }
 
