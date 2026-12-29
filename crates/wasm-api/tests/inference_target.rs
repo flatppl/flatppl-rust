@@ -649,13 +649,11 @@ P = bayesupdate(likelihoodof(kernelof(y,x), array([1,0,1,0],[2,2],[1,2])), lawof
     let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
     let score = target["source"].as_str().unwrap();
     assert!(!score.contains("Bernoulli"), "{score}");
-    for x in [-800, 800] {
-        assert_true(
-            &target,
-            &format!("[{x}.0,{x}.0,{x}.0,{x}.0]"),
-            "abs(m.outputs.value+1600.0)<1e-10",
-        );
-    }
+    assert_true(
+        &target,
+        "[-800.0,0.0,log(3.0),800.0]",
+        "abs(m.outputs.value+1600.0-log(3.0/8.0))<1e-10",
+    );
 }
 
 #[test]
@@ -667,8 +665,8 @@ P = bayesupdate(likelihoodof(kernelof(y,x), array([1,0,1,0],[2,2],[1,2])), lawof
     let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
     assert_true(
         &target,
-        "[-800.0,-800.0,-800.0,-800.0]",
-        "abs(m.outputs.value+1600.0)+abs(sum(m.outputs.grad)-2.0)<1e-10",
+        "[-800.0,0.0,log(3.0),log(2.0)]",
+        "abs(m.outputs.value+806.0-log(3.0)) + sum(abs.(m.outputs.grad .- [1.0,-1.0,-2.0,-2.0]))<1e-10",
     );
 }
 
