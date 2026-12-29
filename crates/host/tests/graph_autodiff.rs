@@ -72,6 +72,38 @@ fn callable_derivatives_use_independent_formals_before_application() {
 }
 
 #[test]
+fn small_gpu_normal_gradients_use_forward_and_backward_substitution() {
+    let query = Context::default()
+        .parse(
+            "c = elementof(cartpow(reals, [3,3]))\ninputs = c\n\
+         outputs = logdensityof(MvNormal([0.0,0.0,0.0], c), [1.0,2.0,3.0])",
+            None,
+            None,
+        )
+        .unwrap();
+    let opts = EmitOptions {
+        target: Target::Gpu,
+        restrict_enzyme_compatible: false,
+        ..Default::default()
+    };
+    let grad = query
+        .compile_source(
+            &opts,
+            None,
+            true,
+            &[(DerivativeMode::Gradient, vec!["c".into()])],
+        )
+        .unwrap();
+    for op in [
+        "stablehlo.cholesky",
+        "stablehlo.triangular_solve",
+        "stablehlo.while",
+    ] {
+        assert!(!grad.stablehlo.contains(op), "{op}");
+    }
+}
+
+#[test]
 fn normal_score_and_gradient_share_one_covariance_factor() {
     let query = Context::default()
         .parse(

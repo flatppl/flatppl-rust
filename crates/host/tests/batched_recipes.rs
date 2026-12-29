@@ -69,8 +69,8 @@ fn scalar_predicates_select_every_lane() -> Result<(), Box<dyn std::error::Error
 
 #[test]
 fn native_factorizations_batch_every_lane() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "mu = elementof(cartpow(reals, 3))\ncov = elementof(cartpow(reals, [3, 3]))\na = draw(MvNormal(mu = mu, cov = cov))\ninputs = (mu, cov)\noutputs = logdensityof(lawof(record(a = a)), record(a = [0.2, 0.1, -0.3]))\n";
-    // The Enzyme-restricted GPU profile unrolls matrices up to 8x8.
+    // Both GPU profiles unroll matrices up to 8x8.
+    let source = "mu = elementof(cartpow(reals, 9))\ncov = elementof(cartpow(reals, [9, 9]))\na = draw(MvNormal(mu = mu, cov = cov))\ninputs = (mu, cov)\noutputs = logdensityof(lawof(record(a = a)), record(a = zeros(9)))\n";
     for (target, restrict_enzyme_compatible) in [(Target::Cpu, true), (Target::Gpu, false)] {
         let options = EmitOptions {
             target,
