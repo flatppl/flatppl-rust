@@ -465,9 +465,14 @@
 (rewrite (Pullback "Bernoulli log density" 2 0)
   (BernoulliScore (Binary "divide" (Real 1.0) (Arg 0))
     (Binary "divide" (Real 1.0) (Binary "sub" (Real 1.0) (Arg 0)))) :ruleset pullbacks)
-; Evaluate the small tail directly for both observations.
+; Evaluate the observed tail directly, using a single sigmoid.
+(constructor BernoulliTail () Expr :unextractable)
+(rewrite (BernoulliTail)
+  (Unary "invlogit" (Ternary "ifelse" (Unary "iszero" (Unary "real" (Arg 1)))
+     (Arg 0) (Unary "neg" (Arg 0))))
+  :ruleset pullbacks)
 (rewrite (Pullback "Bernoulli logit log density" 2 0)
-  (BernoulliScore (Unary "invlogit" (Unary "neg" (Arg 0))) (Unary "invlogit" (Arg 0)))
+  (BernoulliScore (BernoulliTail) (BernoulliTail))
   :ruleset pullbacks)
 (constructor BinomialScore (Expr Expr) Expr :unextractable)
 (rewrite (BinomialScore successes failures)
