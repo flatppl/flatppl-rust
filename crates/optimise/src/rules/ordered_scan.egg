@@ -23,6 +23,20 @@
       ((ordered-block-choice width))
   :ruleset ordered-scan :name "ordered-scan.choose-width")
 
+; A serial vector loop already emits one step. Charge only the extra copies
+; in the loop and the tail. Short, costly steps can still run in pairs.
+(relation ordered-vector-scan (i64 i64))
+(relation ordered-vector-width (i64 i64))
+(ordered-vector-width 2 16)
+(ordered-vector-width 4 8)
+(ordered-vector-width 8 16)
+(rule ((ordered-vector-scan length nodes)
+       (ordered-vector-width width minimum)
+       (>= (/ length width) minimum)
+       (<= (* (- (+ width (% length width)) 1) nodes) 768))
+      ((ordered-block-choice width))
+  :ruleset ordered-scan :name "ordered-scan.choose-vector-width")
+
 (ruleset ordered-scan-index)
 
 ; The emitter proves the sequence has unit positive stride and fits the target
