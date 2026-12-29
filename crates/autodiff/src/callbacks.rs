@@ -45,7 +45,7 @@ pub(super) fn has_expansions(module: &Module) -> bool {
         {
             return true;
         }
-        if let Some((BuiltinId::Get | BuiltinId::Get0 | BuiltinId::Ifelse, args, _)) = crate::pointwise_call(module, id)
+        if let Some((BuiltinId::Get | BuiltinId::Get0 | BuiltinId::Ifelse | BuiltinId::Log, args, _)) = crate::pointwise_call(module, id)
             && args.iter().any(|&arg| matches!(crate::pointwise_call(module, resolve_ref(module,arg).0), Some((BuiltinId::Invlogit | BuiltinId::Exp, ..)))) {
             return true;
         }
@@ -367,6 +367,15 @@ fn selected_link(module: &mut Module, inputs: &HashSet<BindingId>, node: NodeId)
         Some((f, x))
     };
     let (f, inner) = match (op, args) {
+        // A downstream rule may read the primal again, e.g. as a softmax
+        // argument. Cancelling just the local derivative still overflows.
+        (BuiltinId::Log, &[value]) => {
+            let (BuiltinId::Exp, x) = link(value)? else {
+                return None;
+            };
+            return (tensor::real_shape(module, node)? == tensor::real_shape(module, x)?)
+                .then_some(x);
+        }
         (BuiltinId::Get | BuiltinId::Get0, [values, ..]) if !mapped => {
             let (f, x) = link(*values)?;
             let mut args = args.to_vec();

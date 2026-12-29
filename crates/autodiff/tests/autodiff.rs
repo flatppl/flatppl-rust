@@ -17,6 +17,32 @@ fn assert_inferred(module: &mut Module) {
 }
 
 #[test]
+fn log_of_exp_cancels_in_the_primal_read_by_downstream_rules() {
+    // At p = 800 the first softmax factor is one. Evaluating exp(p)
+    // before shifting the logits would instead produce infinity - infinity.
+    for (domain, expr) in [
+        ("reals", "[log(exp(p)) + 1.0, 2.0]"),
+        ("cartpow(reals, 2)", "log.(exp.(p))"),
+    ] {
+        let m = lower(&format!(
+            "p = elementof({domain})\ninputs = p\noutputs = logsumexp({expr})"
+        ));
+        for transform in [gradient, flatppl_autodiff::jvp, flatppl_autodiff::vjp] {
+            let mut d = transform(&m, &["p"]).unwrap();
+            flatppl_autodiff::prepare_source(&mut d);
+            let text = flatppl_syntax::print(&d);
+            assert!(!text.contains("log(") && !text.contains("log.("), "{text}");
+        }
+    }
+    // An input supplies its own value even when its definition is exp(p).
+    let m = lower("p = elementof(reals)\nr = exp(p)\ninputs = r\noutputs = log(r)");
+    let mut d = gradient(&m, &["r"]).unwrap();
+    flatppl_autodiff::prepare_source(&mut d);
+    let text = flatppl_syntax::print(&d);
+    assert!(text.contains("log(r)"), "{text}");
+}
+
+#[test]
 fn spherical_volume_cancels_the_radial_and_angular_factors_before_ad() {
     // At (y,0,1/2), 0<y<1/2, the density is 4 atan(2y)/y.
     // Its log derivative is -8y/3 + O(y^3). Forming the two poles
