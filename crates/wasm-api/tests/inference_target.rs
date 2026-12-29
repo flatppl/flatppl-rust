@@ -623,6 +623,25 @@ P = bayesupdate(likelihoodof(kernelof(y,p),{data}), lawof((p=p)))"
 }
 
 #[test]
+fn opposite_binary_outcomes_share_the_logistic_tail() {
+    for (law, data) in [
+        ("Bernoulli.(invlogit.(x))", "[1,0,1]"),
+        ("Binomial.(5,invlogit.(x))", "[1,2,4]"),
+    ] {
+        let target = prepare(
+            &format!(
+                "x ~ iid(Normal(0.0,1.0),3)
+y ~ {law}
+P = bayesupdate(likelihoodof(kernelof(y,x),{data}), lawof((x=x)))"
+            ),
+            "P",
+        );
+        let source = target["source"].as_str().unwrap();
+        assert_eq!(source.matches("log1p").count(), 1, "{source}");
+    }
+}
+
+#[test]
 fn score_and_gradient_share_the_mixture_component_densities() {
     let target = prepare(
         "p ~ Uniform(unitinterval)
