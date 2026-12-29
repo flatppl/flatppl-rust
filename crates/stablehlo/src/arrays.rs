@@ -266,9 +266,12 @@ pub(crate) fn lower_scatter(
         }
         let index = crate::ops::lower_selector(e, selector)?;
         // The fixed indices of the whole axis, in order, select it as `all` does.
-        if e.batch_rank(&index) == 0
-            && e.constant_integer_vector(&index)
-                .is_some_and(|v| v.iter().copied().eq(base..base + n as i64))
+        let fixed = (e.batch_rank(&index) == 0)
+            .then(|| e.constant_integer_vector(&index))
+            .flatten();
+        if fixed
+            .as_deref()
+            .is_some_and(|v| v.iter().copied().eq(base..base + n as i64))
         {
             window.push(expected.len());
             expected.push(n);
@@ -295,6 +298,13 @@ pub(crate) fn lower_scatter(
                 id,
                 format!("`{head}`: a selector index must be an integer"),
             ));
+        }
+        if size.len() == 1
+            && along.is_some()
+            && let Some(result) =
+                e.repeated_scatter(id, n, base, &index, fixed.as_deref(), &values)?
+        {
+            return Ok(result);
         }
         let index = e.checked_index(id, &index, n, base)?;
         let index = if base == 0 {

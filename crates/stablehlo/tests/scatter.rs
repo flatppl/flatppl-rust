@@ -113,6 +113,45 @@ fn a_runtime_index_is_checked() {
 }
 
 #[test]
+fn repeated_axes_sum_updates_in_the_right_direction() {
+    for (call, axis) in [
+        ("scatter(x, 3, [1, 2, 3, 1, 2, 3])", 0),
+        ("scatter0(x, 3, [0, 0, 1, 1, 2, 2])", 1),
+    ] {
+        let ir = emit(&format!(
+            "x = elementof(cartpow(reals, 6))\ninputs = x\noutputs = {call}\n"
+        ))
+        .unwrap();
+        assert!(
+            ir.contains(&format!("across dimensions = [{axis}]")),
+            "{ir}"
+        );
+        assert!(!ir.contains("\"stablehlo.scatter\""), "{ir}");
+    }
+
+    let irregular = emit("x = elementof(cartpow(reals, 6))\ninputs = x\noutputs = scatter(x, 3, [1, 2, 3, 1, 2, 2])\n").unwrap();
+    assert!(irregular.contains("\"stablehlo.scatter\""), "{irregular}");
+}
+
+#[test]
+fn repeated_runtime_indices_keep_the_check_and_scatter_the_sums() {
+    let ir = emit(
+        "x = elementof(cartpow(reals, 6))\ni = elementof(cartpow(integers, 3))\n\
+                   inputs = (x, i)\noutputs = scatter(x, 4, i[[1, 2, 3, 1, 2, 3]])\n",
+    )
+    .unwrap();
+    assert!(ir.contains("stablehlo.compare GE"), "{ir}");
+    assert!(
+        ir.contains("applies stablehlo.add across dimensions = [0]"),
+        "{ir}"
+    );
+    assert!(
+        ir.contains("tensor<3x1xi64>, tensor<3xf64>) -> tensor<4xf64>"),
+        "{ir}"
+    );
+}
+
+#[test]
 fn an_all_axis_is_an_update_window() {
     let source = "x = elementof(cartpow(reals, [3, 2]))\ni = elementof(cartpow(integers, 3))\n\
                   inputs = (x, i)\noutputs = scatter(x, [4, 2], i, all)\n";

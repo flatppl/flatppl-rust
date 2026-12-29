@@ -2835,6 +2835,79 @@ impl<'m> Emitter<'m> {
         }
     }
 
+    /// Repeating a vector of positions is a broadcast. Its transpose
+    /// sums the repeated updates before scattering to those positions.
+    pub(crate) fn repeated_scatter(
+        &mut self,
+        id: NodeId,
+        n: u64,
+        base: i64,
+        index: &Value,
+        fixed: Option<&[i64]>,
+        values: &Value,
+    ) -> Result<Option<Value>, EmitError> {
+        fn layout(
+            rows: u64,
+            base: i64,
+            ids: impl ExactSizeIterator<Item = i64> + Clone,
+        ) -> Option<([u64; 2], usize)> {
+            let count = ids.len() as u64;
+            if rows == 0 || count <= rows || !count.is_multiple_of(rows) {
+                return None;
+            }
+            let repeats = count / rows;
+            if ids
+                .clone()
+                .enumerate()
+                .all(|(i, v)| v == base + (i as u64 % rows) as i64)
+            {
+                Some(([repeats, rows], 0))
+            } else if ids
+                .enumerate()
+                .all(|(i, v)| v == base + (i as u64 / repeats) as i64)
+            {
+                Some(([rows, repeats], 1))
+            } else {
+                None
+            }
+        }
+
+        if self.batch_rank(values) != 0
+            || self.batch_rank(index) != 0
+            || index.ty != values.ty
+            || self.constants.contains_key(&values.ssa)
+        {
+            return Ok(None);
+        }
+        let (source, plan) = match self.pointwise.get(&index.ssa).map(|p| &p.op) {
+            // The same whole-axis selection can repeat a *computed* index
+            // vector. Every element participates, so check it only once.
+            Some(Pointwise::Gather(source, 0, ids))
+                if let [Some(rows)] = *shape(&source.ty)
+                    && self.batch_rank(source) == 0 =>
+            {
+                (Some(source), layout(rows, 0, ids.iter().map(|&i| i as i64)))
+            }
+            _ if let Some(ids) = fixed => (None, layout(n, base, ids.iter().copied())),
+            _ => return Ok(None),
+        };
+        let Some(([m, k], axis)) = plan else {
+            return Ok(None);
+        };
+        let source = source.cloned();
+        let matrix = self.reshape(values, MlirTy::Ranked(vec![Some(m), Some(k)]));
+        let updates = self.reduce_axis("stablehlo.add", "0.000000e+00", &matrix, axis);
+        let Some(source) = source else {
+            return Ok(Some(updates));
+        };
+        let mut positions = self.checked_index(id, &source, n, base)?;
+        if base != 0 {
+            let first = self.int_value_const(base);
+            positions = self.sub(&positions, &first);
+        }
+        Ok(Some(self.scatter_add_rows(n, &positions, &updates)))
+    }
+
     /// Add `updates` into a zero array of shape `dims`. Operand axis
     /// `selected[k]` takes its zero-based coordinate from `columns[k]`, which
     /// has the shape of the non-window update axes. Every other operand axis is
