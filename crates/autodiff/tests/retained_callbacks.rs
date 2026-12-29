@@ -119,6 +119,23 @@ outputs = sum(sums .* sums) + sum(peaks .* peaks)
 }
 
 #[test]
+fn nested_sums_keep_a_single_matrix_of_contributions() {
+    let source = "
+means = elementof(cartpow(reals, 3))
+points = elementof(cartpow(cartpow(reals, 16), 3))
+quadratic(x, m) = -((x - m)^2)
+row(xs, m) = sum(quadratic.(xs, m))
+inputs = (points, means)
+outputs = sum(row.(points, means))
+";
+    check_transforms(source, &["points", "means"]);
+    let module = lower(source);
+    let text = flatppl_syntax::print(&gradient(&module, &["points", "means"]).unwrap());
+    assert!(text.contains("aggregate(sum,"), "{text}");
+    assert!(text.contains("rowstack(points)"), "{text}");
+}
+
+#[test]
 fn differentiates_nested_fixed_event_callbacks() {
     check_transforms(
         "
