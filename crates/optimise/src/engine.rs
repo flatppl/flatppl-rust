@@ -65,20 +65,55 @@ struct Catalogue {
     profile: Profile,
     /// The portable rules of the lowered stage, on a determinized module.
     lowered: bool,
+    glm_only: bool,
     measures: bool,
     predicates_and_reductions: bool,
     fixed_counts: bool,
 }
 
 impl Catalogue {
-    fn for_query(profile: Profile, stage: Stage, terms: &[Term], facts: &[Fact]) -> Self {
+    fn for_query(profile: Profile, stage: Stage, terms: &[Term], facts: &[Fact]) -> Option<Self> {
         let lowered = profile == Profile::Portable && stage == Stage::Lowered;
+        let mut glm_only = false;
+        if lowered {
+            if !facts
+                .iter()
+                .any(|f| matches!(f.name, "fixed-trials" | "fixed-tails"))
+                && !terms
+                    .iter()
+                    .any(|t| crate::lowered::link_candidate(terms, t))
+            {
+                return None;
+            }
+        } else if !has_non_glm_candidates(terms, facts, profile) {
+            // A GLM starts with a matrix product. A single law rewritten to
+            // a fresh regression head cannot identify two written terms and
+            // thereby enable a second rewrite in the portable catalogue.
+            if !matches!(profile, Profile::Portable | Profile::Stan)
+                || !facts.iter().any(|f| f.name == "real-matrix")
+                || !terms
+                    .iter()
+                    .any(|t| matches!(t, Term::Call(op, _) if op == "mul"))
+            {
+                return None;
+            }
+            let mut laws = terms.iter().filter(|t| {
+                matches!(t, Term::Call(op, _) if matches!(op.as_str(),
+                    "broadcast.Normal" | "broadcast.Bernoulli" | "broadcast.Poisson"))
+            });
+            laws.next()?;
+            glm_only = profile == Profile::Portable
+                && laws.next().is_none()
+                && !terms
+                    .iter()
+                    .any(|t| matches!(t, Term::Call(op, _) if op.starts_with("regression.")));
+        }
         // Measure rules require original constructor fields or scoped scoring
         // witnesses. The predicate/reduction rules introduce no new heads
         // reachable from the remaining catalogues.
         let measures = !lowered
             && facts.iter().any(|fact| {
-                fact.name.starts_with("gaussian-")
+                (fact.name.starts_with("gaussian-") && !native_site(fact))
                     || fact.name.starts_with("conjugate-")
                     || fact.name.starts_with("measure-")
             });
@@ -88,20 +123,24 @@ impl Catalogue {
                     "land" | "lor" | "lxor" | "lnot" | "equal" | "unequal" | "ifelse"
                     | "logsumexp" | "logsumexp.pair" | "special-functions.log_ndtr"))
             });
-        Self {
+        Some(Self {
             profile,
             lowered,
+            glm_only: glm_only && !measures,
             measures,
             predicates_and_reductions,
             fixed_counts: facts
                 .iter()
                 .any(|fact| matches!(fact.name, "fixed-poisson-partition" | "fixed-tails")),
-        }
+        })
     }
 
     /// The ruleset a query of this catalogue runs. The CPU schedule of
     /// StableHLO holds every rule of its GPU schedule.
     fn schedule(self) -> &'static str {
+        if self.glm_only {
+            return "glm";
+        }
         if self.lowered {
             return "query-portable-lowered";
         }
@@ -113,6 +152,9 @@ impl Catalogue {
     }
 
     fn index(self) -> usize {
+        if self.glm_only {
+            return 17;
+        }
         if self.lowered {
             return 16;
         }
@@ -131,8 +173,8 @@ impl Catalogue {
 thread_local! {
     // Egglog snapshots share their intern pools, so retire the template after
     // a bounded amount of input and derived data have passed through it.
-    static CATALOGUES: RefCell<[Option<(EGraph, usize)>; 17]> = const {
-        RefCell::new([const { None }; 17])
+    static CATALOGUES: RefCell<[Option<(EGraph, usize)>; 18]> = const {
+        RefCell::new([const { None }; 18])
     };
 }
 
@@ -175,6 +217,10 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
             "lowered-schedule",
             "(unstable-combined-ruleset query-portable-lowered analysis links fixed-counts)",
         );
+        return graph;
+    }
+    if config.glm_only {
+        load("glm", include_str!("rules/glm.egg"));
         return graph;
     }
     load("portable", include_str!("rules/portable.egg"));
@@ -236,24 +282,11 @@ pub(super) fn optimise(
     stage: Stage,
     rules: &RulePolicy,
 ) -> Option<Extraction> {
-    let lowered = profile == Profile::Portable && stage == Stage::Lowered;
     if rules.is_all_disabled() || roots.is_empty() || terms.len() + facts.len() > MAX_INPUT_ROWS {
         return None;
     }
-    let candidates = if lowered {
-        facts
-            .iter()
-            .any(|f| matches!(f.name, "fixed-trials" | "fixed-tails"))
-            || terms
-                .iter()
-                .any(|t| crate::lowered::link_candidate(terms, t))
-    } else {
-        has_candidates(terms, facts, profile)
-    };
-    if !candidates {
-        return None;
-    }
-    optimise_query(terms, roots, facts, profile, stage, rules)
+    let config = Catalogue::for_query(profile, stage, terms, facts)?;
+    optimise_query(terms, roots, facts, config, rules)
         .ok()
         .flatten()
 }
@@ -326,15 +359,21 @@ fn saturate(graph: &mut EGraph, rules: &str, matches: &mut usize) -> Result<bool
     Ok(false)
 }
 
+// A native site has no effect without a separate folding or transport witness.
+fn native_site(fact: &Fact) -> bool {
+    matches!(
+        fact.name,
+        "gaussian-native-normal" | "gaussian-native-mvnormal"
+    )
+}
+
 fn optimise_query(
     terms: &mut Vec<Term>,
     roots: &[usize],
     facts: &[Fact],
-    profile: Profile,
-    stage: Stage,
+    config: Catalogue,
     policy: &RulePolicy,
 ) -> Result<Option<Extraction>, Error> {
-    let config = Catalogue::for_query(profile, stage, terms, facts);
     let mut graph = catalogue(config, terms.len() + facts.len(), policy);
     graph.update(|mut state| {
         let mut values = Vec::with_capacity(terms.len());
@@ -343,7 +382,14 @@ fn optimise_query(
             values.push(state.add(name, RawValues(args))?);
         }
         for fact in facts {
-            if config.lowered && !LOWERED_FACTS.contains(&fact.name) {
+            if config.lowered && !LOWERED_FACTS.contains(&fact.name)
+                || !config.measures && native_site(fact)
+                || config.glm_only
+                    && !matches!(
+                        fact.name,
+                        "real-matrix" | "shape-real" | "shape-real-vector"
+                    )
+            {
                 continue;
             }
             let args = encode_args(&mut state, &fact.args, &values)?;
@@ -354,7 +400,7 @@ fn optimise_query(
 
     // The emitter's GPU fusion can make a full negation and gather cheaper
     // than an independently materialized narrow map. Keep that schedule on GPU.
-    let rules = match profile {
+    let rules = match config.profile {
         Profile::StableHlo {
             target: Target::Gpu,
             ..
@@ -377,7 +423,7 @@ fn optimise_query(
     Ok(choices.and_then(|dag| dag.improve(terms, roots, MAX_TRIAL_VISITS)))
 }
 
-fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
+fn has_non_glm_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
     use FactArg::{Call, Expr, Int};
 
     let hlo = matches!(profile, Profile::StableHlo { .. });
@@ -403,10 +449,7 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
     let mut empty_vectors = HashSet::new();
     let mut unit_counts = HashSet::new();
     let mut discardable = HashSet::new();
-    let mut has_design = false;
     for fact in facts {
-        // Every GLM rewrite starts with a real design matrix times a vector.
-        has_design |= fact.name == "real-matrix";
         match (fact.name, fact.args.as_slice()) {
             (name, _) if name.starts_with("conjugate-") => return true,
             (_, _) if crate::gaussian::has_candidate(fact, terms) => return true,
@@ -504,11 +547,6 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
             }
             ("ifelse", [c, a, b]) => a == b || boolean(*c) || (boolean(*a) && boolean(*b)),
             ("mul", [x, y]) if hlo || stan => is_transposed(*x, *y) || is_transposed(*y, *x),
-            ("broadcast.Normal" | "broadcast.Bernoulli" | "broadcast.Poisson", _)
-                if stan || profile == Profile::Portable =>
-            {
-                has_design
-            }
             _ if !hlo => false,
             ("tile", [_, counts]) => matches!(terms[*counts], Term::Integer(1)) || unit_counts.contains(counts),
             ("addaxes", [x, left, right]) => {
@@ -1151,6 +1189,44 @@ impl CostModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glm_can_make_two_written_branches_equal() {
+        use crate::types::fact;
+        use FactArg::Int;
+
+        let mut terms = vec![
+            Term::Leaf(0),
+            Term::Leaf(1),
+            Term::Leaf(2),
+            Term::Call("mul".into(), vec![0, 1]),
+            Term::Call("broadcast.Normal".into(), vec![3, 2]),
+            Term::Real(0),
+            Term::Call("regression.NormalGLM".into(), vec![0, 5, 1, 2]),
+            Term::Leaf(7),
+            Term::Call("ifelse".into(), vec![7, 4, 6]),
+        ];
+        let facts = [
+            fact("real-matrix", 0, [Int(3), Int(2)]),
+            fact("shape-real-vector", 1, [Int(2)]),
+            fact("shape-real", 2, []),
+            fact("shape-real-vector", 3, [Int(3)]),
+            fact("type-id", 4, [Int(1)]),
+            fact("bool-value", 7, []),
+            fact("portable-discardable", 7, []),
+            fact("type-id", 8, [Int(1)]),
+        ];
+        let result = optimise(
+            &mut terms,
+            &[8],
+            &facts,
+            Profile::Portable,
+            Stage::Source,
+            &RulePolicy::default(),
+        )
+        .expect("the GLM exposes identical branches");
+        assert_eq!(result.roots, [6]);
+    }
 
     #[test]
     fn a_four_operand_term_survives_extraction() {
