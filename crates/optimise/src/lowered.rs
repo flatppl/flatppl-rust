@@ -72,6 +72,34 @@ fn record_head(m: &Module, c: &Call, prefix: &str) -> Option<(String, Vec<NodeId
     Some((head, c.named.iter().map(|field| field.value).collect()))
 }
 
+// On multiple axes a scalar density builds its record inside the map. Only
+// project the direct parameter and observation order. Retain the function
+// operand so extraction can always reproduce the original call.
+fn mapped_family<'a>(m: &'a Module, c: &Call) -> Option<&'a str> {
+    let cells = flatppl_core::graph::mapped_density(m, c)?;
+    let family = constant(m, cells.tag)?;
+    let names: &[&str] = match family {
+        "Bernoulli" => &["p"],
+        "Binomial" => &["n", "p"],
+        "Poisson" | "ContinuedPoisson" => &["rate"],
+        _ => return None,
+    };
+    if !cells
+        .fields
+        .iter()
+        .map(|(field, _)| m.resolve(*field))
+        .eq(names.iter().copied())
+    {
+        return None;
+    }
+    let operands = cells
+        .fields
+        .iter()
+        .map(|(_, arg)| *arg)
+        .chain([cells.observation]);
+    operands.eq(c.args[1..].iter().copied()).then_some(family)
+}
+
 /// The lowered head of a call and its operands, in rebuild order.
 pub(super) fn head(m: &Module, c: &Call) -> Option<(String, Vec<NodeId>)> {
     if c.inputs.is_some() {
@@ -89,6 +117,10 @@ pub(super) fn head(m: &Module, c: &Call) -> Option<(String, Vec<NodeId>)> {
             format!("density.{}", constant(m, family)?),
             vec![params, observed],
         )),
+        ("broadcast", [op, ..]) if matches!(m.node(*op), Node::Call(_)) => {
+            let family = mapped_family(m, c)?;
+            Some((format!("broadcast.mapped.{family}"), c.args.to_vec()))
+        }
         ("broadcast", [op, rest @ ..]) => match (constant(m, *op)?, rest) {
             ("record", []) => record_head(m, c, "broadcast.record"),
             ("builtin_logdensityof", &[family, params, observed]) if c.named.is_empty() => Some((
@@ -143,6 +175,9 @@ fn constant_node(m: &mut Module, name: &str) -> NodeId {
 
 /// The call a lowered head came from, or `None` for any other head.
 pub(super) fn rebuild(m: &mut Module, head: &str, args: &[NodeId]) -> Option<NodeId> {
+    if head.starts_with("broadcast.mapped.") {
+        return Some(build_call(m, "broadcast", args));
+    }
     if let Some(names) = head.strip_prefix("broadcast.record.") {
         let op = constant_node(m, "record");
         return Some(record_call(m, names, args, Some(op)));
@@ -173,6 +208,9 @@ pub(super) fn linked_law(terms: &[crate::engine::Term], term: &crate::engine::Te
     let Term::Call(head, children) = term else {
         return false;
     };
+    if head.starts_with("broadcast.mapped.") {
+        return matches!(children.as_slice(), [.., p, _] if link_term(terms, *p).is_some());
+    }
     let [params, _] = children.as_slice() else {
         return false;
     };
@@ -251,7 +289,9 @@ pub(super) fn reduced_log_rate_term(
 /// A head the link rules replace by a stable form in the same class: a law of
 /// a link family, or `iszero` of an `exp` that underflows.
 pub(super) fn unstable_head(head: &str) -> bool {
-    link_law_head(head) || matches!(head, "iszero" | "broadcast.iszero")
+    link_law_head(head)
+        || head.starts_with("broadcast.mapped.")
+        || matches!(head, "iszero" | "broadcast.iszero")
 }
 
 /// A lowered density head of a family the link rules read.
@@ -465,6 +505,10 @@ pub(super) fn trigger(m: &Module, rules: &RulePolicy, sufficient_statistics: boo
             };
             match (builtin(m, c), c.args.as_ref()) {
                 (Some("sum"), _) if counts => count_sum(m, c),
+                (Some("broadcast"), [op, .., param, _]) if matches!(m.node(*op), Node::Call(_)) => {
+                    link_path(m, *param).is_some()
+                        && mapped_family(m, c).is_some_and(|f| families.contains(&f))
+                }
                 (Some("builtin_logdensityof"), [family, params, _]) => {
                     constant(m, *family).is_some_and(|f| families.contains(&f))
                         && has_link_field(m, *params)

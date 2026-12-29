@@ -599,6 +599,24 @@ P = bayesupdate(likelihoodof(kernelof(y,p),[1,2,3]), lawof((p=p)))";
 }
 
 #[test]
+fn binomial_logit_vectors_keep_the_coefficient_in_both_tails() {
+    let source = "x ~ Normal(0, 100)
+y ~ Binomial.([2,3,5],invlogit.(x .+ [0.0,0.0,0.0]))
+P = bayesupdate(likelihoodof(kernelof(y,x),[2,0,4]), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    let score = target["source"].as_str().unwrap();
+    assert!(!score.contains("Binomial"), "{score}");
+    // Six successes, four failures, and C(5,4) ways to get the last count.
+    for (point, loss) in [("[-800.0]", 4800), ("[800.0]", 3200)] {
+        assert_true(
+            &target,
+            point,
+            &format!("abs(m.outputs.value-log(5.0)+{loss})<1e-10"),
+        );
+    }
+}
+
+#[test]
 fn fixed_bernoulli_trials_and_geometric_waits_keep_their_scores() {
     // Both data sets give three successes. The waiting times count failures.
     for (law, data, failures) in [
@@ -619,6 +637,55 @@ P = bayesupdate(likelihoodof(kernelof(y,p),{data}), lawof((p=p)))"
                  + abs(m.outputs.grad[1]-(3/0.25-{failures}/0.75))<1e-10"
             ),
         );
+    }
+}
+
+#[test]
+fn matrix_logit_scores_keep_finite_tails() {
+    let source = "x ~ iid(Normal(0, 100), 4)
+z = array(x, [2, 2], [1, 2])
+y ~ Bernoulli.(invlogit.(z))
+P = bayesupdate(likelihoodof(kernelof(y,x), array([1,0,1,0],[2,2],[1,2])), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    let score = target["source"].as_str().unwrap();
+    assert!(!score.contains("Bernoulli"), "{score}");
+    assert_true(
+        &target,
+        "[-800.0,0.0,log(3.0),800.0]",
+        "abs(m.outputs.value+1600.0-log(3.0/8.0))<1e-10",
+    );
+}
+
+#[test]
+fn matrix_poisson_scores_keep_finite_log_rates() {
+    let source = "x ~ iid(Normal(0, 100), 4)
+z = array(x, [2, 2], [1, 2])
+y ~ Poisson.(exp.(z))
+P = bayesupdate(likelihoodof(kernelof(y,x), array([1,0,1,0],[2,2],[1,2])), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    assert_true(
+        &target,
+        "[-800.0,0.0,log(3.0),log(2.0)]",
+        "abs(m.outputs.value+806.0-log(3.0)) + sum(abs.(m.outputs.grad .- [1.0,-1.0,-2.0,-2.0]))<1e-10",
+    );
+}
+
+#[test]
+fn opposite_binary_outcomes_share_the_logistic_tail() {
+    for (law, data) in [
+        ("Bernoulli.(invlogit.(x))", "[1,0,1]"),
+        ("Binomial.(5,invlogit.(x))", "[1,2,4]"),
+    ] {
+        let target = prepare(
+            &format!(
+                "x ~ iid(Normal(0.0,1.0),3)
+y ~ {law}
+P = bayesupdate(likelihoodof(kernelof(y,x),{data}), lawof((x=x)))"
+            ),
+            "P",
+        );
+        let source = target["source"].as_str().unwrap();
+        assert_eq!(source.matches("log1p").count(), 1, "{source}");
     }
 }
 

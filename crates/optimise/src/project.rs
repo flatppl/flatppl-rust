@@ -808,6 +808,24 @@ impl<'a> Project<'a> {
         }
     }
 
+    // The projected parameter record can instead be local to a scalar map.
+    fn binomial_counts(&self, args: &[usize]) -> bool {
+        let (n, y) = match *args {
+            [_, n, _, y] => (n, y),
+            [params, y] => {
+                let Term::Call(_, fields) = &self.terms[params] else {
+                    return false;
+                };
+                let [n, _] = fields[..] else { return false };
+                (n, y)
+            }
+            _ => return false,
+        };
+        fixed_counts::binomial_counts(self.m, self.origins[n], self.origins[y], |id| {
+            self.cuts.resolve(self.m, id)
+        }) == Some(true)
+    }
+
     fn project_node(&mut self, id: NodeId, depth: usize) -> Option<usize> {
         if let Some(&i) = self.by_node.get(&id) {
             return Some(i);
@@ -951,6 +969,22 @@ impl<'a> Project<'a> {
         if allowed {
             if let Term::Call(head, args) = term {
                 match (head.as_str(), args.as_slice()) {
+                    (
+                        "density.Binomial"
+                        | "broadcast.density.Binomial"
+                        | "broadcast.mapped.Binomial",
+                        _,
+                    ) if !self.hlo() && self.binomial_counts(args) => {
+                        self.facts.push(fact("discrete-counts", i, []));
+                    }
+                    (
+                        "density.Poisson"
+                        | "broadcast.density.Poisson"
+                        | "broadcast.mapped.Poisson",
+                        &[.., y],
+                    ) if !self.hlo() && fixed_counts::integer_counts(m, self.origins[y]) => {
+                        self.facts.push(fact("discrete-counts", i, []));
+                    }
                     ("interval", [low, high]) => {
                         for &bound in [low, high] {
                             if let Some(key) = interval_bound(&self.terms, bound) {
