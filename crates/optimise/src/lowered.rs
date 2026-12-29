@@ -27,6 +27,7 @@ const RULESETS: &[(&str, &[&str])] = &[(
         "Poisson",
         "ContinuedPoisson",
         "Categorical",
+        "Categorical0",
     ],
 )];
 

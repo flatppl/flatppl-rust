@@ -228,6 +228,17 @@ eta = elementof(cartpow(reals, 2))
 inputs = eta
 outputs = logdensityof(Binomial.([4, 7], invlogit.(eta)), [2, 7])
 ",
+        "
+eta = elementof(cartpow(reals, 3))
+inputs = eta
+outputs = logdensityof(Categorical0.(softmax.([eta, eta])), [0, 2])
+",
+        "
+eta = elementof(cartpow(reals, 3))
+rows = softmax.([eta, eta, eta])
+inputs = eta
+outputs = logdensityof(Categorical.(rows[[2, 1]]), [3, 1])
+",
     ] {
         let model = lower(source);
         for differentiate in [gradient, jvp, vjp] {

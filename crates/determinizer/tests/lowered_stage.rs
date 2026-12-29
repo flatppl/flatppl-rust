@@ -257,6 +257,13 @@ fn link_laws_lower_to_their_stable_forms() {
             &["logsoftmax"][..],
             &["Categorical"][..],
         ),
+        (
+            "v = elementof(cartpow(reals, 3))\ninputs = v\n\
+             outputs = logdensityof(Categorical0(softmax(v)), 0)\n"
+                .to_owned(),
+            &["logsoftmax", "get0"][..],
+            &["Categorical0"][..],
+        ),
     ];
     for (source, kept, removed) in &cases {
         let before = flatppl_syntax::print(&lower_before_stage(source));

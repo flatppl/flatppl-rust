@@ -232,6 +232,9 @@ pub struct Emitter<'m> {
     /// pre-bound to its `%argN` `Value` via [`Emitter::bind`]) before the body
     /// graph that references it is walked.
     memo: HashMap<NodeId, Value>,
+    /// A caller-supplied value can replace the source expression. Memoized
+    /// computations retain their definition, even if a sibling used them first.
+    bound: HashSet<NodeId>,
     /// Concrete callback annotations are scoped to the current application.
     scoped_types: HashMap<NodeId, Type>,
     scoped_inputs: HashMap<NodeId, Type>,
@@ -328,6 +331,7 @@ impl<'m> Emitter<'m> {
             integrating: false,
             next: 0,
             memo: HashMap::new(),
+            bound: HashSet::new(),
             scoped_types: HashMap::new(),
             scoped_inputs: HashMap::new(),
             inference_module: None,
@@ -5442,7 +5446,23 @@ impl<'m> Emitter<'m> {
     /// it expects the caller to have done this first, rather than guessing an
     /// argument's `Value` itself.
     pub fn bind(&mut self, id: NodeId, value: Value) {
+        self.bound.insert(id);
         self.memo.insert(id, value);
+    }
+
+    /// Follow aliases only as far as the first supplied value.
+    pub(crate) fn definition(&self, mut id: NodeId) -> Option<&'m Node> {
+        for _ in 0..=self.m.binding_count() {
+            if self.bound.contains(&id) {
+                return None;
+            }
+            let rhs = self.resolve_ref_one(id);
+            if rhs == id {
+                return Some(self.m.node(id));
+            }
+            id = rhs;
+        }
+        None
     }
 
     /// Read a node from the underlying module. A narrow accessor for

@@ -284,6 +284,21 @@ fn a_vector_parameter_is_checked_per_element() {
 }
 
 #[test]
+fn promoted_probabilities_replace_the_softmax_including_singleton_batches() {
+    for (p, score) in [
+        ("softmax(q)", "logdensityof(Categorical(p), 2)"),
+        ("[softmax(q)]", "logdensityof(Categorical0.(p), [1])"),
+        ("softmax(q)", "logdensityof(Multinomial(1, p), [0, 1, 0])"),
+    ] {
+        let ir = emit(&format!(
+            "q = [0.0, -120.0, -2.0]\np = {p}\ninputs = (q, p)\noutputs = {score}\n"
+        ));
+        assert!(checked(&ir), "{ir}");
+        assert!(!ir.contains("stablehlo.exponential"), "{ir}");
+    }
+}
+
+#[test]
 fn a_runtime_simplex_checks_cells_and_total() {
     let ir = emit(&density(
         "p = elementof(cartpow(reals, 3))",

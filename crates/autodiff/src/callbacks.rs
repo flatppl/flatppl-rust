@@ -46,7 +46,7 @@ pub(super) fn has_expansions(module: &Module) -> bool {
             return true;
         }
         if let Some((BuiltinId::Get | BuiltinId::Get0 | BuiltinId::Ifelse, args, _)) = crate::pointwise_call(module, id)
-            && args.iter().any(|&arg| matches!(crate::pointwise_call(module, resolve_ref(module,arg).0), Some((BuiltinId::Invlogit | BuiltinId::Exp, ..)))) {
+            && args.iter().any(|&arg| matches!(crate::pointwise_call(module, resolve_ref(module,arg).0), Some((BuiltinId::Invlogit | BuiltinId::Exp, ..) | (BuiltinId::Softmax, _, true)))) {
             return true;
         }
         if normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some()
@@ -367,6 +367,24 @@ fn selected_link(module: &mut Module, inputs: &HashSet<BindingId>, node: NodeId)
         Some((f, x))
     };
     let (f, inner) = match (op, args) {
+        // Selecting whole rows commutes with their independent softmaxes.
+        // A selection within a row would change the normalising sum.
+        (BuiltinId::Get | BuiltinId::Get0, &[values, index])
+            if !mapped && tensor::nested_vector(module, values).is_some() =>
+        {
+            let rows = resolve_unpromoted(module, inputs, values)?;
+            let (BuiltinId::Softmax, &[logits], true) = crate::pointwise_call(module, rows)? else {
+                return None;
+            };
+            let expected = module.type_of(node)?.clone();
+            let gather = graph::call(module, op, &[logits, index]);
+            let result = if tensor::nested_vector(module, node).is_some() {
+                tensor::broadcast(module, BuiltinId::Softmax, &[gather])
+            } else {
+                graph::call(module, BuiltinId::Softmax, &[gather])
+            };
+            return annotate_equivalent(module, result, &expected);
+        }
         (BuiltinId::Get | BuiltinId::Get0, [values, ..]) if !mapped => {
             let (f, x) = link(*values)?;
             let mut args = args.to_vec();
@@ -1016,7 +1034,9 @@ impl Scope<'_> {
                             Event::vector(cells)
                         }
                         BuiltinId::Broadcast => self.vector_broadcast(&call.args)?,
-                        BuiltinId::Softmax => Event::vector(self.softmax(&call.args)?),
+                        BuiltinId::Softmax | BuiltinId::Logsoftmax => {
+                            Event::vector(self.softmax(&call.args, head == BuiltinId::Logsoftmax)?)
+                        }
                         BuiltinId::Mul => self.apply_matrix(&call.args)?,
                         BuiltinId::Cumsum => self.prefix_sum(&call.args)?,
                         BuiltinId::Add | BuiltinId::Sub => {
@@ -1128,7 +1148,7 @@ impl Scope<'_> {
         Some(Event::vector(cells))
     }
 
-    fn softmax(&mut self, args: &[NodeId]) -> Option<Vec<Cell>> {
+    fn softmax(&mut self, args: &[NodeId], log: bool) -> Option<Vec<Cell>> {
         let [input] = *args else {
             return None;
         };
@@ -1148,9 +1168,14 @@ impl Scope<'_> {
             self.shared.insert(highest.value);
         }
         let mut weights = Vec::with_capacity(logits.len());
+        let mut shifts = Vec::new();
         for term in logits {
             self.shared.insert(term.value);
             let shift = self.pointwise_call(BuiltinId::Sub, vec![term, highest.clone()])?;
+            if log {
+                self.shared.insert(shift.value);
+                shifts.push(shift.clone());
+            }
             let weight = self.pointwise_call(BuiltinId::Exp, vec![shift])?;
             self.shared.insert(weight.value);
             weights.push(weight);
@@ -1159,10 +1184,19 @@ impl Scope<'_> {
         let total = rest.iter().try_fold(first.clone(), |sum, term| {
             self.pointwise_call(BuiltinId::Add, vec![sum, term.clone()])
         })?;
-        self.shared.insert(total.value);
-        weights
+        let (values, op, scale) = if log {
+            (
+                shifts,
+                BuiltinId::Sub,
+                self.pointwise_call(BuiltinId::Log, vec![total])?,
+            )
+        } else {
+            (weights, BuiltinId::Divide, total)
+        };
+        self.shared.insert(scale.value);
+        values
             .into_iter()
-            .map(|term| self.pointwise_call(BuiltinId::Divide, vec![term, total.clone()]))
+            .map(|term| self.pointwise_call(op, vec![term, scale.clone()]))
             .collect()
     }
 
@@ -1543,12 +1577,20 @@ impl Scope<'_> {
             if self.module.resolve(field) != "p" {
                 return None;
             }
-            let probabilities = self.vector(probabilities)?.into_vector()?;
+            // Differentiate the selected log softmax directly. Forming a
+            // probability first can round a finite tail to zero.
+            let source = self.resolve_structure(probabilities);
+            let (values, log) =
+                if let Some(call) = graph::expect_call(self.module, source, BuiltinId::Softmax) {
+                    (self.softmax(&call.args.clone(), true)?, true)
+                } else {
+                    (self.vector(probabilities)?.into_vector()?, false)
+                };
             let observation = self.expression(observation)?;
-            // The selected log probability gives the derivative. Only the
-            // original density checks every component of the simplex.
-            self.retain_primal = true;
-            return self.categorical(observation, probabilities, base);
+            // A softmax constructs the simplex. Otherwise the original
+            // density must still check all entries, including unused ones.
+            self.retain_primal |= !log;
+            return self.categorical(observation, values, base, log);
         }
         if self.module.const_ref(tag) == Some(ConstRef::Builtin(BuiltinId::Dirac))
             && let Some(observation) = self.vector(observation)
@@ -1653,8 +1695,9 @@ impl Scope<'_> {
     fn categorical(
         &mut self,
         observation: Cell,
-        probabilities: Vec<Cell>,
+        values: Vec<Cell>,
         base: i64,
+        log: bool,
     ) -> Option<Cell> {
         flatppl_infer::annotate_rebuilt(self.module, observation.value);
         let ty = self.module.type_of(observation.value)?;
@@ -1665,7 +1708,7 @@ impl Scope<'_> {
         if ty != &Type::Scalar(ScalarType::Integer) {
             return None;
         }
-        let upper = base + i64::try_from(probabilities.len()).ok()?;
+        let upper = base + i64::try_from(values.len()).ok()?;
         let lower = Cell::scalar(tensor::int(self.module, base));
         let upper = Cell::scalar(tensor::int(self.module, upper));
         let ge = self.pointwise_call(BuiltinId::Ge, vec![observation.clone(), lower])?;
@@ -1673,13 +1716,17 @@ impl Scope<'_> {
         let valid = self.pointwise_call(BuiltinId::Land, vec![ge, lt])?;
         let one = self.module.alloc(Node::Lit(Scalar::Real(1.0)));
         let mut chosen = Cell::scalar(one);
-        for (index, probability) in probabilities.into_iter().enumerate() {
+        for (index, value) in values.into_iter().enumerate() {
             let index = Cell::scalar(tensor::int(self.module, base + index as i64));
             let matches =
                 self.pointwise_call(BuiltinId::Equal, vec![observation.clone(), index])?;
-            chosen = self.pointwise_call(BuiltinId::Ifelse, vec![matches, probability, chosen])?;
+            chosen = self.pointwise_call(BuiltinId::Ifelse, vec![matches, value, chosen])?;
         }
-        let score = self.pointwise_call(BuiltinId::Log, vec![chosen])?;
+        let score = if log {
+            chosen
+        } else {
+            self.pointwise_call(BuiltinId::Log, vec![chosen])?
+        };
         let outside = Cell::scalar(negative_infinity(self.module));
         self.pointwise_call(BuiltinId::Ifelse, vec![valid, score, outside])
     }

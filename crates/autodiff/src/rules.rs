@@ -1,5 +1,5 @@
-use flatppl_core::BuiltinId;
 use flatppl_core::graph;
+use flatppl_core::{BuiltinId, Dim};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -436,6 +436,55 @@ impl Template {
             ("ArrayPullback", [bar]) => {
                 let bar = self.emit(*bar, emitter, values)?;
                 tensor::array_pullback(emitter, bar, values.step)?
+            }
+            ("CountAtLeast" | "InCategory", [base]) => {
+                let &observed = values.step.args.last()?;
+                let base = self.int(*base)?;
+                let x = emitter.primal(observed);
+                let m = &mut emitter.module;
+                let lower = tensor::int(m, base);
+                let mut inside = tensor::broadcast(m, BuiltinId::Ge, &[x, lower]);
+                // A real observation must also be whole. Integer inputs need
+                // no floating-point conversion, even for large counts.
+                if tensor::real_axes(m, observed).is_some() {
+                    let floor = tensor::broadcast(m, BuiltinId::Floor, &[x]);
+                    let part = tensor::broadcast(m, BuiltinId::Sub, &[x, floor]);
+                    let whole = tensor::broadcast(m, BuiltinId::Iszero, &[part]);
+                    inside = tensor::broadcast(m, BuiltinId::Land, &[inside, whole]);
+                }
+                if head == "InCategory" {
+                    let parameter = values.step.args[0];
+                    let n = match tensor::real_shape(m, parameter) {
+                        Some([Dim::Static(n)] | [_, Dim::Static(n)]) => *n,
+                        _ => tensor::nested_vector(m, parameter)?.1,
+                    };
+                    let upper = tensor::int(m, base + i64::from(n));
+                    let below = tensor::broadcast(m, BuiltinId::Lt, &[x, upper]);
+                    inside = tensor::broadcast(m, BuiltinId::Land, &[inside, below]);
+                }
+                inside
+            }
+            ("CategoryIndex", [fallback, inside]) => {
+                let observed = values.step.args[1];
+                let x = emitter.primal(observed);
+                let fallback = self.int(*fallback)?;
+                let real = tensor::real_axes(&emitter.module, observed).is_some();
+                // Row masks compare labels directly. Any outside integer
+                // already compares unequal to every class.
+                if fallback < 0 && !real {
+                    x
+                } else {
+                    let inside = self.emit(*inside, emitter, values)?;
+                    let m = &mut emitter.module;
+                    let fallback = tensor::int(m, fallback);
+                    let safe = tensor::broadcast(m, BuiltinId::Ifelse, &[inside, x, fallback]);
+                    if real {
+                        let floor = tensor::broadcast(m, BuiltinId::Floor, &[safe]);
+                        tensor::broadcast(m, BuiltinId::Integer, &[floor])
+                    } else {
+                        safe
+                    }
+                }
             }
             ("Scatter", [bar, base]) => {
                 let bar = self.emit(*bar, emitter, values)?;

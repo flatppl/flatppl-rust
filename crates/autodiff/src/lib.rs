@@ -1983,6 +1983,9 @@ fn density_args(
             && matches!(tensor::real_shape(module, probabilities), Some([_]))
         {
             args[0] = probabilities;
+            if let Some(stable) = linked_density_args(module, query, rule, &args, observation) {
+                return Some(with_law(stable));
+            }
         } else if matches!(tensor::real_shape(module, args[0]), Some([_, _]))
             || tensor::nested_vector(module, args[0]).is_some()
         {
@@ -1991,6 +1994,9 @@ fn density_args(
             } else {
                 "rowwise Categorical0 log density"
             };
+            if let Some(stable) = linked_density_args(module, query, rule, &args, observation) {
+                return Some(with_law(stable));
+            }
             args.push(observation);
             return Some(with_law((rule, args)));
         } else {
@@ -2033,6 +2039,17 @@ fn linked_density_args(
         "Poisson log density" => ("Poisson log-rate log density", BuiltinId::Exp),
         "Categorical log density" => ("Categorical logit log density", BuiltinId::Softmax),
         "Categorical0 log density" => ("Categorical0 logit log density", BuiltinId::Softmax),
+        "iid Categorical log density" => ("iid Categorical logit log density", BuiltinId::Softmax),
+        "iid Categorical0 log density" => {
+            ("iid Categorical0 logit log density", BuiltinId::Softmax)
+        }
+        "rowwise Categorical log density" => {
+            ("rowwise Categorical logit log density", BuiltinId::Softmax)
+        }
+        "rowwise Categorical0 log density" => {
+            ("rowwise Categorical0 logit log density", BuiltinId::Softmax)
+        }
+        "Multinomial log density" => ("Multinomial logit log density", BuiltinId::Softmax),
         _ => return None,
     };
     // A selected probability or rate remains an independent variable.
@@ -2043,7 +2060,7 @@ fn linked_density_args(
     let (op, &[eta], mapped) = pointwise_call(module, parameter)? else {
         return None;
     };
-    if op != link || (mapped && op == BuiltinId::Softmax) {
+    if op != link || (op == BuiltinId::Softmax && mapped != rule.starts_with("rowwise ")) {
         return None;
     }
     let mut operands = rest.to_vec();
@@ -2132,6 +2149,7 @@ fn multivariate_density(op: &str) -> bool {
             | "LKJCholesky log density"
             | "InverseWishart log density"
             | "Multinomial log density"
+            | "Multinomial logit log density"
             | "Categorical log density"
             | "Categorical0 log density"
             | "Categorical logit log density"
@@ -2190,8 +2208,12 @@ fn structural(op: &str) -> bool {
             | "iid Dirichlet log density"
             | "iid Categorical log density"
             | "iid Categorical0 log density"
+            | "iid Categorical logit log density"
+            | "iid Categorical0 logit log density"
             | "rowwise Categorical log density"
             | "rowwise Categorical0 log density"
+            | "rowwise Categorical logit log density"
+            | "rowwise Categorical0 logit log density"
     ) || math::structural(op)
         || linalg::structural(op)
         || spectral::structural(op)
@@ -2467,6 +2489,8 @@ impl<'a> Step<'a> {
                                 | "get0"
                                 | "rowwise Categorical log density"
                                 | "rowwise Categorical0 log density"
+                                | "rowwise Categorical logit log density"
+                                | "rowwise Categorical0 logit log density"
                         ) && slot == 0
                             && nested_vector(arg)
                         || self.op == "iid Dirichlet log density" && slot == 1 && nested_vector(arg)
