@@ -39,15 +39,14 @@
 
 (ruleset ordered-scan-index)
 
-; The emitter proves the sequence has stride +1 or -1 and fits the target
-; integer width. Only an already-unrolled scan can reuse its block counter
-; across several otherwise independent index-vector reads.
+; The emitter proves unit stride in either direction and a fit in the
+; target integer width. A serial loop can use its counter directly.
 (relation ordered-scan-range (i64 i64 i64))
 (relation ordered-scan-width (i64 i64))
 (relation ordered-index-choice (i64 i64))
 (rule ((ordered-scan-range length first last)
        (ordered-scan-width length width)
-       (> width 1)
+       (> width 0)
        (<= width length)
        (= (abs (- last first)) (- length 1)))
       ((ordered-index-choice first last))

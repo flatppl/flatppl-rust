@@ -45,7 +45,7 @@ fn block_width(kind: &str, length: u64, body_nodes: usize, rules: &RulePolicy) -
         .max()
 }
 
-/// Use a counter-derived item for a fixed integer sequence in an ordered GPU scan.
+/// Use a counter-derived item for a fixed integer sequence in an ordered scan.
 /// The caller supplies endpoints of a verified unit-stride sequence.
 pub fn plan_ordered_scan_index(
     first: i64,
@@ -103,12 +103,13 @@ mod tests {
     }
 
     #[test]
-    fn range_plan_requires_an_ordered_block_and_matching_interval() {
+    fn range_plan_requires_a_valid_width_and_matching_interval() {
         assert_eq!(plan_ordered_scan_index(2, 500, 499, 4), Some((2, 500)));
         assert_eq!(plan_ordered_scan_index(-2, 32, 35, 4), Some((-2, 32)));
         assert_eq!(plan_ordered_scan_index(32, -2, 35, 4), Some((32, -2)));
         assert_eq!(plan_ordered_scan_index(32, -2, 34, 4), None);
-        assert_eq!(plan_ordered_scan_index(2, 500, 499, 1), None);
+        assert_eq!(plan_ordered_scan_index(2, 500, 499, 1), Some((2, 500)));
+        assert_eq!(plan_ordered_scan_index(2, 500, 499, 0), None);
         assert_eq!(plan_ordered_scan_index(2, 500, 500, 4), None);
         assert_eq!(plan_ordered_scan_index(1, 2, 2, 4), None);
         assert_eq!(plan_ordered_scan_index(i64::MIN, i64::MAX, 35, 4), None);
