@@ -42,8 +42,9 @@ pub(super) struct Extraction {
 
 const CONSTRUCTORS: [&str; 8] = ["Leaf", "Boolean", "Integer", "Real", "U", "B", "T", "Q"];
 /// Facts declared by the portable lowered catalogue.
-const LOWERED_FACTS: [&str; 9] = [
+const LOWERED_FACTS: [&str; 10] = [
     "fixed-trials",
+    "fixed-tails",
     "type-id",
     "bool-value",
     "int-value",
@@ -66,7 +67,7 @@ struct Catalogue {
     lowered: bool,
     measures: bool,
     predicates_and_reductions: bool,
-    fixed_poisson: bool,
+    fixed_counts: bool,
 }
 
 impl Catalogue {
@@ -92,9 +93,9 @@ impl Catalogue {
             lowered,
             measures,
             predicates_and_reductions,
-            fixed_poisson: facts
+            fixed_counts: facts
                 .iter()
-                .any(|fact| fact.name == "fixed-poisson-partition"),
+                .any(|fact| matches!(fact.name, "fixed-poisson-partition" | "fixed-tails")),
         }
     }
 
@@ -123,7 +124,7 @@ impl Catalogue {
         first
             + usize::from(self.measures)
             + 2 * usize::from(self.predicates_and_reductions)
-            + 8 * usize::from(self.fixed_poisson)
+            + 8 * usize::from(self.fixed_counts)
     }
 }
 
@@ -211,8 +212,12 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
                 load("simplification", include_str!("rules/simplification.egg"));
                 schedule.push_str(" statistical simplification");
             }
+            if config.fixed_counts {
+                load("fixed_counts", include_str!("rules/fixed_counts.egg"));
+                schedule.push_str(" fixed-counts");
+            }
             schedule.push_str(")\n(unstable-combined-ruleset query-cpu query-gpu hoisting");
-            if config.fixed_poisson {
+            if config.fixed_counts {
                 load("fixed_poisson", include_str!("rules/fixed_poisson.egg"));
                 schedule.push_str(" fixed-poisson");
             }
@@ -236,7 +241,9 @@ pub(super) fn optimise(
         return None;
     }
     let candidates = if lowered {
-        facts.iter().any(|f| f.name == "fixed-trials")
+        facts
+            .iter()
+            .any(|f| matches!(f.name, "fixed-trials" | "fixed-tails"))
             || terms
                 .iter()
                 .any(|t| crate::lowered::link_candidate(terms, t))
@@ -421,6 +428,7 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
             ("exclusive-gather-source" | "composed-selector", _) if hlo => return true,
             ("commutable-negation", _) if cpu => return true,
             ("fixed-poisson-partition", _) if cpu => return true,
+            ("fixed-tails", _) if hlo => return true,
             ("real-vector", [Expr(id), Int(0)]) => {
                 singleton_vectors.insert(*id);
                 empty_vectors.insert(*id);
@@ -1077,7 +1085,7 @@ impl CostModel {
                 selectors[class] = selectors[class].max(width.max(0) as u64);
             }
         })?;
-        if config.fixed_poisson {
+        if config.fixed_counts {
             poisson_rows.resize(classes.len(), 0);
             state.constructor_enodes("fixed-poisson-partition", |row| {
                 for (child, width) in [(0, 3), (2, 4)] {

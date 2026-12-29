@@ -344,9 +344,9 @@ fn has_link_field(m: &Module, id: NodeId) -> bool {
     !link_fields(m, id).is_empty()
 }
 
-/// Every law of a link family with a link parameter, with its record, its
-/// guards and its link calls, and every reduced log rate with its guards and
-/// its `exp`: the calls StableHLO projects by their lowered heads.
+/// Calls that StableHLO projects by their lowered heads. Keep negative binomial
+/// cells, link laws with their records and guards, and reduced log rates
+/// with their guards and exponentials.
 pub(super) fn linked_nodes(m: &Module) -> std::collections::HashSet<NodeId> {
     let mut linked = std::collections::HashSet::new();
     for i in 0..m.node_count() {
@@ -359,6 +359,16 @@ pub(super) fn linked_nodes(m: &Module) -> std::collections::HashSet<NodeId> {
             continue;
         };
         let params = match (builtin(m, c), c.args.as_ref()) {
+            (Some("broadcast"), [op, family, params, _])
+                if constant(m, *op) == Some("builtin_logdensityof")
+                    && matches!(
+                        constant(m, *family),
+                        Some("NegativeBinomial" | "NegativeBinomial2")
+                    ) =>
+            {
+                linked.extend([law, *params]);
+                continue;
+            }
             (Some("builtin_logdensityof"), [family, params, _])
                 if constant(m, *family).is_some_and(link_family) =>
             {
@@ -426,7 +436,7 @@ fn count_sum(m: &Module, call: &Call) -> bool {
         if builtin(m, call) == Some("broadcast")
         && matches!(call.args.as_ref(), [op, law, _, _]
             if constant(m, *op) == Some("builtin_logdensityof")
-            && matches!(constant(m, *law), Some("Binomial" | "Bernoulli" | "Geometric"))))
+            && matches!(constant(m, *law), Some("Binomial" | "Bernoulli" | "Geometric" | "NegativeBinomial" | "NegativeBinomial2"))))
 }
 
 pub(super) fn has_counts(m: &Module) -> bool {
