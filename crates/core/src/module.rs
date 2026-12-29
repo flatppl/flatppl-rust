@@ -875,9 +875,6 @@ impl Module {
         use crate::node::Inputs;
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
             match self.node(id) {
                 Node::Ref(Ref {
                     ns: RefNs::SelfMod,
@@ -891,7 +888,8 @@ impl Module {
                 }) => {
                     out.insert(*alias);
                 }
-                Node::Call(c) => {
+                // Only calls have children. The output set already deduplicates references.
+                Node::Call(c) if visited.insert(id) => {
                     let entries = match &c.inputs {
                         Some(Inputs::Spec(entries)) => Some(entries.as_ref()),
                         Some(Inputs::Auto) => self.auto_inputs_of(id),
@@ -908,10 +906,10 @@ impl Module {
                             RefNs::Local => {}
                         }
                     }
+                    self.for_each_child(id, |c| pending.push(c));
                 }
                 _ => {}
             }
-            self.for_each_child(id, |c| pending.push(c));
         }
     }
 }
