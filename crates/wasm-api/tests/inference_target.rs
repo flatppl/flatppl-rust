@@ -599,6 +599,24 @@ P = bayesupdate(likelihoodof(kernelof(y,p),[1,2,3]), lawof((p=p)))";
 }
 
 #[test]
+fn binomial_logit_vectors_keep_the_coefficient_in_both_tails() {
+    let source = "x ~ Normal(0, 100)
+y ~ Binomial.([2,3,5],invlogit.(x .+ [0.0,0.0,0.0]))
+P = bayesupdate(likelihoodof(kernelof(y,x),[2,0,4]), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    let score = target["source"].as_str().unwrap();
+    assert!(!score.contains("Binomial"), "{score}");
+    // Six successes, four failures, and C(5,4) ways to get the last count.
+    for (point, loss) in [("[-800.0]", 4800), ("[800.0]", 3200)] {
+        assert_true(
+            &target,
+            point,
+            &format!("abs(m.outputs.value-log(5.0)+{loss})<1e-10"),
+        );
+    }
+}
+
+#[test]
 fn fixed_bernoulli_trials_and_geometric_waits_keep_their_scores() {
     // Both data sets give three successes. The waiting times count failures.
     for (law, data, failures) in [

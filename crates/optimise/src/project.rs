@@ -951,6 +951,19 @@ impl<'a> Project<'a> {
         if allowed {
             if let Term::Call(head, args) = term {
                 match (head.as_str(), args.as_slice()) {
+                    ("broadcast.density.Binomial", &[params, y])
+                        if !self.hlo()
+                            && let Term::Call(_, fields) = &self.terms[params]
+                            && let [n, _] = fields[..]
+                            && fixed_counts::binomial_counts(
+                                m,
+                                self.origins[n],
+                                self.origins[y],
+                                |id| self.cuts.resolve(m, id),
+                            ) == Some(true) =>
+                    {
+                        self.facts.push(fact("binomial-counts", i, []));
+                    }
                     ("interval", [low, high]) => {
                         for &bound in [low, high] {
                             if let Some(key) = interval_bound(&self.terms, bound) {

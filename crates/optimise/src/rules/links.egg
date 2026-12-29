@@ -7,13 +7,14 @@
 ; law's limit at eta = +-inf; nan stays nan. Both signs share abs(eta)
 ; and hence the same log1p(exp(-abs(eta))) term.
 (relation linked-law (Expr))
+(relation binomial-counts (Expr))
 
 (rule ((= law (B "broadcast.density.Bernoulli" params y)) (= params (U "broadcast.record.fp" p))
        (= p (U "broadcast.invlogit" eta)))
       ((union law (T "broadcast.ifelse" (B "broadcast.equal" y (Integer 1)) (U "broadcast.neg" (B "broadcast.add" (B "broadcast.max" (U "broadcast.neg" eta) (Real 0)) (U "broadcast.log1p" (U "broadcast.exp" (U "broadcast.neg" (U "broadcast.abs" eta)))))) (T "broadcast.ifelse" (B "broadcast.equal" y (Integer 0)) (U "broadcast.neg" (B "broadcast.add" (B "broadcast.max" eta (Real 0)) (U "broadcast.log1p" (U "broadcast.exp" (U "broadcast.neg" (U "broadcast.abs" eta)))))) (Real -4503599627370496)))) (linked-law law))
       :ruleset links :name "links.bernoulli-logit-cells-f")
 (rule ((= law (B "broadcast.density.Binomial" params y)) (= params (B "broadcast.record.fn.fp" n p))
-       (= p (U "broadcast.invlogit" eta)) (= n (Integer count)) (>= count 0))
+       (= p (U "broadcast.invlogit" eta)) (binomial-counts law))
       ((union law (T "broadcast.ifelse" (B "broadcast.land" (B "broadcast.ge" y (Integer 0)) (B "broadcast.le" y n)) (B "broadcast.add" (B "broadcast.add" (B "broadcast.sub" (B "broadcast.sub" (U "broadcast.loggamma" (B "broadcast.add" n (Integer 1))) (U "broadcast.loggamma" (B "broadcast.add" y (Integer 1)))) (U "broadcast.loggamma" (B "broadcast.add" (B "broadcast.sub" n y) (Integer 1)))) (T "broadcast.ifelse" (B "broadcast.equal" y (Integer 0)) (Real 0) (B "broadcast.mul" y (U "broadcast.neg" (B "broadcast.add" (B "broadcast.max" (U "broadcast.neg" eta) (Real 0)) (U "broadcast.log1p" (U "broadcast.exp" (U "broadcast.neg" (U "broadcast.abs" eta))))))))) (T "broadcast.ifelse" (B "broadcast.equal" y n) (Real 0) (B "broadcast.mul" (B "broadcast.sub" n y) (U "broadcast.neg" (B "broadcast.add" (B "broadcast.max" eta (Real 0)) (U "broadcast.log1p" (U "broadcast.exp" (U "broadcast.neg" (U "broadcast.abs" eta))))))))) (Real -4503599627370496))) (linked-law law))
       :ruleset links :name "links.binomial-logit-cells-f")
 (rule ((= law (B "broadcast.density.Poisson" params y)) (= params (U "broadcast.record.frate" rate))
@@ -29,7 +30,7 @@
       ((union law (T "broadcast.ifelse" (B "broadcast.equal" y (Integer 1)) (U "broadcast.neg" (B "broadcast.add" (B "broadcast.max" (U "broadcast.neg" eta) (Real 0)) (U "broadcast.log1p" (U "broadcast.exp" (U "broadcast.neg" (U "broadcast.abs" eta)))))) (T "broadcast.ifelse" (B "broadcast.equal" y (Integer 0)) (U "broadcast.neg" (B "broadcast.add" (B "broadcast.max" eta (Real 0)) (U "broadcast.log1p" (U "broadcast.exp" (U "broadcast.neg" (U "broadcast.abs" eta)))))) (Real -4503599627370496)))) (linked-law law))
       :ruleset links :name "links.bernoulli-logit-cells-k")
 (rule ((= law (B "broadcast.density.Binomial" params y)) (= params (B "broadcast.record.kn.kp" n p))
-       (= p (U "broadcast.invlogit" eta)) (= n (Integer count)) (>= count 0))
+       (= p (U "broadcast.invlogit" eta)) (binomial-counts law))
       ((union law (T "broadcast.ifelse" (B "broadcast.land" (B "broadcast.ge" y (Integer 0)) (B "broadcast.le" y n)) (B "broadcast.add" (B "broadcast.add" (B "broadcast.sub" (B "broadcast.sub" (U "broadcast.loggamma" (B "broadcast.add" n (Integer 1))) (U "broadcast.loggamma" (B "broadcast.add" y (Integer 1)))) (U "broadcast.loggamma" (B "broadcast.add" (B "broadcast.sub" n y) (Integer 1)))) (T "broadcast.ifelse" (B "broadcast.equal" y (Integer 0)) (Real 0) (B "broadcast.mul" y (U "broadcast.neg" (B "broadcast.add" (B "broadcast.max" (U "broadcast.neg" eta) (Real 0)) (U "broadcast.log1p" (U "broadcast.exp" (U "broadcast.neg" (U "broadcast.abs" eta))))))))) (T "broadcast.ifelse" (B "broadcast.equal" y n) (Real 0) (B "broadcast.mul" (B "broadcast.sub" n y) (U "broadcast.neg" (B "broadcast.add" (B "broadcast.max" eta (Real 0)) (U "broadcast.log1p" (U "broadcast.exp" (U "broadcast.neg" (U "broadcast.abs" eta))))))))) (Real -4503599627370496))) (linked-law law))
       :ruleset links :name "links.binomial-logit-cells-k")
 (rule ((= law (B "broadcast.density.Poisson" params y)) (= params (U "broadcast.record.krate" rate))
@@ -141,4 +142,3 @@
 (rule ((= e (U "broadcast.log" (U "softmax" x))))
       ((union e (U "logsoftmax" x)))
       :ruleset links :name "links.log-softmax")
-

@@ -5,7 +5,8 @@ pub(super) mod tails;
 use flatppl_core::graph::{build_call, expect_builtin_call};
 use flatppl_core::{BuiltinId, ConstRef, DistId};
 use flatppl_core::{
-    Call, CallHead, Dim, Module, NamedArg, NamedKind, Node, NodeId, Phase, Scalar, ScalarType, Type,
+    Call, CallHead, Dim, Module, NamedArg, NamedKind, Node, NodeId, Phase, Scalar, ScalarType,
+    Type, ValueSet,
 };
 use std::collections::HashMap;
 
@@ -135,6 +136,62 @@ fn fixed_vector(
             .value;
     }
     None
+}
+
+/// The portable logit form checks 0 <= y <= n. It also needs integral
+/// observations and a proof that every trial count is positive (§08).
+pub(super) fn binomial_counts(
+    m: &Module,
+    trials: NodeId,
+    observed: NodeId,
+    resolve: impl Fn(NodeId) -> Option<NodeId>,
+) -> Option<bool> {
+    for id in [trials, observed] {
+        let elem = match m.type_of(id)? {
+            Type::Array { elem, .. } => elem.as_ref(),
+            ty => ty,
+        };
+        if *elem != Type::Scalar(ScalarType::Integer) {
+            return None;
+        }
+    }
+    let trials = resolve(trials)?;
+    if m.phase_of(trials) != Some(Phase::Fixed)
+        || m.is_sample_result(trials)
+        || m.sample_origin(trials).is_some()
+    {
+        return None;
+    }
+    if let Node::Lit(Scalar::Int(n)) = m.node(trials) {
+        return Some(*n > 0 && i32::try_from(*n).is_ok());
+    }
+    if let Some(counts) = fixed_vector(m, trials, MAX_ROWS, &resolve) {
+        return Some(counts.iter().all(|&n| n > 0));
+    }
+    // table(record) preserves each column but loses its value-set refinement.
+    // Read the original load_data declaration through the same query cuts.
+    let set = if let Some(&[record, key]) = args(m, trials, "get") {
+        let Node::Lit(Scalar::Str(name)) = m.node(resolve(key)?) else {
+            return None;
+        };
+        let record = resolve(record)?;
+        let data = match args(m, record, "table") {
+            Some(&[source]) => resolve(source)?,
+            _ => record,
+        };
+        call(m, data, "load_data")?;
+        let ValueSet::RecordSet(fields) = m.valueset_of(data)? else {
+            return None;
+        };
+        &fields
+            .iter()
+            .find(|(k, _)| m.resolve(*k) == name.as_ref())?
+            .1
+    } else {
+        call(m, trials, "load_data")?;
+        m.valueset_of(trials)?
+    };
+    Some(matches!(set, ValueSet::CartPow(elem, _) if **elem == ValueSet::PosIntegers))
 }
 
 /// Bernoulli, binomial and geometric log scores are affine in log(p) and

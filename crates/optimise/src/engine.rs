@@ -42,7 +42,8 @@ pub(super) struct Extraction {
 
 const CONSTRUCTORS: [&str; 8] = ["Leaf", "Boolean", "Integer", "Real", "U", "B", "T", "Q"];
 /// Facts declared by the portable lowered catalogue.
-const LOWERED_FACTS: [&str; 10] = [
+const LOWERED_FACTS: [&str; 11] = [
+    "binomial-counts",
     "fixed-trials",
     "fixed-tails",
     "type-id",

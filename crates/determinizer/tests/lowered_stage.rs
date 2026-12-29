@@ -247,6 +247,30 @@ fn the_lowered_stage_does_not_run_without_a_ruleset_to_match() {
 const VECTOR: &str = "v = elementof(cartpow(reals, 3))\ninputs = v\n";
 
 #[test]
+fn binomial_logit_recognizes_positive_trial_vectors() {
+    for data in [
+        "n = [2,3,5]",
+        "years = table(load_data(\"data.json\",cartprod(N=cartpow(posintegers,3))))\nn=years.N",
+    ] {
+        let source =
+            format!("{data}\n{VECTOR}outputs = logdensityof(Binomial.(n,invlogit.(v)),[2,0,4])");
+        let after = flatppl_syntax::print(&lower(&source));
+        assert!(
+            after.contains("log1p") && !after.contains("Binomial"),
+            "{after}"
+        );
+        let supplied = source.replace("inputs = v", "inputs = (n,v)");
+        let after = flatppl_syntax::print(&lower(&supplied));
+        assert!(after.contains("Binomial"), "{after}");
+    }
+    for (n, y) in [("[0,3,5]", "[0,2,4]"), ("[2,3,5]", "[0.5,2.0,4.0]")] {
+        let source = format!("{VECTOR}outputs = logdensityof(Binomial.({n},invlogit.(v)),{y})");
+        let after = flatppl_syntax::print(&lower(&source));
+        assert!(after.contains("Binomial"), "{after}");
+    }
+}
+
+#[test]
 fn link_laws_lower_to_their_stable_forms() {
     // (model, names the stable form keeps, names it removes)
     let cases = [
