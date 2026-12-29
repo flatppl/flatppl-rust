@@ -1,8 +1,12 @@
 //! §07 `scatter` / `scatter0` lower to one additive `stablehlo.scatter`.
 
-use flatppl_stablehlo::{Dtype, EmitOptions, Mode};
+use flatppl_stablehlo::{Dtype, EmitOptions, Mode, Target};
 
 fn emit(source: &str) -> Result<String, String> {
+    emit_for(source, Target::Cpu)
+}
+
+fn emit_for(source: &str, target: Target) -> Result<String, String> {
     let mut module = flatppl_syntax::parse(source).unwrap();
     let diagnostics = flatppl_infer::infer(&mut module);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -12,6 +16,7 @@ fn emit(source: &str) -> Result<String, String> {
         Mode::LogDensity,
         &EmitOptions {
             dtype: Dtype::F64,
+            target,
             restrict_enzyme_compatible: false,
             ..Default::default()
         },
@@ -118,15 +123,15 @@ fn repeated_axes_sum_updates_in_the_right_direction() {
         ("scatter(x, 3, [1, 2, 3, 1, 2, 3])", 0),
         ("scatter0(x, 3, [0, 0, 1, 1, 2, 2])", 1),
     ] {
-        let ir = emit(&format!(
-            "x = elementof(cartpow(reals, 6))\ninputs = x\noutputs = {call}\n"
-        ))
-        .unwrap();
+        let source = format!("x = elementof(cartpow(reals, 6))\ninputs = x\noutputs = {call}\n");
+        let ir = emit(&source).unwrap();
         assert!(
             ir.contains(&format!("across dimensions = [{axis}]")),
             "{ir}"
         );
         assert!(!ir.contains("\"stablehlo.scatter\""), "{ir}");
+        let gpu = emit_for(&source, Target::Gpu).unwrap();
+        assert_eq!(gpu.contains("\"stablehlo.scatter\""), axis == 1, "{gpu}");
     }
 
     let irregular = emit("x = elementof(cartpow(reals, 6))\ninputs = x\noutputs = scatter(x, 3, [1, 2, 3, 1, 2, 2])\n").unwrap();
