@@ -13,6 +13,39 @@ struct Design {
 }
 
 impl Design {
+    /// Visit each row with its group number, returning the first row of each
+    /// group. Require enough reuse to pay for the gather and its adjoint.
+    fn partition(
+        &self,
+        rows: usize,
+        min_reuse: usize,
+        mut visit: impl FnMut(usize, usize) -> Option<()>,
+    ) -> Option<Vec<Scalar>> {
+        if self.columns.is_empty() {
+            return None;
+        }
+        let mut indices = Vec::new();
+        let mut groups = HashMap::new();
+        let mut key = Vec::with_capacity(self.columns.len());
+        for i in 0..rows {
+            key.clear();
+            key.extend(self.columns.iter().map(|col| col[i]));
+            let group = if let Some(&group) = groups.get(&key) {
+                group
+            } else {
+                let group = indices.len();
+                if group >= rows / min_reuse {
+                    return None;
+                }
+                groups.insert(key.clone(), group);
+                indices.push(Scalar::Int(i as i64));
+                group
+            };
+            visit(i, group)?;
+        }
+        Some(indices)
+    }
+
     fn fixed_rows(&mut self, e: &Emitter, value: &Value, rows: usize, width: usize) -> Option<()> {
         if self.columns.len().checked_add(width)?.checked_mul(rows)? > MAX_FOLDED_ELEMENTS {
             return None;
@@ -83,59 +116,39 @@ impl Design {
 }
 
 impl Emitter<'_> {
-    /// Applying a single scalar to repeated fixed values gives equal results
-    /// at equal inputs. Restore the original order after the expensive map.
+    /// Evaluate an expensive scalar operation on one representative per
+    /// fixed design row. Preserve all output cells in their original order.
     pub(super) fn repeated_unary(&mut self, op: &str, x: &Value) -> Option<Value> {
         let n = element_count(&x.ty)?;
-        if x.elem != ElemKind::Real || !(64..=MAX_FOLDED_ELEMENTS).contains(&n) {
+        if x.elem != ElemKind::Real
+            || !(64..=MAX_FOLDED_ELEMENTS).contains(&n)
+            || self.batch_rank(x) != 0
+        {
             return None;
         }
-        let Pointwise::Binary(binary, a, b) = &self.pointwise.get(&x.ssa)?.op else {
-            return None;
-        };
-        let left = self.constants.contains_key(&a.ssa);
-        let (data, other) = if left { (a, b) } else { (b, a) };
-        let dense = self.constants.get(&data.ssa)?;
-        let Pointwise::Broadcast(scalar, _) = &self.pointwise.get(&other.ssa)?.op else {
-            return None;
-        };
-        if scalar.ty != MlirTy::Scalar || dense.len() != n {
-            return None;
-        }
-        let mut unique = Vec::new();
-        let mut seen = HashMap::new();
-        let mut restore = Vec::with_capacity(n);
-        for value in dense.iter() {
-            let Scalar::Real(v) = value else { return None };
-            // The input is already rounded to target precision. Keep signed zeros distinct.
-            let k = seen.entry(v.to_bits()).or_insert_with(|| {
-                let i = unique.len() as i64;
-                unique.push(value.clone());
-                i
-            });
-            restore.push(Scalar::Int(*k));
-            // A gather and its adjoint need enough reuse to pay for themselves.
-            if unique.len() > n / 4 {
-                return None;
-            }
-        }
-        let (binary, scalar) = (binary.clone(), scalar.clone());
+        let mut design = Design::default();
+        design.visit(self, x, n)?;
+        let mut restore = Vec::new();
+        let indices = design.partition(n, 4, |_, j| {
+            restore.push(Scalar::Int(j as i64));
+            Some(())
+        })?;
         let axes = Axes {
             batch: 0,
             layers: vec![1],
         };
-        let ty = MlirTy::Ranked(vec![Some(unique.len() as u64)]);
-        let data = self.folded_constant(unique, ty, axes.clone())?;
+        let ty = MlirTy::Ranked(vec![Some(indices.len() as u64)]);
+        let indices = self.folded_constant(indices, ty, axes.clone())?;
         let ty = MlirTy::Ranked(vec![Some(n as u64)]);
-        let restore = self.folded_constant(restore, ty, axes)?;
-        let reduced = if left {
-            self.binary(&binary, &data, &scalar)
-        } else {
-            self.binary(&binary, &scalar, &data)
-        };
-        let values = self.unary(op, &reduced);
-        // Otherwise XLA CPU can fuse the map into the gather and recompute
-        // the expensive operation at each output position.
+        let restore = self.folded_constant(restore, ty.clone(), axes.clone())?;
+        let reps = self
+            .design_rows(x, &indices, &mut HashMap::new())
+            .unwrap_or_else(|| {
+                let flat = self.reshape_axes(x, ty, axes);
+                self.gather(&flat, &indices, 0)
+            });
+        let values = self.unary(op, &reps);
+        // Keep XLA from recomputing the map in each lane of the gather.
         let values = self.unary("stablehlo.optimization_barrier", &values);
         let flat = self.gather(&values, &restore, 0);
         Some(self.reshape_axes(&flat, x.ty.clone(), self.axes_of(x)))
@@ -267,17 +280,39 @@ impl Emitter<'_> {
         if let Some(hit) = cache.get(&value.ssa) {
             return Some(hit.clone());
         }
-        if shape(&value.ty).len() != 1 || self.batch_rank(value) != 0 {
+        if self.batch_rank(value) != 0 {
             return None;
         }
         let ty = indices.ty.clone();
         let axes = self.axes_of(indices);
         let reduced = if self.constants.contains_key(&value.ssa) {
-            self.fold_gather_cells(value, indices, ty, axes)?
+            let flat = if shape(&value.ty).len() == 1 {
+                value.clone()
+            } else {
+                let len = element_count(&value.ty)? as u64;
+                self.reshape_axes(value, MlirTy::Ranked(vec![Some(len)]), axes.clone())
+            };
+            self.fold_gather_cells(&flat, indices, ty, axes)?
         } else {
             match self.pointwise.get(&value.ssa)?.op.clone() {
                 Pointwise::Broadcast(a, dims) if a.ty == MlirTy::Scalar => {
                     self.expand_axes(&a, &dims, ty, axes)
+                }
+                Pointwise::Dot(matrix, coeff, 1, 0, 0) => {
+                    let dims = MlirTy::Ranked(vec![shape(&indices.ty)[0], shape(&matrix.ty)[1]]);
+                    let selected =
+                        self.fold_gather_cells(&matrix, indices, dims, self.axes_of(&matrix))?;
+                    self.matvec(&selected, &coeff)
+                }
+                Pointwise::Unary(op, a) => {
+                    let a = self.design_rows(&a, indices, cache)?;
+                    self.unary(&op, &a)
+                }
+                Pointwise::Select(c, a, b) => {
+                    let c = self.design_rows(&c, indices, cache)?;
+                    let a = self.design_rows(&a, indices, cache)?;
+                    let b = self.design_rows(&b, indices, cache)?;
+                    self.select(&c, &a, &b)
                 }
                 Pointwise::Binary(op, a, b) => {
                     let a = self.design_rows(&a, indices, cache)?;
@@ -298,15 +333,9 @@ impl Emitter<'_> {
         rows: usize,
         trials: Option<&Value>,
     ) -> Option<(Value, Value, Value, f64)> {
-        if design.columns.is_empty() {
-            return None;
-        }
-        let mut groups = HashMap::new();
-        let mut indices = Vec::new();
         let mut counts: Vec<[u32; 2]> = Vec::new();
-        let mut key = Vec::with_capacity(design.columns.len());
         let mut constant = 0.;
-        for i in 0..rows {
+        let indices = design.partition(rows, 2, |i, group| {
             let y = self.fixed_scalar_at(y, i)?;
             let (n, k) = if let Some(trials) = trials {
                 // A product of Binomial laws keeps the original coefficients.
@@ -327,25 +356,13 @@ impl Emitter<'_> {
                 };
                 (1, hit)
             };
-            key.clear();
-            key.extend(design.columns.iter().map(|c| c[i]));
-            let group = if let Some(&group) = groups.get(&key) {
-                group
-            } else {
-                let group = indices.len();
-                groups.insert(key.clone(), group);
-                indices.push(Scalar::Int(i as i64));
+            if group == counts.len() {
                 counts.push([0; 2]);
-                group
-            };
-            // A gather and its reverse scatter have a cost. Require at least
-            // two observations per representative on average.
-            if indices.len() > rows / 2 {
-                return None;
             }
             counts[group][0] += n - k;
             counts[group][1] += k;
-        }
+            Some(())
+        })?;
         let ty = MlirTy::Ranked(vec![Some(indices.len() as u64)]);
         let axes = Axes {
             batch: 0,

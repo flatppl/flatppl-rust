@@ -81,6 +81,24 @@ fn repeated_fixed_values_share_an_expensive_map_and_keep_the_output_shape() {
 }
 
 #[test]
+fn repeated_design_rows_share_the_logistic_but_live_rows_do_not() {
+    let source = format!(
+        "x = [{}1.0]\nb = elementof(cartpow(reals, 1))\na = elementof(reals)\n\
+         inputs = (a,b)\noutputs = invlogit.(a .+ colstack([x]) * b)",
+        "1.0, 3.0, 2.0, ".repeat(21)
+    );
+    let live = source.replace("inputs = (a,b)", "inputs = (a,b,x)");
+    for (model, rows) in [(&source, 3), (&live, 64)] {
+        let ir = emit(model, Dtype::F64);
+        assert!(
+            ir.lines().any(|line| line.contains("stablehlo.logistic")
+                && line.ends_with(&format!("tensor<{rows}xf64>"))),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
 fn sharing_a_map_preserves_signed_zero_and_operand_order() {
     let source = format!(
         "x = [{}1.0]\np = elementof(reals)\ninputs = p\noutputs = sin.(p .- x)",

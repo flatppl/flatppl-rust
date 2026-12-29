@@ -728,10 +728,12 @@ impl<'m> Emitter<'m> {
             && matches!(self.dtype, Dtype::F64)
             && matches!(
                 op,
-                "stablehlo.exponential" | "stablehlo.sine" | "stablehlo.log"
+                "stablehlo.exponential" | "stablehlo.sine" | "stablehlo.log" | "stablehlo.logistic"
             )
             && let Some(value) = self.repeated_unary(op, a)
         {
+            // A downstream density can still recover its log rate or logit.
+            self.remember_pointwise(&value.ssa, a, Pointwise::Unary(op.to_owned(), a.clone()));
             return value;
         }
         let ty_text = a.ty.render(self.dtype, a.elem);
