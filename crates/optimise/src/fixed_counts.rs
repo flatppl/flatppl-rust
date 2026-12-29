@@ -8,6 +8,7 @@ use flatppl_core::{
 use std::collections::HashMap;
 
 use crate::engine::{Fact, FactArg};
+use crate::project::Cuts;
 
 // Match the native Poisson direct branch. Every row at a site with a larger
 // count keeps its native score and its original within-site pullback.
@@ -28,9 +29,28 @@ pub(super) struct Partition {
     pub readers: [NodeId; 4],
     original: NodeId,
     rows: usize,
+    plan: Plan,
+}
+
+enum Plan {
+    Grouped(Groups),
+    Crossed(Grid),
+}
+
+struct Groups {
     guard_sites: Option<Vec<i64>>,
     summaries: Vec<(i64, Group)>,
     native: Vec<(i64, i64)>,
+}
+
+struct Grid {
+    // The second source, like the first, is an immutable ABI cut in the
+    // projected query. Its values stay live in both arms of the score.
+    other: NodeId,
+    rows: Vec<i64>,
+    columns: Vec<i64>,
+    repeats: usize,
+    log_factorial: f64,
 }
 
 fn vector_width(m: &Module, id: NodeId, kind: ScalarType) -> Option<usize> {
@@ -62,11 +82,12 @@ fn constant(m: &Module, id: NodeId, op: BuiltinId) -> bool {
 fn fixed_vector(
     m: &Module,
     mut id: NodeId,
+    limit: usize,
     resolve: &impl Fn(NodeId) -> Option<NodeId>,
 ) -> Option<Vec<i64>> {
     let width = vector_width(m, id, ScalarType::Integer)
         .or_else(|| vector_width(m, id, ScalarType::Boolean))?;
-    if width > MAX_ROWS {
+    if width > limit {
         return None;
     }
     for _ in 0..flatppl_core::DEFAULT_MAX_DEPTH {
@@ -131,7 +152,7 @@ pub(super) fn totals(
             {
                 Some(vec![i64::from(i32::try_from(*n).ok()?)])
             }
-            _ => fixed_vector(m, id, &resolve),
+            _ => fixed_vector(m, id, MAX_ROWS, &resolve),
         }
     };
     let counts = values(observed)?;
@@ -177,12 +198,35 @@ pub(super) fn totals(
     Some((yes, no, coefficient))
 }
 
+fn gather(
+    m: &Module,
+    selected: NodeId,
+    cuts: &Cuts,
+    limit: usize,
+) -> Option<(NodeId, usize, Vec<i64>)> {
+    let (selection, origin) = args(m, selected, "get")
+        .map(|args| (args, 1))
+        .or_else(|| args(m, selected, "get0").map(|args| (args, 0)))?;
+    let &[source, selector] = selection else {
+        return None;
+    };
+    let width = vector_width(m, source, ScalarType::Real)?;
+    if width == 0 || width > i32::MAX as usize || !cuts.abi_input(m, source) {
+        return None;
+    }
+    let mut indices = fixed_vector(m, selector, limit, &|id| cuts.resolve(m, id))?;
+    for site in &mut indices {
+        *site += 1 - origin;
+        if !(1..=width as i64).contains(site) {
+            return None;
+        }
+    }
+    Some((source, width, indices))
+}
+
 impl Partition {
-    pub(super) fn prove(
-        m: &Module,
-        sum: NodeId,
-        resolve: impl Fn(NodeId) -> Option<NodeId>,
-    ) -> Option<Self> {
+    pub(super) fn prove(m: &Module, sum: NodeId, cuts: &Cuts) -> Option<Self> {
+        let resolve = |n| cuts.resolve(m, n);
         let &[lanes] = args(m, sum, "sum")? else {
             return None;
         };
@@ -214,37 +258,57 @@ impl Partition {
             return None;
         }
         let selected = resolve(selected)?;
-        let (selection, origin) = args(m, selected, "get")
-            .map(|args| (args, 1))
-            .or_else(|| args(m, selected, "get0").map(|args| (args, 0)))?;
-        let &[source, selector] = selection else {
-            return None;
+        let pair = if let Some(&[add, a, b]) = args(m, selected, "broadcast")
+            && constant(m, resolve(add)?, BuiltinId::Add)
+        {
+            Some([a, b])
+        } else {
+            args(m, selected, "add").and_then(|v| v.try_into().ok())
         };
-        let width = vector_width(m, source, ScalarType::Real)?;
-        if width == 0 || width > i32::MAX as usize {
-            return None;
-        }
-        let y = fixed_vector(m, observed, &resolve)?;
-        let indices = fixed_vector(m, selector, &resolve)?;
-        if y.len() < 64
-            || y.len() != indices.len()
-            || y.iter().any(|&count| !(0..=MAX_COUNT).contains(&count))
+        let (source, width, indices) = if let Some([a, _]) = pair {
+            gather(m, resolve(a)?, cuts, 1 << 24)?
+        } else {
+            gather(m, selected, cuts, MAX_ROWS)?
+        };
+        let rows = indices.len();
+        let y = fixed_vector(m, observed, rows, &resolve)?;
+        if rows < 64 || rows != y.len() || y.iter().any(|&count| !(0..=MAX_COUNT).contains(&count))
         {
             return None;
         }
-        let rows = y.len();
-        let mut lookup = HashMap::new();
-        let mut summaries = Vec::new();
-        let mut table = Vec::with_capacity(rows);
         let mut log_factorial = [0.0; COUNT_CUTOFF];
         for n in 2..COUNT_CUTOFF {
             log_factorial[n] = log_factorial[n - 1] + (n as f64).ln();
         }
-        for (index, count) in indices.into_iter().zip(y) {
-            let site = index.checked_add(1 - origin)?;
-            if !(1..=width as i64).contains(&site) {
-                return None;
-            }
+        let plan = if let Some([_, b]) = pair {
+            let (other, q, h) = gather(m, resolve(b)?, cuts, rows)?;
+            Plan::Crossed(Grid::new(
+                other,
+                (width, indices),
+                (q, h),
+                y,
+                log_factorial,
+            )?)
+        } else {
+            Plan::Grouped(Groups::new(width, indices, y, &log_factorial)?)
+        };
+        Some(Self {
+            source,
+            readers: [lanes, records, rate, selected],
+            original: sum,
+            rows,
+            plan,
+        })
+    }
+}
+
+impl Groups {
+    fn new(width: usize, indices: Vec<i64>, y: Vec<i64>, log_factorial: &[f64]) -> Option<Self> {
+        let rows = y.len();
+        let mut lookup = HashMap::new();
+        let mut summaries = Vec::new();
+        let mut table = Vec::with_capacity(rows);
+        for (site, count) in indices.into_iter().zip(y) {
             let at = *lookup.entry(site).or_insert_with(|| {
                 summaries.push((site, Group::default()));
                 summaries.len() - 1
@@ -274,18 +338,20 @@ impl Partition {
             sites
         });
         Some(Self {
-            source,
-            readers: [lanes, records, rate, selected],
-            original: sum,
-            rows,
             guard_sites,
             summaries,
             native,
         })
     }
+}
 
+impl Partition {
     pub(super) fn fact(&self, cells: usize, source: usize, key: usize) -> Fact {
         use FactArg::{Call, Expr, Int};
+        let retained = match &self.plan {
+            Plan::Grouped(g) => g.summaries.len() + g.native.len(),
+            Plan::Crossed(g) => g.rows.len() + g.columns.len(),
+        };
         Fact {
             name: "fixed-poisson-partition",
             args: vec![
@@ -293,26 +359,16 @@ impl Partition {
                 Expr(source),
                 Call("Leaf", vec![Int(key as i64)]),
                 Int(self.rows as i64),
-                Int((self.summaries.len() + self.native.len()) as i64),
+                Int(retained as i64),
             ],
         }
     }
 
     pub(super) fn rebuild(&self, m: &mut Module, source: NodeId) -> NodeId {
-        // This interval keeps rates, their sums, and the log-rate pullback
-        // for ≤8192 rows of ≤255 counts normal even at f32. Use the same
-        // range at either precision so the rewritten module can be re-emitted.
-        let bound = m.alloc(Node::Lit(Scalar::Real(60.0)));
-        let used = if let Some(sites) = &self.guard_sites {
-            let sites = vector(m, sites.iter().copied().map(Scalar::Int));
-            build_call(m, "get", &[source, sites])
-        } else {
-            source
+        let (safe, compact) = match &self.plan {
+            Plan::Grouped(g) => g.score(m, source),
+            Plan::Crossed(g) => g.score(m, source),
         };
-        let magnitude = map(m, "abs", &[used]);
-        let bounded = map(m, "lt", &[magnitude, bound]);
-        let safe = build_call(m, "lall", &[bounded]);
-        let compact = self.compact_score(m, source, safe);
         let fallback = self.log_rate_original(m);
         let guard = build_call(m, "ifelse", &[safe, compact, fallback]);
         m.mark_guarded_likelihood(guard);
@@ -344,6 +400,26 @@ impl Partition {
         let law = head(m, flatppl_core::LinkDensity::PoissonLog.tag());
         let cells = map(m, "builtin_logdensityof", &[law, parameters, observed]);
         build_call(m, "sum", &[cells])
+    }
+}
+
+impl Groups {
+    fn score(&self, m: &mut Module, source: NodeId) -> (NodeId, NodeId) {
+        // This interval keeps rates, their sums, and the log-rate pullback
+        // for ≤8192 rows of ≤255 counts normal even at f32. Use the same
+        // range at either precision so the rewritten module can be re-emitted.
+        let bound = m.alloc(Node::Lit(Scalar::Real(60.0)));
+        let used = if let Some(sites) = &self.guard_sites {
+            let sites = vector(m, sites.iter().copied().map(Scalar::Int));
+            build_call(m, "get", &[source, sites])
+        } else {
+            source
+        };
+        let magnitude = map(m, "abs", &[used]);
+        let bounded = map(m, "lt", &[magnitude, bound]);
+        let safe = build_call(m, "lall", &[bounded]);
+        let compact = self.compact_score(m, source, safe);
+        (safe, compact)
     }
 
     /// The grouped score. Its log rates read `ifelse(safe, eta, 0)`: a target
@@ -399,6 +475,102 @@ impl Partition {
         let native = map(m, "builtin_logdensityof", &[poisson, parameters, observed]);
         let native = build_call(m, "sum", &[native]);
         build_call(m, "add", &[score, native])
+    }
+}
+
+impl Grid {
+    fn new(
+        other: NodeId,
+        (p, g): (usize, Vec<i64>),
+        (q, h): (usize, Vec<i64>),
+        y: Vec<i64>,
+        log_factorial: [f64; COUNT_CUTOFF],
+    ) -> Option<Self> {
+        let rows = y.len();
+        // Below 128 rows the case and extra reductions can cost more
+        // than the original gradient. Equal margins do not prove balance.
+        let cells = p.checked_mul(q)?;
+        if rows < 128
+            || p < 2
+            || q < 2
+            || h.len() != rows
+            || !rows.is_multiple_of(cells)
+            || 4 * (p + q) > rows
+        {
+            return None;
+        }
+        // Only 64 distinct factorials. Count them exactly before summing.
+        let mut histogram = [0usize; COUNT_CUTOFF];
+        let mut replication = vec![0; cells];
+        let mut grid = Self {
+            other,
+            rows: vec![0; p],
+            columns: vec![0; q],
+            repeats: rows / cells,
+            log_factorial: 0.0,
+        };
+        for ((i, j), k) in g.into_iter().zip(h).zip(y) {
+            let (i, j) = (i as usize - 1, j as usize - 1);
+            replication[i * q + j] += 1;
+            grid.rows[i] += k;
+            grid.columns[j] += k;
+            *histogram.get_mut(k as usize)? += 1;
+        }
+        // Repetition and both margins must be exact even at f32.
+        if replication.iter().any(|&n| n != grid.repeats)
+            || grid.rows.iter().chain(&grid.columns).any(|&n| n > 1 << 24)
+        {
+            return None;
+        }
+        grid.log_factorial = histogram
+            .into_iter()
+            .zip(log_factorial)
+            .map(|(n, c)| n as f64 * c)
+            .sum();
+        Some(grid)
+    }
+
+    fn score(&self, m: &mut Module, a: NodeId) -> (NodeId, NodeId) {
+        // Moving a common offset from a to b leaves every log rate intact.
+        // Cancel large opposite shifts before summing the margins. Rounding
+        // keeps the shift out of the pullback.
+        let one = m.alloc(Node::Lit(Scalar::Int(1)));
+        let first = build_call(m, "get", &[a, one]);
+        let shift = build_call(m, "round", &[first]);
+        let shift = build_call(m, "real", &[shift]);
+        let a = map(m, "sub", &[a, shift]);
+        let b = map(m, "add", &[self.other, shift]);
+        // Bound both effects before splitting exp(a+b) so every rate stays
+        // in exp(-60,60) and even a full grid sum fits in f32.
+        let bound = m.alloc(Node::Lit(Scalar::Real(30.0)));
+        let checks = [a, b].map(|x| {
+            let abs = map(m, "abs", &[x]);
+            let ok = map(m, "lt", &[abs, bound]);
+            build_call(m, "lall", &[ok])
+        });
+        let safe = build_call(m, "land", &checks);
+        let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+        let mut margin = |source, counts: &[i64]| {
+            let x = map(m, "ifelse", &[safe, source, zero]);
+            let totals = vector(m, counts.iter().map(|&n| Scalar::Real(n as f64)));
+            let terms = map(m, "mul", &[totals, x]);
+            let rates = map(m, "exp", &[x]);
+            (
+                build_call(m, "sum", &[terms]),
+                build_call(m, "sum", &[rates]),
+            )
+        };
+        // With r copies of every (i,j), the joint score is
+        // u⋅a + v⋅b − r sum(exp(a)) sum(exp(b)) − sum(log(y!)).
+        let (u, r) = margin(a, &self.rows);
+        let (v, s) = margin(b, &self.columns);
+        let linear = build_call(m, "add", &[u, v]);
+        let repeats = m.alloc(Node::Lit(Scalar::Real(self.repeats as f64)));
+        let exposure = build_call(m, "mul", &[r, s]);
+        let exposure = build_call(m, "mul", &[repeats, exposure]);
+        let score = build_call(m, "sub", &[linear, exposure]);
+        let constant = m.alloc(Node::Lit(Scalar::Real(self.log_factorial)));
+        (safe, build_call(m, "sub", &[score, constant]))
     }
 }
 

@@ -63,6 +63,48 @@ fn grouped_poisson_checks_only_used_sites_of_a_wide_source() {
 }
 
 #[test]
+fn crossed_poisson_requires_uniform_cells_and_fixed_data() {
+    let rows: Vec<_> = (0..192).map(|i| i % 8 + 1).collect();
+    let columns: Vec<_> = (0..192).map(|i| i / 8 % 12).collect();
+    let observed: Vec<_> = (0..192).map(|i| i % 7).collect();
+    let query = |columns: &[usize], observed: &[usize], inputs: &str| {
+        format!(
+            "a = external(cartpow(reals, 8))\nb = external(cartpow(reals, 12))\n\
+             g = {rows:?}\nh = {columns:?}\ny = {observed:?}\ninputs = (a, b{inputs})\n\
+             eta = a[g] .+ get0(b, h)\n\
+             outputs = sum(builtin_logdensityof.(Poisson, broadcast(record, rate = exp.(eta)), y))\n"
+        )
+    };
+    let opts = EmitOptions::default();
+    let source = query(&columns, &observed, "");
+    let mlir = lower(&source, &opts);
+    let (_, case) = mlir
+        .split_once("\"stablehlo.case\"")
+        .expect("guarded score");
+    let (_, compact) = case.split_once("}, {").unwrap();
+    assert!(compact.contains("tensor<8xf32>") && compact.contains("tensor<12xf32>"));
+    assert!(!compact.contains("tensor<192xf32>"));
+    assert!(lower(&source.replace(".+", "+"), &opts).contains("stablehlo.case"));
+
+    // Swapping two labels preserves both marginal frequencies.
+    let mut uneven = columns.clone();
+    uneven.swap(0, 9);
+    let mut large = observed.clone();
+    large[0] = 64;
+    let missing: Vec<_> = columns.iter().map(|j| j % 11).collect();
+    for source in [
+        query(&uneven, &observed, ""),
+        query(&missing, &observed, ""),
+        query(&columns, &large, ""),
+        query(&columns, &observed, ", h"),
+        query(&columns, &observed, ", y"),
+        source.replace("outputs = sum(", "outputs = (eta, sum(") + ")",
+    ] {
+        assert!(!lower(&source, &opts).contains("stablehlo.case"));
+    }
+}
+
+#[test]
 fn grouped_poisson_excludes_runtime_rows_shared_cells_and_other_profiles() {
     for source in [
         query(", sites", "", 64),

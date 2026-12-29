@@ -935,8 +935,7 @@ impl<'a> Project<'a> {
                 && let Term::Call(head, children) = term
                 && head == "sum"
                 && let [cells] = children.as_slice()
-                && let Some(partition) = Partition::prove(m, id, |n| self.cuts.resolve(m, n))
-                && self.cuts.abi_input(m, partition.source)
+                && let Some(partition) = Partition::prove(m, id, &self.cuts)
             {
                 let cells = *cells;
                 let source = self.project(partition.source, depth + 1)?;
