@@ -210,6 +210,52 @@ fn a_fixed_scatter_folds() {
     }
 }
 
+#[test]
+fn large_fixed_scatter_and_cumulative_group_ids_fold() {
+    let source = format!(
+        "p = elementof(reals)\n\
+         key = [{}1]\n\
+         hits = scatter(fill(1, 4097), 3, key)\n\
+         group = cumsum(ifelse.(hits .> 0, 1, 0))[key]\n\
+         inputs = p\n\
+         outputs = (scatter(fill(1, 4097), 2, group), p)\n",
+        "1,3,".repeat(2048),
+    );
+    let ir = emit(&source).unwrap();
+    assert!(ir.contains("dense<[2049, 2048]>"));
+    assert!(!ir.contains("stablehlo.scatter"));
+    assert!(!ir.contains("stablehlo.while"));
+    assert!(!ir.contains("runtime_status"));
+}
+
+#[test]
+fn repeated_integer_gathers_keep_one_copy_of_the_block() {
+    let ir = emit(
+        "p = elementof(reals)\ninputs = p\n\
+         outputs = (cumsum([1, 2, 2])[[1, 2, 3, 1, 2, 3]], p)\n",
+    )
+    .unwrap();
+    assert!(ir.contains("dense<[1, 3, 5]>"));
+    assert!(ir.contains("stablehlo.broadcast_in_dim"));
+}
+
+#[test]
+fn fixed_cumulative_indices_respect_lane_boundaries_and_selector_checks() {
+    let ir = emit(
+        "p = elementof(reals)\ninputs = p\n\
+         outputs = (cumsum.([[1, 2, 4], [3, 4, 2]]), p)\n",
+    )
+    .unwrap();
+    assert!(ir.contains("dense<[[1, 3, 7], [3, 7, 9]]>"));
+    let invalid = |indices| {
+        emit(&format!(
+            "x = elementof(cartpow(reals, 3))\ninputs = x\noutputs = x[{indices}]\n"
+        ))
+        .unwrap_err()
+    };
+    assert_eq!(invalid("cumsum([1, 3])"), invalid("[1, 4]"));
+}
+
 /// An index whose range is known needs no runtime check: here the ordered
 /// whole axis, which also selects as `all` does.
 #[test]

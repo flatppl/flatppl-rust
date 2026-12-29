@@ -517,13 +517,14 @@ impl Emitter<'_> {
         window: &[usize],
         updates: &Value,
     ) -> Option<Value> {
-        let cells = usize::try_from(dims.iter().product::<u64>()).ok()?;
+        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        let cells = element_count(&ty)?;
         let update_dims: Vec<usize> = shape(&updates.ty)
             .iter()
             .map(|d| usize::try_from((*d)?).ok())
             .collect::<Option<_>>()?;
-        let count: usize = update_dims.iter().product();
-        if cells > MAX_FOLDED_ELEMENTS || count > MAX_FOLDED_ELEMENTS {
+        let count = element_count(&updates.ty)?;
+        if cells > MAX_FOLDED_ELEMENTS {
             return None;
         }
         let at = |data: &[Scalar], i: usize| data.get(if data.len() == 1 { 0 } else { i }).cloned();
@@ -535,26 +536,33 @@ impl Emitter<'_> {
             .iter()
             .map(|(c, _)| self.constants.get(&c.ssa).cloned())
             .collect::<Option<_>>()?;
+        // A stored element per integer update bounds the work by the input
+        // size, even if the other operands are large splats.
+        if count > MAX_FOLDED_ELEMENTS
+            && (updates.elem != ElemKind::Int
+                || (values.len() != count && !indices.iter().any(|ids| ids.len() == count)))
+        {
+            return None;
+        }
         let mut sums = vec![0.0f64; cells];
         let mut ints = vec![0i64; cells];
+        let mut digits = vec![0usize; update_dims.len()];
+        let along: Vec<_> = (0..update_dims.len())
+            .filter(|a| !window.contains(a))
+            .collect();
         for u in 0..count {
             // Row-major digits of `u` over the update axes.
             let mut rest = u;
-            let mut digits = vec![0usize; update_dims.len()];
             for (axis, &n) in update_dims.iter().enumerate().rev() {
                 digits[axis] = rest % n;
                 rest /= n;
             }
-            let along: Vec<usize> = (0..update_dims.len())
-                .filter(|a| !window.contains(a))
-                .map(|a| digits[a])
-                .collect();
             let mut windows = window.iter().map(|&a| digits[a]);
             let mut cell = 0usize;
             for (axis, &n) in dims.iter().enumerate() {
                 let coordinate = match selected.iter().position(|&s| s == axis) {
                     Some(k) => {
-                        let i = coordinates[k].1.map_or(0, |p| along[p]);
+                        let i = coordinates[k].1.map_or(0, |p| digits[along[p]]);
                         match at(&indices[k], i)? {
                             Scalar::Int(i) => {
                                 usize::try_from(i).ok().filter(|&i| (i as u64) < n)?
@@ -568,7 +576,12 @@ impl Emitter<'_> {
             }
             match at(&values, u)? {
                 Scalar::Real(x) => sums[cell] += x,
-                Scalar::Int(i) => ints[cell] = ints[cell].checked_add(i)?,
+                Scalar::Int(i) => {
+                    ints[cell] = ints[cell].checked_add(i)?;
+                    if !self.int_fits(ints[cell]) {
+                        return None;
+                    }
+                }
                 _ => return None,
             }
         }
@@ -577,7 +590,6 @@ impl Emitter<'_> {
         } else {
             sums.into_iter().map(Scalar::Real).collect()
         };
-        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
         self.folded_constant(result, ty, Axes::default())
     }
 
@@ -833,7 +845,16 @@ impl Emitter<'_> {
         axes: Axes,
     ) -> Option<Value> {
         let count = element_count(&ty)?;
-        if count > MAX_FOLDED_ELEMENTS {
+        // A fixed integer table can replace a stored selector vector of the
+        // same size. Never expand a large splat or replicate cells here.
+        if count > MAX_FOLDED_ELEMENTS
+            && !(operand.elem == ElemKind::Int
+                && self.constants.contains_key(&operand.ssa)
+                && self
+                    .constants
+                    .get(&indices.ssa)
+                    .is_some_and(|ids| ids.len() == count))
+        {
             return None;
         }
         let batch = self.batch_rank(operand);
@@ -1442,6 +1463,40 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|x| *x == Scalar::Real(0.))
+        );
+    }
+
+    #[test]
+    fn integer_folds_reject_large_expansions_and_intermediate_overflow() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let ty = MlirTy::Ranked(vec![Some(MAX_FOLDED_ELEMENTS as u64 + 1)]);
+        let zeros = e
+            .folded_constant(vec![Scalar::Int(0)], ty.clone(), Axes::default())
+            .unwrap();
+        let ids = [(zeros.clone(), Some(0))];
+        assert!(e.fold_scatter(&[2], &[0], &ids, &[], &zeros).is_none());
+        assert!(
+            e.fold_gather_cells(&zeros, &zeros, ty, Axes::default())
+                .is_none()
+        );
+
+        let ty = MlirTy::Ranked(vec![Some(3)]);
+        let ids = e
+            .folded_constant(vec![Scalar::Int(0)], ty.clone(), Axes::default())
+            .unwrap();
+        let values = e
+            .folded_constant(
+                [i64::from(i32::MAX), 1, -1].map(Scalar::Int).to_vec(),
+                ty,
+                Axes::default(),
+            )
+            .unwrap();
+        let zero = e.int_value_const(0);
+        assert!(e.fold_add_scan(&zero, &values).is_none());
+        assert!(
+            e.fold_scatter(&[1], &[0], &[(ids, Some(0))], &[], &values)
+                .is_none()
         );
     }
 
