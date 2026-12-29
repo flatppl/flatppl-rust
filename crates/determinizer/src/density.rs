@@ -7221,14 +7221,21 @@ pub(crate) fn stable_component_logs(m: &mut Module, weights: &[NodeId]) -> Optio
 }
 
 /// §06 requires each scalar weight to be nonnegative, even when the sum
-/// is positive. A total mass query has no later normalizer check.
-fn weighted_mass(m: &mut Module, law: NodeId, weight: NodeId, mass: NodeId) -> Option<NodeId> {
+/// is positive. A normalizer already checks the sum, where any invalid
+/// contribution propagates as NaN. A standalone mass needs its own check.
+fn weighted_mass(
+    m: &mut Module,
+    law: NodeId,
+    weight: NodeId,
+    mass: NodeId,
+    guard: fn(&mut Module, NodeId, NodeId) -> NodeId,
+) -> Option<NodeId> {
     if check_weight(m, law).ok()? {
         return Some(mass);
     }
     let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
     let nonnegative = graph::call(m, BuiltinId::Ge, &[weight, zero]);
-    Some(exponential_tilt::checked_mass(m, mass, nonnegative))
+    Some(guard(m, mass, nonnegative))
 }
 
 /// Return the weighted masses in summand order. A weight depending on
@@ -7279,7 +7286,13 @@ fn weighted_component_masses(m: &mut Module, node: NodeId) -> Option<Vec<NodeId>
             let mass = closed_form_totalmass(m, base_resolved)?;
             graph::call(m, BuiltinId::Mul, &[weight, mass])
         };
-        weights.push(weighted_mass(m, comp_resolved, weight, contribution)?);
+        weights.push(weighted_mass(
+            m,
+            comp_resolved,
+            weight,
+            contribution,
+            exponential_tilt::guard,
+        )?);
     }
     Some(weights)
 }
@@ -11873,7 +11886,7 @@ pub(crate) fn closed_form_totalmass(m: &mut Module, measure: NodeId) -> Option<N
         }
         let inner = closed_form_totalmass(m, base)?;
         let mass = graph::call(m, BuiltinId::Mul, &[w, inner]);
-        return weighted_mass(m, node, w, mass);
+        return weighted_mass(m, node, w, mass, exponential_tilt::checked_mass);
     }
 
     if let Some(c) = graph::expect_call(m, node, BuiltinId::Logweighted)
