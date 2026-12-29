@@ -314,6 +314,9 @@ impl Emitter<'_> {
             || target.len() <= source.len()
             || target[..source.len()] != *source
             || !dims.iter().copied().eq(0..source.len() as u64)
+            // Broadcast fixed values as views. Replaying a known result such as
+            // one-based indices from its operands can lose the constant data.
+            || self.constants.contains_key(&value.ssa)
         {
             return None;
         }
