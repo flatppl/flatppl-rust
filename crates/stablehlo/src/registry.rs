@@ -652,16 +652,7 @@ impl Params {
 /// own shape rather than being silently read as the first element.
 fn unbatch_field_id(e: &Emitter, p: &Params, name: &str) -> Result<NodeId, EmitError> {
     let field = e.resolve_ref_one(p.field_id(e, name)?);
-    match e.node(field) {
-        Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(s) if e.resolve(s) == "vector")
-                && c.args.len() == 1
-                && c.named.is_empty() =>
-        {
-            Ok(c.args[0])
-        }
-        _ => Ok(field),
-    }
+    Ok(e.sole_element(field))
 }
 
 /// Check the parameters of `ctor` in `p` against their declared value sets
@@ -2645,10 +2636,10 @@ fn poisson_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitE
     let Some(whole) = whole_count(e, v) else {
         return continued_poisson_logpdf(e, p, v);
     };
-    let zero = e.scalar(0.0);
-    let safe = e.select(&whole, v, &zero);
-    let score = continued_poisson_logpdf(e, p, &safe)?;
-    Ok(outside_count_support(e, &whole, &score))
+    // Let the same support mask protect the score and its derivative.
+    let outside = e.scalar(-1.0);
+    let safe = e.select(&whole, v, &outside);
+    continued_poisson_logpdf(e, p, &safe)
 }
 
 /// Whether a real-typed count `k` is a whole number, or `None` for an integer
@@ -2940,10 +2931,15 @@ fn bifurcated_normal_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Va
 /// unrolling — reach StableHLO at all; without it every HistFactory model
 /// carrying a `staterror` refused as "not rank-agnostic".
 fn continued_poisson_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    let rate = p.get(e, "rate")?;
-
     let zero = e.scalar(0.0);
     let in_support = e.compare("GE", v, &zero);
+    // A mapped body or opaque container need not have reached link extraction.
+    // Score the log rate directly before exp can round it to zero.
+    if let Some(eta) = link_argument(e, p.field_id(e, "rate")?, BuiltinId::Exp) {
+        let eta = e.lower_node(eta)?;
+        return poisson_log_score(e, &eta, v, &in_support);
+    }
+    let rate = p.get(e, "rate")?;
     let safe = e.scalar(1.0);
     mask_support(e, v, &in_support, &safe, |e, v| {
         let zero_rate = e.compare("EQ", &rate, &zero);
@@ -3452,6 +3448,19 @@ fn negative_binomial2_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<V
     Ok(outside_count_support(e, &supported, &score))
 }
 
+/// Read a direct link only inside the current query. A bound probability or
+/// rate is an input in its own right, even if its old definition was a link.
+fn link_argument(e: &Emitter, field: NodeId, op: BuiltinId) -> Option<NodeId> {
+    let Node::Call(call) = e.definition(field)? else {
+        return None;
+    };
+    let [arg] = *call.args else {
+        return None;
+    };
+    (call.head == CallHead::Builtin(op) && call.named.is_empty() && call.inputs.is_none())
+        .then_some(arg)
+}
+
 /// Category scores gather probabilities before taking logarithms, so unused zero
 /// probabilities cannot poison reverse mode. Invalid categories select a safe
 /// probability and then return -inf, never the gather's clamped category.
@@ -3462,6 +3471,9 @@ fn categorical_score(
     idx: &Value,
     base: i64,
 ) -> Result<Value, EmitError> {
+    if let Some(logs) = e.log_of_softmax(probs) {
+        return categorical_select(e, id, &logs, idx, base, true);
+    }
     categorical_select(e, id, probs, idx, base, false)
 }
 
@@ -3471,7 +3483,7 @@ fn categorical_logit_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Va
     let eta = p.field_id(e, "eta")?;
     let variate = p.variate_id()?;
     let logs = crate::norms::lower_softmax(e, variate, &[eta], crate::norms::Softmax::Log)?;
-    whole_category(e, v, 1, |e, v| {
+    whole_category(e, v, |e, v| {
         categorical_select(e, variate, &logs, v, 1, true)
     })
 }
@@ -3523,47 +3535,72 @@ fn categorical_select(
     } else {
         e.gather(probs, &safe_idx, base)
     };
+    Ok(masked_category(e, selected, logs, &valid))
+}
+
+fn masked_category(e: &mut Emitter, selected: Value, logs: bool, valid: &Value) -> Value {
     let score = if logs {
         selected
     } else {
         let one = e.scalar(1.0);
-        let safe_prob = e.select(&valid, &selected, &one);
+        let safe_prob = e.select(valid, &selected, &one);
         e.log(&safe_prob)
     };
     let outside = e.inf(MlirTy::Scalar);
     let outside = e.neg(&outside);
-    Ok(e.select(&valid, &score, &outside))
+    e.select(valid, &score, &outside)
 }
 
 fn categorical_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    let probs = p.get(e, "p")?;
-    let variate = p.variate_id()?;
-    whole_category(e, v, 1, |e, v| categorical_score(e, variate, &probs, v, 1))
+    categorical_field(e, p.variate_id()?, p.field_id(e, "p")?, v, 1)
 }
 
 fn categorical0_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    let probs = p.get(e, "p")?;
-    let variate = p.variate_id()?;
-    whole_category(e, v, 0, |e, v| categorical_score(e, variate, &probs, v, 0))
+    categorical_field(e, p.variate_id()?, p.field_id(e, "p")?, v, 0)
+}
+
+fn categorical_field(
+    e: &mut Emitter,
+    variate: NodeId,
+    field: NodeId,
+    v: &Value,
+    base: i64,
+) -> Result<Value, EmitError> {
+    let (values, logs) = probability_values(e, field)?;
+    whole_category(e, v, |e, v| {
+        categorical_select(e, variate, &values, v, base, logs)
+    })
+}
+
+/// Prefer log probabilities for a softmax. Ordinary simplex inputs still
+/// require the observation mask before taking any logarithm.
+fn probability_values(e: &mut Emitter, field: NodeId) -> Result<(Value, bool), EmitError> {
+    if let Some(eta) = link_argument(e, field, BuiltinId::Softmax) {
+        let logs = crate::norms::lower_softmax(e, field, &[eta], crate::norms::Softmax::Log)?;
+        return Ok((logs, true));
+    }
+    let probs = e.lower_node(field)?;
+    Ok(match e.log_of_softmax(&probs) {
+        Some(logs) => (logs, true),
+        None => (probs, false),
+    })
 }
 
 /// A real-typed category scores like the integer it equals, and has density zero
-/// off the integers (§08 domain `integers`). Fractional lanes are scored at the
-/// in-range stand-in `base` and then masked, so the score never sees them.
+/// off the integers (§08 domain `integers`). A negative label is outside both
+/// index bases. The ordinary range check then masks the gather and logarithm.
 fn whole_category(
     e: &mut Emitter,
     v: &Value,
-    base: i64,
     score: impl FnOnce(&mut Emitter, &Value) -> Result<Value, EmitError>,
 ) -> Result<Value, EmitError> {
     let Some(whole) = whole_count(e, v) else {
         return score(e, v);
     };
-    let stand_in = e.scalar(base as f64);
+    let stand_in = e.scalar(-1.0);
     let safe = e.select(&whole, v, &stand_in);
     let category = e.convert(&safe, ElemKind::Int);
-    let scored = score(e, &category)?;
-    Ok(outside_count_support(e, &whole, &scored))
+    score(e, &category)
 }
 
 fn categorical_batched(
@@ -3575,8 +3612,7 @@ fn categorical_batched(
     let field = e.resolve_ref_one(p.field_id(e, "p")?);
     let probs_id = unbatch_field_id(e, p, "p")?;
     if probs_id != field {
-        let probs = e.lower_node(probs_id)?;
-        return categorical_score(e, p.variate_id()?, &probs, v, base);
+        return categorical_field(e, p.variate_id()?, probs_id, v, base);
     }
     let variate = p.variate_id()?;
     // Rows selected by an index vector, `rows[idx]`: score each observation from its
@@ -3585,11 +3621,15 @@ fn categorical_batched(
         && matches!(e.cell_ty(v), MlirTy::Ranked(dims) if dims.len() == 1)
         && e.batch_rank(v) == 0
     {
-        return categorical_row_score(e, variate, &gathered, v, base);
+        return whole_category(e, v, |e, v| {
+            categorical_row_score(e, variate, &gathered, v, base)
+        });
     }
     // An array of probability vectors pairs one vector with each variate cell.
     e.lower_broadcast_cells(variate, &[field, variate], |e, values| {
-        categorical_score(e, variate, &values[0], &values[1], base)
+        whole_category(e, &values[1], |e, v| {
+            categorical_score(e, variate, &values[0], v, base)
+        })
     })
 }
 
@@ -3604,7 +3644,7 @@ pub(crate) struct RowGather {
 /// Recognize a `get`/`get0` of whole rows by one integer index vector. `None` for
 /// any other selection, which keeps its general lowering.
 pub(crate) fn row_gather(e: &mut Emitter, id: NodeId) -> Result<Option<RowGather>, EmitError> {
-    let Node::Call(c) = e.node(id) else {
+    let Some(Node::Call(c)) = e.definition(id) else {
         return Ok(None);
     };
     let base = match c.head {
@@ -3688,22 +3728,21 @@ fn categorical_row_score(
         .iter()
         .map(|d| d.expect("static rows"))
         .product::<u64>();
-    let flat = e.reshape(&gathered.rows, MlirTy::Ranked(vec![Some(cells)]));
+    let logs = e.log_of_softmax(&gathered.rows);
+    let flat = e.reshape(
+        logs.as_ref().unwrap_or(&gathered.rows),
+        MlirTy::Ranked(vec![Some(cells)]),
+    );
     let selected = e.gather(&flat, &flat_index, 0);
-    let one = e.scalar(1.0);
-    let safe_prob = e.select(&valid, &selected, &one);
-    let score = e.log(&safe_prob);
-    let outside = e.inf(MlirTy::Scalar);
-    let outside = e.neg(&outside);
-    Ok(e.select(&valid, &score, &outside))
+    Ok(masked_category(e, selected, logs.is_some(), &valid))
 }
 
 fn categorical_logpdf_batched(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    whole_category(e, v, 1, |e, v| categorical_batched(e, p, v, 1))
+    categorical_batched(e, p, v, 1)
 }
 
 fn categorical0_logpdf_batched(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    whole_category(e, v, 0, |e, v| categorical_batched(e, p, v, 0))
+    categorical_batched(e, p, v, 0)
 }
 
 // ---- §08/§09 multivariate vector batch (Task 12) ----------------------------
@@ -3906,7 +3945,6 @@ fn dirichlet_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, Emi
 /// bounded `while` over `n` Categorical(p) draws accumulated into counts.
 fn multinomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let n = p.get(e, "n")?;
-    let probs = p.get(e, "p")?;
     let zero = e.constant_like(0.0, v);
     let fixed_valid = e.constant_reals(v).and_then(|values| {
         let valid = values
@@ -3949,8 +3987,14 @@ fn multinomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, E
     // Invalid rows must avoid log(0) even in the inactive AD branch.
     let active_v = e.select(&in_support, &safe_v, &zero);
     let empty = e.compare("EQ", &active_v, &zero);
-    let safe_probs = e.select(&empty, &one_vec, &probs);
-    let log_p = e.log(&safe_probs);
+    let (values, logs) = probability_values(e, p.field_id(e, "p")?)?;
+    let log_p = if logs {
+        let zeros = e.constant_like(0.0, &values);
+        e.select(&empty, &zeros, &values)
+    } else {
+        let safe_probs = e.select(&empty, &one_vec, &values);
+        e.log(&safe_probs)
+    };
     let x_log_p = e.mul(&active_v, &log_p);
     let sum_x_log_p = e.reduce_sum(&x_log_p);
 

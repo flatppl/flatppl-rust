@@ -134,6 +134,42 @@ impl Pointwise {
 }
 
 impl Emitter<'_> {
+    /// A sibling output may have materialized a softmax before its score.
+    /// Reuse the shifted logits and their sum from that exact SSA expression.
+    pub(crate) fn log_of_softmax(&mut self, p: &Value) -> Option<Value> {
+        let producer = |v: &Value| self.pointwise.get(&v.ssa).map(|p| &p.op);
+        // Entering and leaving a broadcast changes the axis layout.
+        if let Pointwise::Reshape(source) = producer(p)? {
+            let logs = self.log_of_softmax(&source.clone())?;
+            return Some(self.reshape_axes(&logs, p.ty.clone(), self.axes_of(p)));
+        }
+        let Pointwise::Binary(div, weights, divisor) = producer(p)? else {
+            return None;
+        };
+        let Pointwise::Unary(exp, shifted) = producer(weights)? else {
+            return None;
+        };
+        let Pointwise::Broadcast(sum, dims) = producer(divisor)? else {
+            return None;
+        };
+        let Pointwise::Reduce(input, axis, add, _) = producer(sum)? else {
+            return None;
+        };
+        if div != "stablehlo.divide"
+            || exp != "stablehlo.exponential"
+            || add != "stablehlo.add"
+            || input.ssa != weights.ssa
+            || *axis + 1 != shape(&weights.ty).len()
+            || !dims.iter().copied().eq(0..*axis as u64)
+        {
+            return None;
+        }
+        let (shifted, sum) = (shifted.clone(), sum.clone());
+        let scale = self.log(&sum);
+        let scale = self.broadcast_pair(&scale, &shifted).0;
+        Some(self.sub(&shifted, &scale))
+    }
+
     /// Recover a logit through layout operations that only copy its probability.
     /// Group summaries may select the exact stand-in probability 0.5 (logit 0).
     pub(crate) fn invlogit_operand(&mut self, p: &Value) -> Option<Value> {
