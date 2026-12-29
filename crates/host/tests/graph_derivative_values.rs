@@ -151,6 +151,13 @@ fn vector_rates_keep_the_log_link_until_the_derivative_boundary() {
         &[1.0],
         "rate",
     );
+    close(
+        &folded(&format!(
+            "{rate}alias = p\noutputs = gradient(score,alias).alias"
+        )),
+        &[1.0],
+        "rate alias",
+    );
 }
 
 #[test]

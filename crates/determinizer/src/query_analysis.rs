@@ -16,7 +16,7 @@ pub(crate) fn input_names(m: &Module) -> HashSet<Symbol> {
                 entries
                     .iter()
                     .filter(|(_, r)| r.ns == RefNs::SelfMod)
-                    .map(|(_, r)| r.name),
+                    .flat_map(|(_, r)| m.alias_chain(r.name)),
             );
         }
     }
