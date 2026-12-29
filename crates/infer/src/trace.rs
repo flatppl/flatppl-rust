@@ -13,7 +13,7 @@ use flatppl_core::{
     BindingId, Call, CallHead, Inputs, Module, NamedKind, Node, NodeId, Phase, Ref, RefNs, Scalar,
     Symbol, Type, ValueSet,
 };
-use flatppl_core::{BuiltinId, ConstRef};
+use flatppl_core::{BuiltinId, ConstRef, Idx};
 
 use crate::modules::{CallableWorkspace, Dependency, InferSession, Resolution, Resolved};
 use crate::ops;
@@ -274,18 +274,21 @@ pub(crate) struct Inferencer<'m, 's> {
 /// exit 0). Only the tag slot is a tag.
 pub(crate) fn collect_kernel_tag_nodes(m: &Module) -> (HashSet<NodeId>, usize) {
     let mut out = HashSet::new();
-    let mut visited = HashSet::new();
+    let mut visited = vec![false; m.node_count()];
+    let mut reachable = 0;
     let mut pending: Vec<NodeId> = m.bindings().map(|(_, binding)| binding.rhs).collect();
     while let Some(id) = pending.pop() {
-        if !visited.insert(id) {
+        if std::mem::replace(&mut visited[id.index()], true) {
             continue;
         }
-        if let Node::Call(c) = m.node(id) {
+        reachable += 1;
+        let node = m.node(id);
+        if let Node::Call(c) = node {
             out.extend(crate::builtins::kernel_tag_node(m, c));
         }
-        m.node(id).for_each_child(|child| pending.push(child));
+        node.for_each_child(|child| pending.push(child));
     }
-    (out, visited.len())
+    (out, reachable)
 }
 
 impl<'m, 's> Inferencer<'m, 's> {
