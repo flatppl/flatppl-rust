@@ -247,6 +247,31 @@ fn the_lowered_stage_does_not_run_without_a_ruleset_to_match() {
 const VECTOR: &str = "v = elementof(cartpow(reals, 3))\ninputs = v\n";
 
 #[test]
+fn mapped_logit_scores_respect_the_probability_boundary() {
+    let source = "x = elementof(cartpow(reals,4))\n\
+                  p = invlogit.(array(x,[2,2],[1,2]))\n\
+                  inputs = p\n\
+                  outputs = logdensityof(Bernoulli.(p),array([0,1,1,0],[2,2],[1,2]))";
+    let after = flatppl_syntax::print(&lower(source));
+    assert!(after.contains("Bernoulli"), "{after}");
+    let live = source.replace("inputs = p", "inputs = x");
+    let before = lower_before_stage(&live);
+    round_trip(&before);
+}
+
+#[test]
+fn log_links_preserve_the_integer_support_of_discrete_laws() {
+    for (family, law) in [
+        ("Poisson", "Poisson(exp(a))"),
+        ("Binomial", "Binomial(5,invlogit(a))"),
+    ] {
+        let score = format!("a = elementof(reals)\ninputs = a\noutputs = logdensityof({law}, 0.5)");
+        let after = flatppl_syntax::print(&lower(&score));
+        assert!(after.contains(family), "{after}");
+    }
+}
+
+#[test]
 fn binomial_logit_recognizes_positive_trial_vectors() {
     for data in [
         "n = [2,3,5]",

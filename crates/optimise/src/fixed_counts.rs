@@ -138,6 +138,15 @@ fn fixed_vector(
     None
 }
 
+pub(super) fn integer_counts(m: &Module, id: NodeId) -> bool {
+    let elem = match m.type_of(id) {
+        Some(Type::Array { elem, .. }) => elem.as_ref(),
+        Some(ty) => ty,
+        None => return false,
+    };
+    *elem == Type::Scalar(ScalarType::Integer)
+}
+
 /// The portable logit form checks 0 <= y <= n. It also needs integral
 /// observations and a proof that every trial count is positive (§08).
 pub(super) fn binomial_counts(
@@ -146,14 +155,8 @@ pub(super) fn binomial_counts(
     observed: NodeId,
     resolve: impl Fn(NodeId) -> Option<NodeId>,
 ) -> Option<bool> {
-    for id in [trials, observed] {
-        let elem = match m.type_of(id)? {
-            Type::Array { elem, .. } => elem.as_ref(),
-            ty => ty,
-        };
-        if *elem != Type::Scalar(ScalarType::Integer) {
-            return None;
-        }
+    if !integer_counts(m, trials) || !integer_counts(m, observed) {
+        return None;
     }
     let trials = resolve(trials)?;
     if m.phase_of(trials) != Some(Phase::Fixed)

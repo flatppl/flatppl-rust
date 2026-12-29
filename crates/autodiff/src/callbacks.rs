@@ -2434,66 +2434,9 @@ pub(super) fn packed_vectors(module: &Module, node: NodeId) -> Option<&[NodeId]>
     .then_some(args)
 }
 
-pub(super) struct DensityOperands {
-    pub tag: NodeId,
-    pub fields: Vec<(Symbol, NodeId)>,
-    pub observation: NodeId,
-}
-
-/// Match a scalar density body which uses only its explicit input leaves.
-/// Fields and the observation are given as the actual outer broadcast operands.
-pub(super) fn density_operands(module: &Module, node: NodeId) -> Option<DensityOperands> {
+pub(super) fn density_operands(module: &Module, node: NodeId) -> Option<graph::DensityOperands> {
     let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
-    if !call.named.is_empty() {
-        return None;
-    }
-    let (&head, args) = call.args.split_first()?;
-    let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
-    let Some(Inputs::Spec(entries)) = function.inputs.as_ref() else {
-        return None;
-    };
-    if args.len() != entries.len() {
-        return None;
-    }
-    let [body] = *function.args else {
-        return None;
-    };
-    let density = graph::expect_call(module, body, BuiltinId::BuiltinLogdensityof)?;
-    let [tag, params, observation] = *density.args else {
-        return None;
-    };
-    let record = graph::expect_call(module, params, BuiltinId::Record)?;
-    if !density.named.is_empty()
-        || !record.args.is_empty()
-        || record
-            .named
-            .iter()
-            .any(|field| field.kind != NamedKind::Field)
-    {
-        return None;
-    }
-    let operand = |target| {
-        let Node::Ref(reference) = module.node(target) else {
-            return None;
-        };
-        if reference.ns != RefNs::Local {
-            return None;
-        }
-        entries
-            .iter()
-            .zip(args)
-            .find_map(|((_, boundary), &arg)| (boundary == reference).then_some(arg))
-    };
-    let fields = record
-        .named
-        .iter()
-        .map(|field| Some((field.name, operand(field.value)?)))
-        .collect::<Option<_>>()?;
-    Some(DensityOperands {
-        tag,
-        fields,
-        observation: operand(observation)?,
-    })
+    graph::mapped_density(module, call)
 }
 
 fn matrix_map(op: BuiltinId) -> bool {

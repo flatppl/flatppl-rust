@@ -641,6 +641,38 @@ P = bayesupdate(likelihoodof(kernelof(y,p),{data}), lawof((p=p)))"
 }
 
 #[test]
+fn matrix_logit_scores_keep_finite_tails() {
+    let source = "x ~ iid(Normal(0, 100), 4)
+z = array(x, [2, 2], [1, 2])
+y ~ Bernoulli.(invlogit.(z))
+P = bayesupdate(likelihoodof(kernelof(y,x), array([1,0,1,0],[2,2],[1,2])), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    let score = target["source"].as_str().unwrap();
+    assert!(!score.contains("Bernoulli"), "{score}");
+    for x in [-800, 800] {
+        assert_true(
+            &target,
+            &format!("[{x}.0,{x}.0,{x}.0,{x}.0]"),
+            "abs(m.outputs.value+1600.0)<1e-10",
+        );
+    }
+}
+
+#[test]
+fn matrix_poisson_scores_keep_finite_log_rates() {
+    let source = "x ~ iid(Normal(0, 100), 4)
+z = array(x, [2, 2], [1, 2])
+y ~ Poisson.(exp.(z))
+P = bayesupdate(likelihoodof(kernelof(y,x), array([1,0,1,0],[2,2],[1,2])), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    assert_true(
+        &target,
+        "[-800.0,-800.0,-800.0,-800.0]",
+        "abs(m.outputs.value+1600.0)+abs(sum(m.outputs.grad)-2.0)<1e-10",
+    );
+}
+
+#[test]
 fn opposite_binary_outcomes_share_the_logistic_tail() {
     for (law, data) in [
         ("Bernoulli.(invlogit.(x))", "[1,0,1]"),
