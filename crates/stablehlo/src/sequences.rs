@@ -974,8 +974,10 @@ impl Emitter<'_> {
             } else {
                 self.scan_block_width(body, &state, xs, n, terminal)
             };
+            // Serial loops also save a position read, but short scans rarely
+            // recover the cost of planning the integer range.
             let index_range = if !reduce
-                && !self.target.serial_scans()
+                && (width > 1 || (self.target.serial_scans() && n >= 32))
                 && !self.host_batch
                 && self.region_depth == 0
                 && self.call_frame.is_empty()

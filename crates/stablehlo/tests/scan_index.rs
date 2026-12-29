@@ -1,6 +1,11 @@
+use flatppl_optimise::RulePolicy;
 use flatppl_stablehlo::{Dtype, EmitOptions, Mode, Target};
 
 fn emit(source: &str, target: Target, dtype: Dtype) -> String {
+    emit_with_rules(source, target, dtype, &RulePolicy::default())
+}
+
+fn emit_with_rules(source: &str, target: Target, dtype: Dtype, rules: &RulePolicy) -> String {
     let mut model = flatppl_syntax::parse(source).expect("parse");
     let diagnostics = flatppl_infer::infer(&mut model);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -11,7 +16,7 @@ fn emit(source: &str, target: Target, dtype: Dtype) -> String {
         Some(&roots),
     )
     .expect("determinize");
-    flatppl_stablehlo::emit(
+    flatppl_stablehlo::emit_with_rules(
         &model,
         Mode::LogDensity,
         &EmitOptions {
@@ -19,6 +24,7 @@ fn emit(source: &str, target: Target, dtype: Dtype) -> String {
             target,
             ..Default::default()
         },
+        rules,
     )
     .expect("emit")
 }
@@ -57,6 +63,7 @@ fn positions(values: impl IntoIterator<Item = i64>) -> String {
 
 #[test]
 fn in_bounds_scan_positions_keep_the_status_signature_and_skip_the_lookup_check() {
+    let disabled = RulePolicy::new(&["ordered-scan-index.choose"], &[]).unwrap();
     for (dtype, index_type) in [(Dtype::F32, "i32"), (Dtype::F64, "i64")] {
         for (indices, lookup) in [
             (positions(2..=36), "get(data, j)"),
@@ -65,15 +72,20 @@ fn in_bounds_scan_positions_keep_the_status_signature_and_skip_the_lookup_check(
             (positions((0..35).rev()), "get0(data, j)"),
         ] {
             let model = source(&indices, lookup, 36, "x");
-            let cpu = emit(&model, Target::Cpu, dtype);
-            let gpu = emit(&model, Target::Gpu, dtype);
-            assert_eq!(signature(&cpu), signature(&gpu));
-            assert_eq!(cpu.lines().next(), gpu.lines().next());
-            assert!(gpu.contains("flatppl.runtime_status = 1"), "{gpu}");
-            assert!(reads_position_vector(&cpu, 35, index_type), "{cpu}");
-            assert!(!reads_position_vector(&gpu, 35, index_type), "{gpu}");
-            assert!(cpu.contains("stablehlo.compare GE"), "{cpu}");
-            assert!(!gpu.contains("stablehlo.compare GE"), "{gpu}");
+            let original = emit_with_rules(&model, Target::Cpu, dtype, &disabled);
+            assert!(
+                reads_position_vector(&original, 35, index_type),
+                "{original}"
+            );
+            assert!(original.contains("stablehlo.compare GE"), "{original}");
+            for target in [Target::Cpu, Target::Gpu] {
+                let ir = emit(&model, target, dtype);
+                assert_eq!(signature(&original), signature(&ir));
+                assert_eq!(original.lines().next(), ir.lines().next());
+                assert!(ir.contains("flatppl.runtime_status = 1"), "{ir}");
+                assert!(!reads_position_vector(&ir, 35, index_type), "{ir}");
+                assert!(!ir.contains("stablehlo.compare GE"), "{ir}");
+            }
         }
     }
 }
@@ -86,6 +98,7 @@ fn consecutive_scan_indices_keep_their_proven_bounds() {
             let cpu = emit(&model, Target::Cpu, dtype);
             let gpu = emit(&model, Target::Gpu, dtype);
             assert_eq!(signature(&cpu), signature(&gpu));
+            assert!(!reads_position_vector(&cpu, 35, index_type), "{cpu}");
             assert!(!gpu.contains("flatppl.runtime_status"), "{gpu}");
             assert!(!reads_position_vector(&gpu, 35, index_type), "{gpu}");
         }
@@ -139,6 +152,8 @@ fn out_of_bounds_scan_positions_remain_runtime_errors_in_the_tail() {
         let gpu = emit(&model, Target::Gpu, Dtype::F64);
         assert_eq!(signature(&cpu), signature(&gpu));
         assert_eq!(cpu.lines().next(), gpu.lines().next());
+        assert!(cpu.contains("stablehlo.compare GE"), "{cpu}");
+        assert!(cpu.contains("stablehlo.compare LE"), "{cpu}");
         assert!(gpu.contains("stablehlo.compare GE"), "{gpu}");
         assert!(gpu.contains("stablehlo.compare LE"), "{gpu}");
     }
