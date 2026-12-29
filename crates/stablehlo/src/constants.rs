@@ -136,8 +136,10 @@ impl Emitter<'_> {
         };
         match &self.pointwise.get(&value.ssa)?.op {
             Pointwise::Reshape(input) => self.fixed_scalar_at(input, index),
-            Pointwise::Broadcast(input, dimensions) => {
-                let out = coordinates_of(&value.ty, index)?;
+            Pointwise::Broadcast(input, _) if input.ty == MlirTy::Scalar => {
+                self.fixed_scalar_at(input, 0)
+            }
+            Pointwise::Broadcast(input, dimensions) => with_coordinates(&value.ty, index, |out| {
                 let source = shape(&input.ty)
                     .iter()
                     .zip(dimensions)
@@ -147,47 +149,47 @@ impl Emitter<'_> {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 at(input, &source)
-            }
+            }),
             // Result axis i is input axis perm[i].
-            Pointwise::Transpose(input, perm) => {
-                let out = coordinates_of(&value.ty, index)?;
+            Pointwise::Transpose(input, perm) => with_coordinates(&value.ty, index, |out| {
+                if perm.as_slice() == [1, 0] {
+                    out.swap(0, 1);
+                    return at(input, out);
+                }
                 let mut source = vec![0usize; out.len()];
                 for (coordinate, axis) in out.iter().zip(perm) {
                     *source.get_mut(usize::try_from(*axis).ok()?)? = *coordinate;
                 }
                 at(input, &source)
-            }
+            }),
             Pointwise::Slice(input, starts, _, strides) => {
-                let out = coordinates_of(&value.ty, index)?;
-                let source = out
-                    .iter()
-                    .zip(starts.iter().zip(strides))
-                    .map(|(c, (start, stride))| {
-                        usize::try_from(*start)
+                with_coordinates(&value.ty, index, |source| {
+                    for ((c, &start), &stride) in source.iter_mut().zip(starts).zip(strides) {
+                        *c = usize::try_from(start)
                             .ok()?
-                            .checked_add(c.checked_mul(usize::try_from(*stride).ok()?)?)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                at(input, &source)
+                            .checked_add(c.checked_mul(usize::try_from(stride).ok()?)?)?;
+                    }
+                    at(input, source)
+                })
             }
-            Pointwise::Concat(parts, axis) => {
-                let mut source = coordinates_of(&value.ty, index)?;
+            Pointwise::Concat(parts, axis) => with_coordinates(&value.ty, index, |source| {
                 let coordinate = source.get_mut(*axis)?;
                 for part in parts {
                     let extent = usize::try_from((*shape(&part.ty).get(*axis)?)?).ok()?;
                     if *coordinate < extent {
-                        return at(part, &source);
+                        return at(part, source);
                     }
                     *coordinate -= extent;
                 }
                 None
-            }
+            }),
             // Static, in-bounds, zero-based selections along one axis.
             Pointwise::Gather(input, axis, indices) => {
-                let mut source = coordinates_of(&value.ty, index)?;
-                let coordinate = source.get_mut(*axis)?;
-                *coordinate = usize::try_from(*indices.get(*coordinate)?).ok()?;
-                at(input, &source)
+                with_coordinates(&value.ty, index, |source| {
+                    let coordinate = source.get_mut(*axis)?;
+                    *coordinate = usize::try_from(*indices.get(*coordinate)?).ok()?;
+                    at(input, source)
+                })
             }
             Pointwise::Convert(input, target) => {
                 convert_scalar(self.fixed_scalar_at(input, index)?, *target, self.dtype)
@@ -774,9 +776,8 @@ impl Emitter<'_> {
     }
 
     pub(super) fn fold_binary(&mut self, op: &str, a: &Value, b: &Value) -> Option<Value> {
-        let (Some(aa), Some(bb)) = (self.fixed_operand(a), self.fixed_operand(b)) else {
-            return None;
-        };
+        let aa = self.fixed_operand(a)?;
+        let bb = self.fixed_operand(b)?;
         let n = aa.len().max(bb.len());
         if (aa.len() != 1 && aa.len() != n) || (bb.len() != 1 && bb.len() != n) {
             return None;
@@ -971,15 +972,37 @@ fn convert_scalar(value: Scalar, target: ElemKind, dtype: Dtype) -> Option<Scala
 
 /// Row-major coordinates of a flat index in a static shape.
 fn coordinates_of(ty: &MlirTy, index: usize) -> Option<Vec<usize>> {
+    let mut coordinates = vec![0; shape(ty).len()];
+    fill_coordinates(ty, index, &mut coordinates)?;
+    Some(coordinates)
+}
+
+/// Fixed views read one cell at a time. Avoid a heap allocation per cell for short shapes.
+#[inline]
+fn with_coordinates<T>(
+    ty: &MlirTy,
+    index: usize,
+    f: impl FnOnce(&mut [usize]) -> Option<T>,
+) -> Option<T> {
     let dims = shape(ty);
-    let mut coordinates = vec![0usize; dims.len()];
+    let mut small = [0; 4];
+    if let Some(coordinates) = small.get_mut(..dims.len()) {
+        fill_coordinates(ty, index, coordinates)?;
+        f(coordinates)
+    } else {
+        f(&mut coordinates_of(ty, index)?)
+    }
+}
+
+fn fill_coordinates(ty: &MlirTy, index: usize, coordinates: &mut [usize]) -> Option<()> {
+    let dims = shape(ty);
     let mut remaining = index;
     for (coordinate, size) in coordinates.iter_mut().zip(dims).rev() {
         let size = usize::try_from((*size)?).ok()?;
         *coordinate = remaining.checked_rem(size)?;
         remaining = remaining.checked_div(size)?;
     }
-    Some(coordinates)
+    Some(())
 }
 
 /// The flat row-major index of in-bounds coordinates in a static shape.
@@ -1405,6 +1428,9 @@ mod tests {
             let view = e.transpose(&real, &[1, 0]);
             let scalar = e.fold_extract(&view, &[2, 0], MlirTy::Scalar).unwrap();
             assert_eq!(e.constant_real(&scalar), Some(expected));
+            let wide = e.broadcast_in_dim(&source, &[2], MlirTy::Ranked(vec![Some(2); 5]));
+            assert_eq!(e.fixed_scalar_at(&wide, 4), Some(Scalar::Int(2)));
+            assert_eq!(e.fixed_scalar_at(&wide, 3), Some(Scalar::Int(16777217)));
             let huge = e.broadcast_in_dim(
                 &real,
                 &[0, 1],
