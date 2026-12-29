@@ -407,6 +407,9 @@ impl LoadedModule {
         let source = derivatives.is_empty().then_some(typed);
         let differentiate = |mut score: Module| {
             let lowering = options.lowering_options();
+            if !derivatives.is_empty() {
+                score = options.prepare_source_ad(score, rules);
+            }
             for (mode, names) in derivatives {
                 let wrt: Vec<_> = names.iter().map(String::as_str).collect();
                 let transform = match mode {

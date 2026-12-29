@@ -143,6 +143,26 @@ pub fn optimise_fixed_counts(module: &Module) -> Option<Module> {
     lowered_query(module, None, &rules, true)
 }
 
+/// Compact only the shared negative-binomial coefficient before CPU source
+/// differentiation. Other counts and link scores retain their own pullbacks.
+pub fn optimise_count_tails(module: &Module, rules: &RulePolicy) -> Option<Module> {
+    const TAILS: &str = "fixed-counts.negative-binomial";
+    if (module.symbol("NegativeBinomial").is_none() && module.symbol("NegativeBinomial2").is_none())
+        || rules.disables_stage(Stage::Lowered)
+        || rules.disables_rule(TAILS)
+        || !lowered::has_counts(module)
+    {
+        return None;
+    }
+    let other_counts: Vec<_> = available_rules()
+        .iter()
+        .filter(|rule| rule.ruleset == "fixed-counts" && rule.name != TAILS)
+        .map(|rule| rule.name)
+        .collect();
+    let rules = RulePolicy::new(&other_counts, &["links"]).expect("known lowered count rules");
+    lowered_query(module, None, &rules, true)
+}
+
 /// The lowered stage without its trigger, for measuring the run itself.
 #[doc(hidden)]
 pub fn optimise_lowered_forced(

@@ -1969,6 +1969,7 @@ fn stablehlo_cmd(
     load_fixed_data(&mut lowered, &resolver, input, &source, &module, opts.dtype)?;
     #[cfg(feature = "autodiff")]
     if source_ad {
+        lowered = opts.prepare_source_ad(lowered, rules);
         lowered = differentiate(&lowered, ad.0, ad.1, &lowering)?;
         flatppl_determinizer::prepare_serialization(&mut lowered, None);
     }
