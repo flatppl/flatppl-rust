@@ -56,12 +56,13 @@ pub(crate) fn canonicalize(m: &mut Module, roots: Option<&[Symbol]>) {
         if changed {
             let _ = flatppl_infer::infer(m);
         }
-        changed |= crate::density::broadcast::specialize_callable_sequences(m);
-        changed |= flatten::flatten_structural(m);
-        if !changed {
+        let specialized = crate::density::broadcast::specialize_callable_sequences(m);
+        let flattened = flatten::flatten_structural(m);
+        if specialized || flattened {
+            let _ = flatppl_infer::infer(m);
+        } else if !changed {
             break;
         }
-        let _ = flatppl_infer::infer(m);
     }
     if let Some(roots) = roots {
         retain_reachable(m, roots);
