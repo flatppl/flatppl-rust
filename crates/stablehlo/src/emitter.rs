@@ -2074,6 +2074,13 @@ impl<'m> Emitter<'m> {
         {
             return value;
         }
+        if operand.elem == ElemKind::Int
+            && operand_dims.len() == 1
+            && let Some(value) =
+                self.fold_gather_cells(operand, &idx0, idx.ty.clone(), self.axes_of(operand))
+        {
+            return value;
+        }
 
         let idx2d = self.reshape(&idx0, MlirTy::Ranked(vec![n, Some(1)]));
         let mut result_dims = operand_dims.to_vec();

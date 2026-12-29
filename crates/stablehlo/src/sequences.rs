@@ -1427,10 +1427,14 @@ impl Emitter<'_> {
         {
             return None;
         }
+        self.fold_add_scan(init, xs)
+    }
+
+    pub(crate) fn fold_add_scan(&mut self, init: &Value, xs: &Value) -> Option<Value> {
         let (last, prefix) = shape(&xs.ty).split_last()?;
-        if prefix != shape(&init.ty)
-            || self.batch_rank(xs) != prefix.len()
-            || self.batch_rank(init) != prefix.len()
+        let scalar = init.ty == MlirTy::Scalar;
+        if self.batch_rank(xs) != prefix.len()
+            || (!scalar && (prefix != shape(&init.ty) || self.batch_rank(init) != prefix.len()))
         {
             return None;
         }
@@ -1441,7 +1445,9 @@ impl Emitter<'_> {
         }
         let mut values = Vec::with_capacity(cells);
         for lane in 0..cells / width {
-            let Scalar::Int(mut carry) = self.fixed_scalar_at(init, lane)? else {
+            let Scalar::Int(mut carry) =
+                self.fixed_scalar_at(init, if scalar { 0 } else { lane })?
+            else {
                 return None;
             };
             for index in lane * width..(lane + 1) * width {
