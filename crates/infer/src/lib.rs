@@ -660,7 +660,7 @@ pub fn infer_expression(
     let bundle = ModuleBundle::new();
     let session = InferSession::new(&bundle);
     let (types, _, diagnostics) =
-        trace::Inferencer::new(module, Level::Shape, &session).run_expression(root, inputs);
+        trace::Inferencer::for_expression(module, &session).run_expression(root, inputs);
     (types, diagnostics)
 }
 
@@ -687,7 +687,7 @@ pub fn annotate_rebuilt(m: &mut Module, root: NodeId) {
 pub fn fixed_int_value(module: &mut Module, root: NodeId) -> Option<i64> {
     let bundle = ModuleBundle::new();
     let session = InferSession::new(&bundle);
-    trace::Inferencer::new(module, Level::Shape, &session).run_fixed_int(root)
+    trace::Inferencer::for_expression(module, &session).run_fixed_int(root)
 }
 
 /// Infer one expression's type and support without replacing module annotations.
@@ -700,7 +700,7 @@ pub fn infer_expression_support(
     let bundle = ModuleBundle::new();
     let session = InferSession::new(&bundle);
     let (mut types, support, diagnostics) =
-        trace::Inferencer::new(module, Level::Shape, &session).run_expression(root, &[]);
+        trace::Inferencer::for_expression(module, &session).run_expression(root, &[]);
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return None;
     }

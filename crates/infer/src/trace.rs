@@ -22,6 +22,71 @@ use crate::{Diagnostic, Level};
 
 type AutoInputScope = HashMap<NodeId, Box<[(Symbol, Ref)]>>;
 
+/// Whole-module traces usually reach most of the arena. Body substitutions
+/// and modules with many detached nodes keep storage proportional to visits.
+enum Annotations<T> {
+    Indexed(Vec<Option<T>>),
+    Sparse(HashMap<NodeId, T>),
+}
+
+impl<T> Default for Annotations<T> {
+    fn default() -> Self {
+        Self::Sparse(HashMap::new())
+    }
+}
+
+impl<T> Annotations<T> {
+    fn for_module(nodes: usize, reachable: usize) -> Self {
+        // Bound the dense table to at most twice the reachable node count.
+        if reachable < nodes.div_ceil(2) {
+            return Self::Sparse(HashMap::with_capacity(reachable));
+        }
+        Self::Indexed((0..nodes).map(|_| None).collect())
+    }
+
+    fn get(&self, id: &NodeId) -> Option<&T> {
+        match self {
+            Self::Indexed(slots) => slots.get(id.index())?.as_ref(),
+            Self::Sparse(map) => map.get(id),
+        }
+    }
+
+    fn contains_key(&self, id: &NodeId) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn insert(&mut self, id: NodeId, value: T) {
+        match self {
+            Self::Indexed(slots) => slots[id.index()] = Some(value),
+            Self::Sparse(map) => {
+                map.insert(id, value);
+            }
+        }
+    }
+
+    // A reference cycle can mark a node as failed during its own trace.
+    fn insert_if_absent(&mut self, id: NodeId, value: T) {
+        match self {
+            Self::Indexed(slots) => slots[id.index()].get_or_insert(value),
+            Self::Sparse(map) => map.entry(id).or_insert(value),
+        };
+    }
+
+    fn into_entries(self) -> impl Iterator<Item = (NodeId, T)> {
+        let (slots, map) = match self {
+            Self::Indexed(slots) => (slots, HashMap::new()),
+            Self::Sparse(map) => (Vec::new(), map),
+        };
+        // Highest occupied id first lets the destination side table grow once.
+        slots
+            .into_iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(i, value)| Some((NodeId::from_usize(i), value?)))
+            .chain(map)
+    }
+}
+
 enum Work {
     Binding(BindingId),
     Enter(NodeId),
@@ -35,8 +100,8 @@ enum Work {
 /// Mutable annotations belong to one substitution context, not to the graph.
 struct Scope {
     diags: Vec<Diagnostic>,
-    inferred: HashMap<NodeId, (Type, Phase)>,
-    vsets: HashMap<NodeId, ValueSet>,
+    inferred: Annotations<(Type, Phase)>,
+    vsets: Annotations<ValueSet>,
     seeds: HashMap<NodeId, (Type, Phase, ValueSet)>,
     in_progress: Vec<BindingId>,
     active_bindings: HashSet<BindingId>,
@@ -213,8 +278,8 @@ pub(crate) struct Inferencer<'m, 's> {
     /// Inferred types/phases/value-sets, local until the final level-aware
     /// flush (a `Level::Phase` run computes types internally but never
     /// annotates them).
-    inferred: HashMap<NodeId, (Type, Phase)>,
-    vsets: HashMap<NodeId, ValueSet>,
+    inferred: Annotations<(Type, Phase)>,
+    vsets: Annotations<ValueSet>,
     /// Pre-seeded annotations for substituted input nodes: (type, phase,
     /// valueset). Applied when entering a node before any other logic,
     /// making the substituted input authoritative for everything downstream.
@@ -295,12 +360,22 @@ impl<'m, 's> Inferencer<'m, 's> {
     pub(crate) fn new(module: &'m mut Module, level: Level, session: &'s InferSession<'s>) -> Self {
         let (kernel_tag_nodes, reachable) = collect_kernel_tag_nodes(module);
         let mut inf = Self::with_kernel_tags(module, level, session, Rc::new(kernel_tag_nodes));
-        // A root walk can reach every binding. Substituted body walks stay sparse.
-        inf.inferred.reserve(reachable);
-        if level >= Level::Valueset {
-            inf.vsets.reserve(reachable);
-        }
+        inf.reserve_annotations(reachable);
         inf
+    }
+
+    /// Expression traces may visit only a small fraction of a module.
+    pub(crate) fn for_expression(module: &'m mut Module, session: &'s InferSession<'s>) -> Self {
+        let (tags, _) = collect_kernel_tag_nodes(module);
+        Self::with_kernel_tags(module, Level::Shape, session, Rc::new(tags))
+    }
+
+    fn reserve_annotations(&mut self, reachable: usize) {
+        let nodes = self.module.node_count();
+        self.inferred = Annotations::for_module(nodes, reachable);
+        if self.level >= Level::Valueset {
+            self.vsets = Annotations::for_module(nodes, reachable);
+        }
     }
 
     fn with_kernel_tags(
@@ -316,8 +391,8 @@ impl<'m, 's> Inferencer<'m, 's> {
             session,
             body_memos: HashMap::new(),
             diags: Vec::new(),
-            inferred: HashMap::new(),
-            vsets: HashMap::new(),
+            inferred: Annotations::default(),
+            vsets: Annotations::default(),
             seeds: HashMap::new(),
             in_progress: Vec::new(),
             active_bindings: HashSet::new(),
@@ -419,7 +494,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         let support = self.lookup_valueset(root);
         let types = self
             .inferred
-            .into_iter()
+            .into_entries()
             .map(|(id, (ty, _))| (id, ty))
             .collect();
         (types, support, self.diags)
@@ -583,7 +658,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         }
         // Move completed annotations into the module as natural value sets
         // are derived, without cloning either table.
-        for (id, (ty, phase)) in std::mem::take(&mut self.inferred) {
+        for (id, (ty, phase)) in std::mem::take(&mut self.inferred).into_entries() {
             if self.level >= Level::Valueset {
                 // Total discipline (spec §11): a value-typed node's set is at
                 // least the type's natural extent — fall back where no producer
@@ -603,7 +678,7 @@ impl<'m, 's> Inferencer<'m, 's> {
             }
         }
         if self.level >= Level::Valueset {
-            for (id, set) in std::mem::take(&mut self.vsets) {
+            for (id, set) in std::mem::take(&mut self.vsets).into_entries() {
                 self.module.set_valueset(id, set);
             }
         }
@@ -1030,9 +1105,7 @@ impl<'m, 's> Inferencer<'m, 's> {
                     Ok(Resolution::Infer(dependency)) => self.start_module(id, *dependency, work),
                 }
             }
-            _ => {
-                self.infer_node_inner(id);
-            }
+            node => self.infer_node_inner(id, node),
         }
     }
 
@@ -1049,10 +1122,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         let (tags, reachable) = collect_kernel_tag_nodes(self.module);
         let kernel_tag_nodes = std::mem::replace(&mut self.kernel_tag_nodes, Rc::new(tags));
         let auto_inputs = std::mem::replace(&mut self.auto_inputs, vec![HashMap::new()]);
-        self.inferred.reserve(reachable);
-        if self.level >= Level::Valueset {
-            self.vsets.reserve(reachable);
-        }
+        self.reserve_annotations(reachable);
         self.seed_inputs(&seeds);
         self.initialize_module();
         work.push(Work::ResumeModule(Box::new(ModuleFrame {
@@ -1095,17 +1165,14 @@ impl<'m, 's> Inferencer<'m, 's> {
         self.inferred.insert(node, result);
     }
 
-    fn infer_node_inner(&mut self, id: NodeId) -> (Type, Phase) {
-        // Clone the node to release the module borrow while annotating; nodes
-        // are small (boxed slices of ids).
-        let node = self.module.node(id).clone();
+    fn infer_node_inner(&mut self, id: NodeId, node: Node) {
         let (ty, phase) = match &node {
             Node::Lit(s) => {
                 self.set_vset(id, ops::literal_valueset(s));
                 (ops::literal_type(s), Phase::Fixed)
             }
             Node::Const(sym) => {
-                let name = self.module.resolve(*sym).to_string();
+                let name = self.module.resolve(*sym);
                 // A bare atom is the `base` namespace: the parser emits one for
                 // every unqualified name it did not find among the module's
                 // bindings (`syntax::parser::resolve_bare_name`). If it is not a
@@ -1120,8 +1187,8 @@ impl<'m, 's> Inferencer<'m, 's> {
                 // determiniser emits one BARE as a tag and re-runs inference over
                 // its own output — see `collect_kernel_tag_nodes`.
                 let is_tag = self.kernel_tag_nodes.contains(&id)
-                    && crate::builtins::is_kernel_tag_name(&name);
-                if !is_tag && !crate::builtins::is_base_name(&name) {
+                    && crate::builtins::is_kernel_tag_name(name);
+                if !is_tag && !crate::builtins::is_base_name(name) {
                     self.diags.push(Diagnostic::error_at(
                         id,
                         format!(
@@ -1140,7 +1207,7 @@ impl<'m, 's> Inferencer<'m, 's> {
                 RefNs::SelfMod => match self.module.binding_by_name(r.name) {
                     Some(b) => {
                         let rhs = self.module.binding(b).rhs;
-                        let result = self.inferred[&rhs].clone();
+                        let result = self.node_annotation(rhs);
                         let set = self.lookup_valueset(rhs);
                         self.set_vset(id, set);
                         result
@@ -1168,13 +1235,7 @@ impl<'m, 's> Inferencer<'m, 's> {
             }
             Node::Call(_) => unreachable!("calls use scheduler frames"),
         };
-        // A cycle marker may have landed on this node while the walk was in
-        // flight (see enter_binding); it is authoritative — don't clobber it.
-        if let Some(result) = self.inferred.get(&id) {
-            return result.clone();
-        }
-        self.inferred.insert(id, (ty.clone(), phase));
-        (ty, phase)
+        self.inferred.insert_if_absent(id, (ty, phase));
     }
 
     fn start_call(&mut self, id: NodeId, call: Call, work: &mut Vec<Work>) {
@@ -1550,7 +1611,7 @@ impl<'m, 's> Inferencer<'m, 's> {
                 } else {
                     ty
                 };
-                self.inferred.entry(call.id).or_insert((ty, phase));
+                self.inferred.insert_if_absent(call.id, (ty, phase));
             }
             RuleStep::InferBody {
                 body,
