@@ -219,7 +219,8 @@ impl Emitter<'_> {
             for i in 0..pairs {
                 let n = integer(&self.fixed_scalar_at(trials, row * width + i % width)?)?;
                 let k = integer(&data[i % data.len()])?;
-                if n < 0 || n as u64 > self.exact_count_limit() {
+                // The pooled counts must also fit the target precision.
+                if n < 0 || n as u64 > self.exact_count_limit() / count as u64 {
                     return None;
                 }
                 if k > n {

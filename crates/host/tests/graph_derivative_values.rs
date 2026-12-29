@@ -207,6 +207,18 @@ fn off_support_categories_have_zero_derivatives() {
 }
 
 #[test]
+fn binomial_callback_masks_only_the_impossible_observation() {
+    // At p = 1/2, successes and failures contribute +2 and -2.
+    // Excluding k = 2 for n = 1 leaves seven successes and thirteen failures.
+    let score = "x = 0.5\nscore(n,p) = logdensityof(iid(Binomial(n,p),3),[0,2,1])\n\
+                 s = sum(score.([1,2,4],x))\n";
+    let reverse = format!("{score}outputs = gradient(s,x).x");
+    let forward = format!("{score}outputs = jvp(s,tangent((x=1.0)),x)");
+    close(&folded(&reverse), &[-12.0], score);
+    close(&folded(&forward), &[-12.0], score);
+}
+
+#[test]
 fn binomial_scores_differentiate_only_supported_counts() {
     for (law, y, want) in [
         ("iid(Binomial(2, x), 4)", "[-1.0, 0.5, 3.0, 0.0]", -4.0),

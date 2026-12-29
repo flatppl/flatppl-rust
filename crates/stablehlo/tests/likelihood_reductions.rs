@@ -252,6 +252,16 @@ fn binomial_reduction_preserves_live_inputs_and_impossible_groups() {
 }
 
 #[test]
+fn pooled_trials_must_fit_the_target_precision() {
+    let source = "p=elementof(unitinterval)\ninputs=p\n\
+                  score(n,p)=logdensityof(iid(Binomial(n,p),3),[5000000,5000001,4999999])\n\
+                  outputs=score.([10000000,10000002],p)";
+    let reduction = "applies stablehlo.add across dimensions = [1]";
+    assert!(emit(source, Dtype::F32).contains(reduction));
+    assert!(!emit(source, Dtype::F64).contains(reduction));
+}
+
+#[test]
 fn binomial_cells_share_singleton_probability_logs() {
     let ir = emit(
         "p=elementof(unitinterval)\nn=[2,4,5]\ninputs=p\n\

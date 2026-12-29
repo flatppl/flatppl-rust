@@ -1238,8 +1238,12 @@ impl Scope<'_> {
                 .iter()
                 .map(|&(_, node)| self.operand(node))
                 .collect::<Option<_>>()?;
+            let shared = operand_shape(&operands).is_none_or(|(_, width)| width == 1);
             operands.push(self.operand(observation)?);
             let (layout, width) = operand_shape(&operands)?;
+            // Keep iid scores together for sufficient-statistic reductions.
+            // The derivative still needs the individual support checks.
+            self.retain_primal |= shared && width > 1;
             let cells = (0..width)
                 .map(|index| {
                     let observation = operands.last()?.item(index)?;
