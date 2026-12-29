@@ -1900,13 +1900,11 @@ fn density_args(
         tag if !batched => batched_regression::rule(tag)?,
         _ => return None,
     };
-    // The tag's own rule reads its support; a rewritten or regression rule does not.
-    let own = (
-        rule,
-        (!matches!(tag, CatalogueId::Member(MemberId::Regression(_)))).then_some(tag),
-    );
     let with_law = |(found, args): (&'static str, Vec<NodeId>)| {
-        let law = if found == own.0 { own.1 } else { None };
+        // ContinuedPoisson keeps its real support in log-rate coordinates.
+        let law = ((found == rule || found == "ContinuedPoisson log-rate log density")
+            && !matches!(tag, CatalogueId::Member(MemberId::Regression(_))))
+        .then_some(tag);
         (found, args, law)
     };
     if let Some(operands) = mapped {
@@ -2037,6 +2035,7 @@ fn linked_density_args(
         "Bernoulli log density" => ("Bernoulli logit log density", BuiltinId::Invlogit),
         "Binomial log density" => ("Binomial logit log density", BuiltinId::Invlogit),
         "Poisson log density" => ("Poisson log-rate log density", BuiltinId::Exp),
+        "ContinuedPoisson log density" => ("ContinuedPoisson log-rate log density", BuiltinId::Exp),
         "Categorical log density" => ("Categorical logit log density", BuiltinId::Softmax),
         "Categorical0 log density" => ("Categorical0 logit log density", BuiltinId::Softmax),
         "iid Categorical log density" => ("iid Categorical logit log density", BuiltinId::Softmax),
@@ -2054,9 +2053,18 @@ fn linked_density_args(
     };
     // A selected probability or rate remains an independent variable.
     let (&parameter, rest) = args.split_last()?;
-    let Key::Node(parameter) = query.key(module, parameter).ok()? else {
-        return None;
+    let resolve = |node| match query.key(module, node).ok()? {
+        Key::Node(id) => Some(id),
+        _ => None,
     };
+    let mut parameter = resolve(parameter)?;
+    // iid wraps a shared scalar parameter in a one-cell vector.
+    if link != BuiltinId::Softmax
+        && let Some((BuiltinId::Vector, &[cell], false)) = pointwise_call(module, parameter)
+        && matches!(tensor::real_axes(module, cell), Some([]))
+    {
+        parameter = resolve(cell)?;
+    }
     let (op, &[eta], mapped) = pointwise_call(module, parameter)? else {
         return None;
     };

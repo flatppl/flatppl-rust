@@ -170,15 +170,15 @@ impl Template {
         let Some(&variate) = step.args.last() else {
             return Ok(None);
         };
-        let same_shape = tensor::real_axes(&emitter.module, variate)
-            .zip(tensor::real_axes(&emitter.module, step.node))
-            .is_some_and(|(x, out)| x == out);
-        if !same_shape {
+        let Some(axes) = tensor::numeric_axes(&emitter.module, variate) else {
+            return Ok(None);
+        };
+        // A shared observation can have fewer cells than its pointwise score.
+        let elementwise = step.pointwise(&emitter.module);
+        if !elementwise && tensor::real_axes(&emitter.module, step.node) != Some(axes) {
             return Ok(None);
         }
-        let elementwise =
-            tensor::real_axes(&emitter.module, variate).is_some_and(|s| !s.is_empty());
-        let call = if elementwise {
+        let call = if elementwise || !axes.is_empty() {
             tensor::broadcast
         } else {
             graph::call
@@ -221,7 +221,7 @@ impl Template {
             targets: step.targets.clone(),
             broadcast: step.broadcast,
         };
-        // Every slot's contribution has the variate's cells here (same shape as the result).
+        // Mask before reducing shared parameters back to their original shape.
         let contribution = self.instantiate_plain(emitter, &guarded, slot, bar)?;
         let m = &mut emitter.module;
         let zero = real(m, 0.0);

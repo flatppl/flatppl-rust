@@ -456,29 +456,33 @@
   (Ternary "ifelse" (CountAtLeast 0)
     (Binary "mul" (Bar) (Binary "sub" (CountRatio (Arg 1) (Arg 0)) (Real 1.0)))
     (Real 0.0)) :ruleset pullbacks)
-(rewrite (Pullback "Bernoulli log density" 2 0)
-  (Binary "mul" (Bar) (Binary "sub"
-    (CountRatio (Unary "real" (Arg 1)) (Arg 0))
-    (CountRatio (Binary "sub" (Real 1.0) (Unary "real" (Arg 1)))
-      (Binary "sub" (Real 1.0) (Arg 0))))) :ruleset pullbacks)
-; Match the primal's logit path before the probability rounds to an endpoint.
-; Evaluate the small tail directly for both observations.
-(rewrite (Pullback "Bernoulli logit log density" 2 0)
+(constructor BernoulliScore (Expr Expr) Expr :unextractable)
+(rewrite (BernoulliScore success failure)
   (Binary "mul" (Bar)
     (Ternary "ifelse" (Unary "iszero" (Binary "sub" (Unary "real" (Arg 1)) (Real 1.0)))
-      (Unary "invlogit" (Unary "neg" (Arg 0)))
-      (Ternary "ifelse" (Unary "iszero" (Unary "real" (Arg 1)))
-        (Unary "neg" (Unary "invlogit" (Arg 0))) (Real 0.0)))) :ruleset pullbacks)
+      success (Ternary "ifelse" (Unary "iszero" (Unary "real" (Arg 1)))
+        (Unary "neg" failure) (Real 0.0)))) :ruleset pullbacks)
+(rewrite (Pullback "Bernoulli log density" 2 0)
+  (BernoulliScore (Binary "divide" (Real 1.0) (Arg 0))
+    (Binary "divide" (Real 1.0) (Binary "sub" (Real 1.0) (Arg 0)))) :ruleset pullbacks)
+; Evaluate the small tail directly for both observations.
+(rewrite (Pullback "Bernoulli logit log density" 2 0)
+  (BernoulliScore (Unary "invlogit" (Unary "neg" (Arg 0))) (Unary "invlogit" (Arg 0)))
+  :ruleset pullbacks)
+(constructor BinomialScore (Expr Expr) Expr :unextractable)
+(rewrite (BinomialScore successes failures)
+  (Ternary "ifelse" (Binary "land" (CountAtLeast 0) (Binary "le" (Arg 2) (Arg 0)))
+    (Binary "mul" (Bar) (Binary "sub" successes failures)) (Real 0.0)) :ruleset pullbacks)
 ; Count both tails directly. k - n*p loses the upper tail when k = n.
 (rewrite (Pullback "Binomial logit log density" 3 1)
-  (Binary "mul" (Bar) (Binary "sub"
+  (BinomialScore
     (Binary "mul" (Arg 2) (Unary "invlogit" (Unary "neg" (Arg 1))))
-    (Binary "mul" (Binary "sub" (Arg 0) (Arg 2)) (Unary "invlogit" (Arg 1)))))
+    (Binary "mul" (Binary "sub" (Arg 0) (Arg 2)) (Unary "invlogit" (Arg 1))))
   :ruleset pullbacks)
 
 (rewrite (Pullback "Binomial log density" 3 1)
-  (Binary "mul" (Bar) (Binary "sub" (CountRatio (Arg 2) (Arg 1))
-    (CountRatio (Binary "sub" (Arg 0) (Arg 2)) (Binary "sub" (Real 1.0) (Arg 1)))))
+  (BinomialScore (CountRatio (Arg 2) (Arg 1))
+    (CountRatio (Binary "sub" (Arg 0) (Arg 2)) (Binary "sub" (Real 1.0) (Arg 1))))
   :ruleset pullbacks)
 (rewrite (Pullback "NegativeBinomial log density" 3 0)
   (Binary "mul" (Bar) (Binary "sub"
@@ -569,6 +573,12 @@
 (rewrite (Pullback "ContinuedPoisson log density" 2 0)
   (Binary "mul" (Bar) (Binary "sub" (CountRatio (Arg 1) (Arg 0)) (Real 1.0)))
   :ruleset pullbacks)
+(rewrite (Pullback "ContinuedPoisson log-rate log density" 2 0)
+  (Binary "mul" (Bar) (Binary "sub" (Arg 1) (Unary "exp" (Arg 0)))) :ruleset pullbacks)
+(rewrite (Pullback "ContinuedPoisson log-rate log density" 2 1)
+  (Ternary "ifelse" (Unary "isfinite" (Arg 0))
+    (Binary "mul" (Bar) (Binary "sub" (Arg 0)
+      (SpecialUnary "digamma" (Binary "add" (Arg 1) (Real 1.0))))) (Real 0.0)) :ruleset pullbacks)
 ; At x = rate = 0, the primal uses the -rate boundary branch.
 (rewrite (Pullback "ContinuedPoisson log density" 2 1)
   (Ternary "ifelse" (Unary "iszero" (Arg 0)) (Real 0.0)

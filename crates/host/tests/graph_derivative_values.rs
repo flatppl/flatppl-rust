@@ -207,6 +207,50 @@ fn off_support_categories_have_zero_derivatives() {
 }
 
 #[test]
+fn binomial_scores_differentiate_only_supported_counts() {
+    for (law, y, want) in [
+        ("iid(Binomial(2, x), 4)", "[-1.0, 0.5, 3.0, 0.0]", -4.0),
+        ("Binomial(2, invlogit(x))", "3", 0.0),
+        ("iid(Binomial(2, invlogit(x)), 2)", "[-1.0, 0.5]", 0.0),
+        ("iid(Bernoulli(x), 2)", "[2, 1]", 2.0),
+        ("Bernoulli(x)", "0.25", 0.0),
+        ("Bernoulli(x)", "false", -2.0),
+    ] {
+        let score = format!("x = 0.5\nscore = logdensityof({law}, {y})\n");
+        let reverse = format!("{score}outputs = gradient(score, x).x\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = 1.0)), x)\n");
+        close(&folded(&reverse), &[want], &score);
+        close(&folded(&forward), &[want], &score);
+    }
+}
+
+#[test]
+fn continued_poisson_differentiates_nonnegative_real_counts() {
+    // At log rate -1000 the rate rounds to zero but the log-rate slope is still y.
+    for (score, want) in [
+        ("logdensityof(hep.ContinuedPoisson(-x), -1)", 0.0),
+        ("logdensityof(hep.ContinuedPoisson(exp(x)), 0.5)", 0.5),
+        (
+            "logdensityof(iid(hep.ContinuedPoisson(exp(x)), 3), [-1.0, 0.5, 1.5])",
+            2.0,
+        ),
+        ("logdensityof(hep.ContinuedPoisson(exp(-1000.0)), x)", 0.0),
+        (
+            "sum(builtin_logdensityof.(ContinuedPoisson, record.(rate = exp.([x, x])), [-1.0]))",
+            0.0,
+        ),
+    ] {
+        let score = format!(
+            "hep = standard_module(\"particle-physics\", \"0.1\")\nx = -1000.0\nscore = {score}\n"
+        );
+        let reverse = format!("{score}outputs = gradient(score, x).x\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = 1.0)), x)\n");
+        close(&folded(&reverse), &[want], &score);
+        close(&folded(&forward), &[want], &score);
+    }
+}
+
+#[test]
 fn off_support_poisson_counts_have_zero_derivatives() {
     for y in ["-1", "0.5"] {
         let score = format!("x = 1000.0\nscore = logdensityof(Poisson(exp(x)), {y})\n");
