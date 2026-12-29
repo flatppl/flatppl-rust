@@ -3551,13 +3551,11 @@ impl<'m> Emitter<'m> {
 
     /// Leading axes of `a` are batch dimensions of the native factorization.
     pub(super) fn native_cholesky(&mut self, a: &Value) -> Value {
-        let ssa = self.fresh();
         let ty_text = a.ty.render(self.dtype, a.elem);
-        self.push(&format!(
-            "{ssa} = stablehlo.cholesky {}, lower = true : {ty_text}",
-            a.ssa
-        ));
-        self.remember_axes(&ssa, self.axes_of(a));
+        let ssa = self.pure_like(
+            format!("stablehlo.cholesky {}, lower = true : {ty_text}", a.ssa),
+            a,
+        );
         let result = Value {
             ssa,
             ty: a.ty.clone(),
@@ -3998,16 +3996,14 @@ impl<'m> Emitter<'m> {
         } else {
             ("true", "NO_TRANSPOSE")
         };
-        let ssa = self.fresh();
         let l_ty = l.ty.render(self.dtype, l.elem);
         let b_ty = b.ty.render(self.dtype, b.elem);
         let result_ty = b.ty.clone();
         let result_ty_text = result_ty.render(self.dtype, ElemKind::Real);
-        self.push(&format!(
-            "{ssa} = \"stablehlo.triangular_solve\"({}, {}) <{{left_side = {left_side}, lower = {lower}, unit_diagonal = false, transpose_a = #stablehlo<transpose {transpose}>}}> : ({l_ty}, {b_ty}) -> {result_ty_text}",
+        let ssa = self.pure_like(format!(
+            "\"stablehlo.triangular_solve\"({}, {}) <{{left_side = {left_side}, lower = {lower}, unit_diagonal = false, transpose_a = #stablehlo<transpose {transpose}>}}> : ({l_ty}, {b_ty}) -> {result_ty_text}",
             l.ssa, b.ssa
-        ));
-        self.remember_axes(&ssa, self.axes_of(b));
+        ), b);
         let result = Value {
             ssa,
             ty: result_ty,

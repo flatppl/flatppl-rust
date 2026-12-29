@@ -1020,6 +1020,21 @@ impl Emitter<'_> {
         value
     }
 
+    /// A Cholesky factor and its transpose have a nonzero diagonal. No
+    /// further pivot search or singularity test is needed for either.
+    fn cholesky_triangle(&self, a: &Value) -> Option<bool> {
+        match &self.pointwise.get(&a.ssa)?.op {
+            Pointwise::Cholesky(_) => Some(true),
+            Pointwise::Transpose(l, perm)
+                if perm.ends_with(&[self.batch_rank(l) as u64 + 1, self.batch_rank(l) as u64])
+                    && matches!(self.pointwise.get(&l.ssa)?.op, Pointwise::Cholesky(_)) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
     /// Partial-pivot solve for vector or matrix RHS cells, carrying a singularity
     /// predicate through the elimination. Matrix RHSs share one factorization;
     /// the language's `linsolve` caller still requires a vector.
@@ -1038,11 +1053,23 @@ impl Emitter<'_> {
         let batch = self.batch_rank(&a);
         let n = shape(&a.ty)[batch].expect("static square checked by caller");
         let vector_rhs = matches!(self.cell_ty(&b), MlirTy::Ranked(dims) if dims.len() == 1);
+        let triangle = self.cholesky_triangle(&a);
+        if vector_rhs && triangle == Some(true) {
+            return Ok(self.tri_solve_vector(&a, &b, n));
+        }
         let b = if vector_rhs {
             self.reshape_cell(&b, tensor(vec![Some(n), Some(1)]))
         } else {
             b
         };
+        if let Some(lower) = triangle {
+            let x = self.native_tri_solve(&a, &b, false, lower);
+            return Ok(if vector_rhs {
+                self.reshape_cell(&x, tensor(vec![Some(n)]))
+            } else {
+                x
+            });
+        }
         // Keep tiny solves available for scalar fusion. Explicit host batches
         // retain primitive replay until helper calls have a batching recipe.
         let (x, valid) = if (n >= 8
@@ -1312,6 +1339,9 @@ impl Emitter<'_> {
         let cols = self.axis_indices(&input, batch + 1);
         let diagonal = self.compare("EQ", &rows, &cols);
         let identity = self.convert(&diagonal, ElemKind::Real);
+        if let Some(lower) = self.cholesky_triangle(&input) {
+            return Ok(self.native_tri_solve(&input, &identity, false, lower));
+        }
         if (n >= 8
             || self.target == crate::Target::Cpu && self.restrict_enzyme_compatible && n >= 3)
             && batch == 0
