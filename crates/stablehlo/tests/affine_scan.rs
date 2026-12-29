@@ -240,6 +240,25 @@ fn long_elementary_scalar_gpu_scans_widen_and_keep_the_exact_tail() {
 }
 
 #[test]
+fn scalar_record_scans_limit_repeated_math_by_precision() {
+    let source = "input = elementof(cartpow(reals, 82))
+step(s, x) = record(latest = sin(s.latest + x), prior = cos(s.latest))
+states = scan(step, record(latest = 0.3, prior = 1.0), input)
+inputs = input
+total(s) = s.latest + s.prior
+outputs = sum(total.(states))";
+    for (target, dtype, calls) in [
+        (Target::Cpu, Dtype::F32, 1),
+        (Target::Gpu, Dtype::F32, 8 + 2),
+        (Target::Gpu, Dtype::F64, 4 + 2),
+    ] {
+        let ir = emit_with_dtype(source, target, dtype);
+        assert_eq!(ir.matches("stablehlo.sine").count(), calls, "{ir}");
+        assert_eq!(ir.matches("stablehlo.cosine").count(), calls, "{ir}");
+    }
+}
+
+#[test]
 fn compact_gpu_vector_scans_group_steps_for_history_and_terminal_state() {
     let prefix = "seed = elementof(cartpow(reals,11))\n\
                   xs = elementof(cartpow(reals,181))\n\

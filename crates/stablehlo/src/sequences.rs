@@ -1346,13 +1346,13 @@ impl Emitter<'_> {
         {
             return 1;
         }
-        let mut allow_wide = length >= 128
-            && state.fields.is_none()
+        let mut math_cost = (length >= 64
+            && !vector
             && xs.fields.is_none()
-            && matches!(state.values.as_slice(), [value] if value.ty == MlirTy::Scalar)
             && matches!(xs.values.as_slice(), [value]
                 if value.elem == ElemKind::Real
-                    && matches!(&value.ty, MlirTy::Ranked(dims) if dims.len() == 1));
+                    && matches!(&value.ty, MlirTy::Ranked(dims) if dims.len() == 1)))
+        .then_some(0);
         // Bound repeated code and skip nested loops. Already-bound operands
         // are captured once in the enclosing function.
         let mut pending = vec![body];
@@ -1375,7 +1375,9 @@ impl Emitter<'_> {
                 ) {
                     return 1;
                 }
-                allow_wide = allow_wide && self.simple_scan_call(call);
+                if let Some(cost) = math_cost {
+                    math_cost = self.scalar_scan_cost(call).map(|extra| cost + extra);
+                }
             }
             node.for_each_child(|child| pending.push(child));
             let target = self.resolve_ref_one(id);
@@ -1385,30 +1387,47 @@ impl Emitter<'_> {
         }
         if vector {
             flatppl_optimise::ordered_vector_width_with_rules(length, seen.len(), &self.rules)
-        } else if allow_wide {
-            flatppl_optimise::ordered_scan_width_with_rules(length, seen.len(), &self.rules)
+        } else if let Some(math_cost) = math_cost {
+            flatppl_optimise::ordered_scalar_width_with_rules(
+                length,
+                seen.len(),
+                math_cost,
+                &self.rules,
+            )
         } else {
             4
         }
     }
 
-    /// Widen scalar loops only for arithmetic and statically named field reads. In
-    /// particular, indexing, checked operations and opaque callbacks keep the
-    /// existing four-step plan.
-    fn simple_scan_call(&self, call: &Call) -> bool {
-        if !call.named.is_empty() || call.inputs.is_some() {
-            return false;
-        }
+    /// Only widen elementary scalar steps. Dynamic indexing, control flow and
+    /// opaque callbacks keep the four-step plan.
+    fn scalar_scan_cost(&self, call: &Call) -> Option<usize> {
         let CallHead::Builtin(head) = call.head else {
-            return false;
+            return None;
         };
+        if call.inputs.is_some() {
+            return None;
+        }
+        if !call.named.is_empty() {
+            return (self.m.resolve(head) == "record").then_some(0);
+        }
         match (self.m.resolve(head), call.args.as_ref()) {
-            ("add" | "sub" | "mul", [_, _]) | ("neg" | "sqrt", [_]) => true,
-            ("pow", [_, exponent]) => matches!(self.m.node(*exponent), Node::Lit(Scalar::Int(2))),
-            ("get" | "get_field", [_, key]) => {
-                matches!(self.m.node(*key), Node::Lit(Scalar::Str(_)))
+            ("add" | "sub" | "mul" | "divide", [_, _]) | ("neg" | "sqrt", [_]) => Some(0),
+            ("sin" | "cos" | "tanh" | "exp" | "log" | "log1p" | "invlogit" | "logit", [_]) => {
+                Some(match self.dtype {
+                    Dtype::F32 => 1,
+                    Dtype::F64 => 2,
+                })
             }
-            _ => false,
+            ("pow", [_, exponent]) => {
+                matches!(self.m.node(*exponent), Node::Lit(Scalar::Int(2))).then_some(0)
+            }
+            ("get" | "get0" | "get_field", [_, key]) => matches!(
+                self.m.node(*key),
+                Node::Lit(Scalar::Str(_) | Scalar::Int(_))
+            )
+            .then_some(0),
+            _ => None,
         }
     }
 

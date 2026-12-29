@@ -12,10 +12,28 @@ pub fn ordered_scan_width(length: u64, body_nodes: usize) -> u64 {
 
 /// Choose a block width using the caller's egglog rules.
 pub fn ordered_scan_width_with_rules(length: u64, body_nodes: usize, rules: &RulePolicy) -> u64 {
-    if length < 128 || !(1..=48).contains(&body_nodes) {
+    ordered_scalar_width_with_rules(length, body_nodes, 0, rules)
+}
+
+/// Count a double-precision transcendental call as two single-precision calls.
+pub fn ordered_scalar_width_with_rules(
+    length: u64,
+    body_nodes: usize,
+    math_cost: usize,
+    rules: &RulePolicy,
+) -> u64 {
+    if length < 64 || !(1..=48).contains(&body_nodes) || math_cost > body_nodes * 2 {
         return 4;
     }
-    block_width("ordered-scalar-scan", length, body_nodes, rules).unwrap_or(4)
+    let Ok(length) = i64::try_from(length) else {
+        return 4;
+    };
+    block_width(
+        "ordered-scalar-scan",
+        &[length, body_nodes as i64, math_cost as i64],
+        rules,
+    )
+    .unwrap_or(4)
 }
 
 /// Group a short vector carry only when the extra steps fit the code budget.
@@ -23,16 +41,18 @@ pub fn ordered_vector_width_with_rules(length: u64, body_nodes: usize, rules: &R
     if length < 32 || !(1..=512).contains(&body_nodes) {
         return 1;
     }
-    block_width("ordered-vector-scan", length, body_nodes, rules).unwrap_or(1)
+    let Ok(length) = i64::try_from(length) else {
+        return 1;
+    };
+    block_width("ordered-vector-scan", &[length, body_nodes as i64], rules).unwrap_or(1)
 }
 
-fn block_width(kind: &str, length: u64, body_nodes: usize, rules: &RulePolicy) -> Option<u64> {
-    let length = i64::try_from(length).ok()?;
+fn block_width(kind: &str, args: &[i64], rules: &RulePolicy) -> Option<u64> {
     let plans = integer_plan_rows(
         "ordered_scan.egg",
         RULES,
         "ordered-scan",
-        &[(kind, &[length, body_nodes as i64])],
+        &[(kind, args)],
         "ordered-block-choice",
         rules,
     )?;
@@ -87,7 +107,24 @@ pub fn plan_ordered_scan_index_with_rules(
 
 #[cfg(test)]
 mod tests {
-    use super::{RulePolicy, ordered_vector_width_with_rules, plan_ordered_scan_index};
+    use super::{
+        RulePolicy, ordered_scalar_width_with_rules, ordered_vector_width_with_rules,
+        plan_ordered_scan_index,
+    };
+
+    #[test]
+    fn scalar_blocks_limit_expensive_calls_and_respect_rule_selection() {
+        let width = |length, cost| {
+            ordered_scalar_width_with_rules(length, 18, cost, &RulePolicy::default())
+        };
+        assert_eq!(width(63, 1), 4);
+        assert_eq!(width(64, 2), 8);
+        assert_eq!(width(512, 0), 16);
+        assert_eq!(width(512, 1), 8);
+        assert_eq!(width(512, 3), 4);
+        let disabled = RulePolicy::new(&["ordered-scan.choose-width"], &[]).unwrap();
+        assert_eq!(ordered_scalar_width_with_rules(512, 18, 1, &disabled), 4);
+    }
 
     #[test]
     fn vector_blocks_budget_the_unrolled_tail_and_obey_rule_selection() {
