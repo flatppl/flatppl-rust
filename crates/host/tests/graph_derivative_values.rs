@@ -121,6 +121,22 @@ fn a_single_categorical_observation_differentiates_the_selected_log_probability(
 }
 
 #[test]
+fn logit_derivatives_do_not_divide_by_rounded_tail_probabilities() {
+    // Both observations have category two. Its probability rounds to zero
+    // in f64, but the score gradient is still counts - 2 * softmax(x).
+    for (law, y) in [
+        ("iid(Categorical0(softmax(x)), 2)", "[1, 1]"),
+        ("Multinomial(2, softmax(x))", "[0, 2, 0]"),
+    ] {
+        let score = format!("x = [0.0, -1000.0, 0.0]\nscore = logdensityof({law}, {y})\n");
+        let reverse = format!("{score}outputs = gradient(score, x).x\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = [1.0, 2.0, -1.0])), x)\n");
+        close(&folded(&reverse), &[-1.0, 2.0, -1.0], law);
+        close(&folded(&forward), &[4.0], law);
+    }
+}
+
+#[test]
 fn nested_products_give_the_derivatives_of_a_cube() {
     // y = x^3 at x = 2: y' = 12, y'' = 12, y''' = 6.
     let cube = "x = 2.0\ny = x * x * x\n";
