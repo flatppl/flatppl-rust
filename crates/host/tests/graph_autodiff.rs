@@ -174,6 +174,41 @@ fn source_gradient_keeps_query_inputs_and_appends_derivatives_in_request_order()
 }
 
 #[test]
+fn source_shape_gradients_avoid_row_digammas_only_for_compact_cpu_counts() {
+    for law in ["NegativeBinomial2.(x,r)", "NegativeBinomial.(r,x)"] {
+        let source = format!(
+            "x=elementof(cartpow(posreals,8))\nr=elementof(posreals)\ninputs=(x,r)\n\
+             outputs=logdensityof({law},[0,2,1,3,2,0,1,2]) + logdensityof(Exponential(0.5),r)"
+        );
+        let query = Context::default().parse(&source, None, None).unwrap();
+        for (target, sufficient_statistics) in [
+            (Target::Cpu, true),
+            (Target::Cpu, false),
+            (Target::Gpu, true),
+        ] {
+            let options = EmitOptions {
+                target,
+                sufficient_statistics,
+                ..Default::default()
+            };
+            let grad = query
+                .compile_source(
+                    &options,
+                    None,
+                    true,
+                    &[(DerivativeMode::Gradient, vec!["x".into(), "r".into()])],
+                )
+                .unwrap();
+            let row_digamma = grad
+                .stablehlo
+                .lines()
+                .any(|line| line.contains("chlo.digamma") && line.contains("tensor<8xf32>"));
+            assert_eq!(row_digamma, target == Target::Gpu || !sufficient_statistics);
+        }
+    }
+}
+
+#[test]
 fn singleton_density_gradients_keep_the_parameter_shape() {
     for (domain, score, shape) in [
         (

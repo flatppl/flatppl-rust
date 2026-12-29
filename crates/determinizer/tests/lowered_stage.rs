@@ -178,6 +178,22 @@ fn shared_shape_keeps_the_zero_count_law_and_tail_multiplicities() {
 }
 
 #[test]
+fn count_tails_leave_other_scores_for_their_native_derivatives() {
+    let m = lower_before_stage(
+        "x=elementof(cartpow(posreals,4))\nr=elementof(posreals)\np=elementof(unitinterval)\n\
+         inputs=(x,r,p)\noutputs=logdensityof(NegativeBinomial2.(x,r),[0,1,1,2]) + \
+         logdensityof(Binomial.([10,20,30],p),[1,2,3]) + logdensityof(Poisson(exp(r)),1)",
+    );
+    let reduced = flatppl_optimise::optimise_count_tails(&m, &RulePolicy::default()).unwrap();
+    let text = flatppl_syntax::print(&reduced);
+    assert!(text.contains("3.0 * log(r)"), "{text}");
+    assert!(text.contains("builtin_logdensityof.(Binomial"), "{text}");
+    assert!(text.contains("builtin_logdensityof(Poisson"), "{text}");
+    let disabled = RulePolicy::new(&["fixed-counts.negative-binomial"], &[]).unwrap();
+    assert!(flatppl_optimise::optimise_count_tails(&m, &disabled).is_none());
+}
+
+#[test]
 fn count_tails_keep_only_occupied_terms_on_stablehlo() {
     use flatppl_optimise::{Dtype, Target, optimise_stablehlo};
     for (counts, positive) in [("[0,0,0,0]", false), ("[1,0,1,1]", true)] {

@@ -342,6 +342,16 @@ impl Default for IntegrationOptions {
 }
 
 impl EmitOptions {
+    /// Compress the shared count coefficient before source AD would emit a
+    /// digamma per observation. The GPU keeps the native pullbacks.
+    pub fn prepare_source_ad(&self, score: Module, rules: &RulePolicy) -> Module {
+        if self.sufficient_statistics && self.target == Target::Cpu {
+            flatppl_optimise::optimise_count_tails(&score, rules).unwrap_or(score)
+        } else {
+            score
+        }
+    }
+
     pub fn lowering_options(&self) -> flatppl_determinizer::LoweringOptions<'static> {
         flatppl_determinizer::LoweringOptions {
             disable_sufficient_statistics: !self.sufficient_statistics,
