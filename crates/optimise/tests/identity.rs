@@ -79,6 +79,21 @@ fn alternating_rule_policies_only_affect_the_current_optimisation() {
 }
 
 #[test]
+fn many_identities_use_the_promoted_input() {
+    let mut source =
+        String::from("x = external(cartpow(reals, 500))\nq = identity(x)\ninputs = (x, q)\n");
+    for i in 1..=500 {
+        source.push_str(&format!("t_{i} = identity(q[{i}])\n"));
+    }
+    let mut model = flatppl_syntax::parse(&source).unwrap();
+    assert!(flatppl_infer::infer(&mut model).is_empty());
+    let result = optimise(&model, None, Profile::Portable).expect("all 500 projections simplify");
+    let text = flatppl_syntax::print(&result);
+    assert_eq!(text.matches("identity(").count(), 1);
+    assert_eq!(text.matches("q[").count(), 500);
+}
+
+#[test]
 fn a_rebuilt_value_keeps_the_span_of_the_written_value() {
     let source = "m = external(cartpow(reals, [4, 3]))\ninputs = m\n\
                   outputs = sum(sum(transpose(transpose(m))))\n";

@@ -774,66 +774,90 @@ impl ExecutionDag {
         }
         let mut best = original_cost;
         let mut result = None;
-        for mut selected in [original, cheapest] {
-            let (mut cost, mut order) = self.plan(&selected, &roots)?;
+        let same_seed = original == cheapest;
+        for mut selected in [cheapest, original] {
+            let Some((mut cost, mut order)) = self.plan(&selected, &roots) else {
+                continue;
+            };
+            let mut has_alternative = false;
             // Visit only live classes. The next pass explores alternatives in
             // classes made live by a previous change.
-            loop {
+            'search: loop {
                 let mut improved = false;
                 for class in order.clone() {
-                    let mut previous = selected[class];
-                    for next in 0..self.choices[class].len() {
-                        if next == previous {
+                    let initial = selected[class];
+                    for (next, term) in self.choices[class].iter().enumerate() {
+                        // Costs are nonnegative. Keep equality possible here
+                        // so the original seed can still win a whole-plan tie.
+                        if next == initial
+                            || self.costs[class][next] > cost
+                            || children(term).contains(&class)
+                        {
                             continue;
                         }
-                        budget = budget.checked_sub(self.choices.len())?;
-                        selected[class] = next;
+                        has_alternative = true;
+                        // Keep the last finite plan and still consider the other seed.
+                        let Some(remaining) = budget.checked_sub(self.choices.len()) else {
+                            break 'search;
+                        };
+                        budget = remaining;
+                        let previous = std::mem::replace(&mut selected[class], next);
                         if let Some((trial_cost, trial_order)) = self.plan(&selected, &roots)
                             && trial_cost < cost
                         {
-                            previous = next;
                             cost = trial_cost;
                             order = trial_order;
                             improved = true;
+                        } else {
+                            selected[class] = previous;
                         }
                     }
-                    selected[class] = previous;
                 }
                 if !improved {
                     break;
                 }
             }
-            if cost < best {
+            // Prefer the original seed on ties, but require a strict saving.
+            if cost < original_cost && cost <= best {
                 best = cost;
                 result = Some((selected, order));
             }
+            // A different DAG of equal or lower cost must differ at a live class.
+            if same_seed || !has_alternative {
+                break;
+            }
         }
         let (selected, order) = result?;
-        let mut interned: HashMap<_, _> = terms
-            .iter()
-            .enumerate()
-            .map(|(id, term)| (term.clone(), id))
-            .collect();
+        // Projection interns terms child first. Reuse an existing ID exactly
+        // when both the choice and its original operands survive.
         let mut written = vec![None; self.choices.len()];
-        for (id, &(class, _)) in self.original.iter().enumerate() {
+        let mut ids = vec![usize::MAX; self.choices.len()];
+        for (id, &(class, choice)) in self.original.iter().enumerate() {
             written[class].get_or_insert(id);
+            if selected[class] == choice
+                && children(&terms[id])
+                    .iter()
+                    .all(|&arg| ids[self.original[arg].0] == arg)
+            {
+                ids[class] = id;
+            }
         }
         let mut sources = HashMap::new();
-        let mut ids = vec![0; self.choices.len()];
         for class in order {
+            if ids[class] != usize::MAX {
+                continue;
+            }
             let term = match &self.choices[class][selected[class]] {
                 Term::Call(name, args) => {
                     Term::Call(name.clone(), args.iter().map(|&arg| ids[arg]).collect())
                 }
                 term => term.clone(),
             };
-            ids[class] = *interned.entry(term.clone()).or_insert_with(|| {
-                terms.push(term);
-                if let Some(source) = written[class] {
-                    sources.insert(terms.len() - 1, source);
-                }
-                terms.len() - 1
-            });
+            ids[class] = terms.len();
+            terms.push(term);
+            if let Some(source) = written[class] {
+                sources.insert(ids[class], source);
+            }
         }
         Some(Extraction {
             roots: roots.into_iter().map(|class| ids[class]).collect(),
@@ -1129,6 +1153,7 @@ mod tests {
             Term::Leaf(3),
             Term::Call("four".into(), vec![0, 1, 2, 3]),
             Term::Call("identity".into(), vec![4]),
+            Term::Call("outer".into(), vec![5]),
         ];
         let ty = |id| Fact {
             name: "type-id",
@@ -1137,15 +1162,19 @@ mod tests {
         let rules = RulePolicy::default();
         let extraction = optimise(
             &mut terms,
-            &[5],
+            &[5, 6],
             &[ty(4), ty(5)],
             Profile::Portable,
             Stage::Source,
             &rules,
         )
         .expect("identity removed");
-        assert_eq!(extraction.roots, [4]);
+        assert_eq!(extraction.roots[0], 4);
         assert_eq!(terms[4], Term::Call("four".into(), vec![0, 1, 2, 3]));
+        assert_eq!(
+            terms[extraction.roots[1]],
+            Term::Call("outer".into(), vec![4])
+        );
     }
 
     #[test]
@@ -1184,6 +1213,21 @@ mod tests {
     }
 
     #[test]
+    fn sharing_tied_roots_prefers_the_first_written_term() {
+        let x = Term::Leaf(0);
+        let z = Term::Call("z".into(), vec![0]);
+        let a = Term::Call("a".into(), vec![0]);
+        let mut terms = vec![x.clone(), z.clone(), a.clone()];
+        let dag = ExecutionDag {
+            choices: vec![vec![x], vec![a, z]],
+            costs: vec![vec![0], vec![1, 1]],
+            original: vec![(0, 0), (1, 1), (1, 0)],
+        };
+        let result = dag.improve(&mut terms, &[1, 2], MAX_TRIAL_VISITS).unwrap();
+        assert_eq!(result.roots, [1, 1]);
+    }
+
+    #[test]
     fn a_second_output_keeps_shared_work_live() {
         let input = Term::Leaf(0);
         let full = Term::Call("full".into(), vec![0]);
@@ -1216,17 +1260,30 @@ mod tests {
             .roots;
         assert_eq!(shared[winners[0]], early);
         assert_eq!(winners[1], 1);
+
+        // The tree chooses early, but reusing the second output costs less.
+        let reuse = Term::Call("reuse".into(), vec![1]);
+        dag.choices[2].push(reuse.clone());
+        dag.costs[2] = vec![2, 5, 1];
+        let mut shared = original;
+        let winners = dag
+            .improve(&mut shared, &[2, 1], 2 * dag.choices.len())
+            .unwrap()
+            .roots;
+        assert_eq!(shared[winners[0]], reuse);
+        assert_eq!(winners[1], 1);
     }
 
     #[test]
     fn a_cycle_and_an_exhausted_budget_preserve_a_finite_plan() {
         let input = Term::Leaf(0);
         let costly = Term::Call("costly".into(), vec![0]);
-        let cycle = Term::Call("cycle".into(), vec![1]);
+        let cycle = Term::Call("cycle".into(), vec![2]);
+        let back = Term::Call("back".into(), vec![1]);
         let original = vec![input.clone(), costly.clone()];
         let mut dag = ExecutionDag {
-            choices: vec![vec![input], vec![costly, cycle]],
-            costs: vec![vec![0], vec![2, 0]],
+            choices: vec![vec![input], vec![costly, cycle], vec![back]],
+            costs: vec![vec![0], vec![2, 0], vec![0]],
             original: vec![(0, 0), (1, 0)],
         };
         let mut terms = original.clone();
@@ -1235,12 +1292,7 @@ mod tests {
 
         dag.choices[1].push(Term::Integer(1));
         dag.costs[1].push(1);
-        assert!(dag.improve(&mut terms, &[1], 1).is_none());
-        assert_eq!(terms, original);
-        let winner = dag
-            .improve(&mut terms, &[1], MAX_TRIAL_VISITS)
-            .unwrap()
-            .roots;
+        let winner = dag.improve(&mut terms, &[1], 0).unwrap().roots;
         assert_eq!(terms[winner[0]], Term::Integer(1));
     }
 }
