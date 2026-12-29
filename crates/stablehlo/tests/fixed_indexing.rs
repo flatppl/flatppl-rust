@@ -62,6 +62,39 @@ fn builtin_broadcast_indexes_each_held_vector_cell() {
 }
 
 #[test]
+fn repeated_fixed_values_share_an_expensive_map_and_keep_the_output_shape() {
+    let source = "x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]\n\
+        d = (addaxes(x, 0, 1) .- addaxes(x, 1, 0)).^2\n\
+        p = elementof(reals)\ninputs = p\noutputs = exp.(d ./ p)";
+    let ir = emit(source, Dtype::F64);
+    assert!(
+        ir.lines()
+            .any(|l| l.contains("stablehlo.exponential") && l.ends_with("tensor<8xf64>"))
+    );
+    assert!(ir.contains("stablehlo.optimization_barrier"));
+    assert!(ir.contains("dense<[0, 1, 2, 3, 4, 5, 6, 7, 1, 0, 1, 2"));
+    assert!(ir.contains("-> tensor<8x8xf64>"));
+
+    let live = source.replace("inputs = p", "inputs = (p, x)");
+    assert!(!emit(&live, Dtype::F64).contains("stablehlo.gather"));
+    assert!(!emit(source, Dtype::F32).contains("stablehlo.gather"));
+}
+
+#[test]
+fn sharing_a_map_preserves_signed_zero_and_operand_order() {
+    let source = format!(
+        "x = [{}1.0]\np = elementof(reals)\ninputs = p\noutputs = sin.(p .- x)",
+        "0.0, -0.0, 3.0, 1.0, ".repeat(16)
+    );
+    let ir = emit(&source, Dtype::F64);
+    assert!(ir.contains("dense<[0, 1, 2, 3, 0, 1, 2, 3"));
+    assert!(
+        ir.lines()
+            .any(|l| l.contains("stablehlo.sine") && l.ends_with("tensor<4xf64>"))
+    );
+}
+
+#[test]
 fn lag_matrix_is_fixed_before_backend_compilation() {
     let source = "y = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0]\n\
         times = indicesof(zeros(4)) .+ 3\n\

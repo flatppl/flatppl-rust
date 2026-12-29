@@ -724,6 +724,16 @@ impl<'m> Emitter<'m> {
         if let Some(value) = self.fold_unary(op, a) {
             return value;
         }
+        if self.target == crate::Target::Cpu
+            && matches!(self.dtype, Dtype::F64)
+            && matches!(
+                op,
+                "stablehlo.exponential" | "stablehlo.sine" | "stablehlo.log"
+            )
+            && let Some(value) = self.repeated_unary(op, a)
+        {
+            return value;
+        }
         let ty_text = a.ty.render(self.dtype, a.elem);
         let ssa = self.pure_like(format!("{op} {} : {ty_text}", a.ssa), a);
         self.remember_pointwise(&ssa, a, Pointwise::Unary(op.to_owned(), a.clone()));

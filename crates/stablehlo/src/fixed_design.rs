@@ -1,4 +1,4 @@
-//! Count Bernoulli and Binomial outcomes whose emitted logits agree for every scoring input.
+//! Share pointwise work and count binary outcomes on repeated fixed data.
 
 use super::constants::{MAX_FOLDED_ELEMENTS, element_count};
 use super::*;
@@ -83,6 +83,64 @@ impl Design {
 }
 
 impl Emitter<'_> {
+    /// Applying a single scalar to repeated fixed values gives equal results
+    /// at equal inputs. Restore the original order after the expensive map.
+    pub(super) fn repeated_unary(&mut self, op: &str, x: &Value) -> Option<Value> {
+        let n = element_count(&x.ty)?;
+        if x.elem != ElemKind::Real || !(64..=MAX_FOLDED_ELEMENTS).contains(&n) {
+            return None;
+        }
+        let Pointwise::Binary(binary, a, b) = &self.pointwise.get(&x.ssa)?.op else {
+            return None;
+        };
+        let left = self.constants.contains_key(&a.ssa);
+        let (data, other) = if left { (a, b) } else { (b, a) };
+        let dense = self.constants.get(&data.ssa)?;
+        let Pointwise::Broadcast(scalar, _) = &self.pointwise.get(&other.ssa)?.op else {
+            return None;
+        };
+        if scalar.ty != MlirTy::Scalar || dense.len() != n {
+            return None;
+        }
+        let mut unique = Vec::new();
+        let mut seen = HashMap::new();
+        let mut restore = Vec::with_capacity(n);
+        for value in dense.iter() {
+            let Scalar::Real(v) = value else { return None };
+            // The input is already rounded to target precision. Keep signed zeros distinct.
+            let k = seen.entry(v.to_bits()).or_insert_with(|| {
+                let i = unique.len() as i64;
+                unique.push(value.clone());
+                i
+            });
+            restore.push(Scalar::Int(*k));
+            // A gather and its adjoint need enough reuse to pay for themselves.
+            if unique.len() > n / 4 {
+                return None;
+            }
+        }
+        let (binary, scalar) = (binary.clone(), scalar.clone());
+        let axes = Axes {
+            batch: 0,
+            layers: vec![1],
+        };
+        let ty = MlirTy::Ranked(vec![Some(unique.len() as u64)]);
+        let data = self.folded_constant(unique, ty, axes.clone())?;
+        let ty = MlirTy::Ranked(vec![Some(n as u64)]);
+        let restore = self.folded_constant(restore, ty, axes)?;
+        let reduced = if left {
+            self.binary(&binary, &data, &scalar)
+        } else {
+            self.binary(&binary, &scalar, &data)
+        };
+        let values = self.unary(op, &reduced);
+        // Otherwise XLA CPU can fuse the map into the gather and recompute
+        // the expensive operation at each output position.
+        let values = self.unary("stablehlo.optimization_barrier", &values);
+        let flat = self.gather(&values, &restore, 0);
+        Some(self.reshape_axes(&flat, x.ty.clone(), self.axes_of(x)))
+    }
+
     /// A binary law on a fixed design and response. `parameter` is the
     /// linear predictor of a link density (`logit`), or a probability whose
     /// logit the emitter recovers.
