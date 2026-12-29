@@ -428,8 +428,8 @@ fn binary_scores_keep_proven_logits_through_group_selection() {
                     ..Default::default()
                 },
             );
-            // A sigmoid used by the score always receives -abs(logit). A
-            // sigmoid on the original input would discard a tail again.
+            // Both the portable softplus rule and the emitter's sigmoid
+            // evaluate the small tail at -abs(logit), never at the raw logit.
             let operand = |op: &str, name: &str| {
                 module.lines().find_map(|line| {
                     line.trim()
@@ -438,17 +438,18 @@ fn binary_scores_keep_proven_logits_through_group_selection() {
                         .next()
                 })
             };
-            let mut sigmoids = module
+            let mut tails = module
                 .lines()
                 .filter_map(|line| {
-                    line.split_once(" = stablehlo.logistic ")?
+                    line.split_once(" = stablehlo.logistic ")
+                        .or_else(|| line.split_once(" = stablehlo.exponential "))?
                         .1
                         .split_whitespace()
                         .next()
                 })
                 .peekable();
-            assert!(sigmoids.peek().is_some(), "{source}\n{module}");
-            for z in sigmoids {
+            assert!(tails.peek().is_some(), "{source}\n{module}");
+            for z in tails {
                 assert!(
                     operand("stablehlo.negate", z)
                         .and_then(|magnitude| operand("stablehlo.abs", magnitude))
