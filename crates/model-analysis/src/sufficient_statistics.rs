@@ -1561,11 +1561,13 @@ impl Reducer {
         root: NodeId,
         mapped: &mut HashMap<NodeId, NodeId>,
     ) -> NodeId {
+        // Only calls have children or can match a reduction. Keep individual
+        // data values out of the memo table and respect input boundaries.
+        if !matches!(m.node(root), Node::Call(c) if c.inputs.is_none()) {
+            return root;
+        }
         if let Some(&id) = mapped.get(&root) {
             return id;
-        }
-        if matches!(m.node(root), Node::Call(c) if c.inputs.is_some()) {
-            return root;
         }
         let children = m.node(root).children();
         let replacements: Vec<_> = children
