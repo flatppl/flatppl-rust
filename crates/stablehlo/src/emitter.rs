@@ -5197,7 +5197,7 @@ impl<'m> Emitter<'m> {
         let body_status = self.runtime_status.take();
         let body_unmapped = std::mem::take(&mut self.runtime_unmapped_check);
         let mut do_body = std::mem::replace(&mut self.body, saved);
-        self.pure_ops = saved_pure_ops;
+        let body_ops = std::mem::replace(&mut self.pure_ops, saved_pure_ops);
         self.expanded = saved_expanded;
         self.runtime_status = incoming_status.clone();
         self.runtime_unmapped_check = incoming_unmapped;
@@ -5294,7 +5294,7 @@ impl<'m> Emitter<'m> {
         }
         text.push_str(&format!("  stablehlo.return {pred} : tensor<i1>\n"));
         text.push_str("} do {\n");
-        for line in do_body.lines() {
+        for line in Self::live_region(&do_body, body_ops.values(), next.iter()) {
             text.push_str("  ");
             text.push_str(line);
             text.push('\n');
@@ -6514,23 +6514,29 @@ impl<'m> Emitter<'m> {
     }
 
     fn live_lines<'a>(&self, body: &'a str, rets: &[&Value]) -> Vec<&'a str> {
-        // Folding replaces whole constant chains. Drop their dead definitions
-        // before sending dense tensor literals to the backend. Only one-line
-        // operations already classified pure are eligible; loops and RNG stay.
-        let pure: std::collections::HashSet<&str> =
-            self.pure_ops.values().map(String::as_str).collect();
-        let mut live: std::collections::HashSet<&str> =
-            rets.iter().map(|v| v.ssa.as_str()).collect();
+        Self::live_region(body, self.pure_ops.values(), rets.iter().map(|v| &v.ssa))
+    }
+
+    fn live_region<'a, 'b>(
+        body: &'a str,
+        pure: impl Iterator<Item = &'b String>,
+        results: impl Iterator<Item = &'b String>,
+    ) -> Vec<&'a str> {
+        // Only single-result pure operations in the current scope can be dropped.
+        // A use in a nested region must still keep the outer definition live.
+        let mut unused: std::collections::HashSet<&str> = pure.map(String::as_str).collect();
+        for result in results {
+            unused.remove(result.as_str());
+        }
         let mut lines = Vec::new();
         for line in body.lines().rev() {
             if let Some((ssa, _)) = line.trim().split_once(" = ")
-                && pure.contains(ssa)
-                && !live.contains(ssa)
+                && unused.contains(ssa)
             {
                 continue;
             }
             for (_, name) in packing::ssa_uses(line) {
-                live.insert(name);
+                unused.remove(name);
             }
             lines.push(line);
         }
@@ -6705,6 +6711,30 @@ const NDTRI_Q2: [f64; 8] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_body_keeps_only_live_pure_results() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let start = e.scalar(0.0);
+        let limit = e.scalar(4.0);
+        let step = e.scalar(1.0);
+        let result = e.while_loop(
+            &[start],
+            &["tensor<f32>".into()],
+            |e, state| e.compare("LT", &state[0], &limit),
+            |e, state| {
+                let next = e.add(&state[0], &step);
+                let unused = e.mul(&next, &limit);
+                e.add(&unused, &next);
+                vec![next]
+            },
+        );
+        let ir = e.finish("main", &[], &[&result[0]]);
+        assert!(ir.contains("stablehlo.compare"), "{ir}");
+        assert_eq!(ir.matches("stablehlo.add").count(), 1, "{ir}");
+        assert!(!ir.contains("stablehlo.multiply"), "{ir}");
+    }
 
     #[test]
     fn reduce_all_carries_the_boolean_kind() {
