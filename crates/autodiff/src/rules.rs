@@ -438,9 +438,7 @@ impl Template {
                 tensor::array_pullback(emitter, bar, values.step)?
             }
             ("CountAtLeast" | "InCategory", [base]) => {
-                let &[parameter, observed] = values.step.args.as_slice() else {
-                    return None;
-                };
+                let &observed = values.step.args.last()?;
                 let base = self.int(*base)?;
                 let x = emitter.primal(observed);
                 let m = &mut emitter.module;
@@ -455,6 +453,7 @@ impl Template {
                     inside = tensor::broadcast(m, BuiltinId::Land, &[inside, whole]);
                 }
                 if head == "InCategory" {
+                    let parameter = values.step.args[0];
                     let n = match tensor::real_shape(m, parameter) {
                         Some([Dim::Static(n)] | [_, Dim::Static(n)]) => *n,
                         _ => tensor::nested_vector(m, parameter)?.1,

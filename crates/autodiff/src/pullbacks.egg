@@ -623,9 +623,18 @@
       (MathDot (Bar) (Unary "softmax" (Arg 0)))))
   :when ((SharedCategoryLogit law get scatter base reduce)) :ruleset pullbacks)
 
+; A Multinomial observation is one event. The real sum also excludes a
+; wrapped integer total, which would exceed twice the trial count.
+(constructor MultinomialSupport () Expr :unextractable)
+(rewrite (MultinomialSupport)
+  (Binary "land" (Unary "lall" (CountAtLeast 0))
+    (Binary "land" (Unary "iszero" (Binary "sub" (Unary "sum" (Arg 2)) (Arg 0)))
+      (Binary "le" (Unary "sum" (MapUnary "real" (Arg 2))) (Binary "mul" (Arg 0) (Real 2.0)))))
+  :ruleset pullbacks)
 (constructor MultinomialLogit () Expr :unextractable)
 (rewrite (MultinomialLogit)
-  (MapBinary "sub" (Arg 2) (Binary "mul" (Arg 0) (Unary "softmax" (Arg 1))))
+  (MapTernary "ifelse" (MultinomialSupport)
+    (MapBinary "sub" (Arg 2) (Binary "mul" (Arg 0) (Unary "softmax" (Arg 1)))) (Real 0.0))
   :ruleset pullbacks)
 (rewrite (Pullback "Multinomial logit log density" 3 1)
   (Binary "mul" (Bar) (MultinomialLogit)) :ruleset pullbacks)
@@ -634,8 +643,8 @@
 
 (constructor MultinomialProbability () Expr :unextractable)
 (rewrite (MultinomialProbability)
-  (MapTernary "ifelse" (MapUnary "iszero" (Arg 2)) (Real 0.0)
-    (MapBinary "divide" (Arg 2) (Arg 1))) :ruleset pullbacks)
+  (ZeroSafeRatio (MapTernary "ifelse" (MultinomialSupport) (Arg 2) (Real 0.0)) (Arg 1))
+  :ruleset pullbacks)
 (rewrite (Pullback "Multinomial log density" 3 1)
   (Binary "mul" (Bar) (MultinomialProbability)) :ruleset pullbacks)
 (rewrite (Pushforward "Multinomial log density" 3 1)

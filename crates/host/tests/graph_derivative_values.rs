@@ -137,6 +137,22 @@ fn logit_derivatives_do_not_divide_by_rounded_tail_probabilities() {
 }
 
 #[test]
+fn off_support_multinomial_counts_have_zero_derivatives() {
+    for (p, counts) in [
+        ("softmax(x)", "[0, 0]"),
+        ("x", "[2, -1]"),
+        ("softmax(x)", "[0.5, 0.5]"),
+    ] {
+        let score =
+            format!("x = [0.0, 1.0]\nscore = logdensityof(Multinomial(1, {p}), {counts})\n");
+        let reverse = format!("{score}outputs = sum(abs2.(gradient(score, x).x))\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = [1.0, 3.0])), x)\n");
+        close(&folded(&reverse), &[0.0], counts);
+        close(&folded(&forward), &[0.0], counts);
+    }
+}
+
+#[test]
 fn off_support_categories_have_zero_derivatives() {
     // At equal logits each valid observation of class two contributes
     // [-1/2, 1/2]. With direct probabilities the contribution is [0, 2].
