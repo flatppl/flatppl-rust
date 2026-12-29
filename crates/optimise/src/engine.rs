@@ -787,10 +787,10 @@ impl ExecutionDag {
                 for class in order.clone() {
                     let initial = selected[class];
                     for (next, term) in self.choices[class].iter().enumerate() {
-                        // Costs are nonnegative. A single term as expensive as
-                        // the whole plan cannot win, nor can a direct cycle.
+                        // Costs are nonnegative. Keep equality possible here
+                        // so the original seed can still win a whole-plan tie.
                         if next == initial
-                            || self.costs[class][next] >= cost
+                            || self.costs[class][next] > cost
                             || children(term).contains(&class)
                         {
                             continue;
@@ -822,7 +822,7 @@ impl ExecutionDag {
                 best = cost;
                 result = Some((selected, order));
             }
-            // Every cheaper DAG must differ at a live class of this one.
+            // A different DAG of equal or lower cost must differ at a live class.
             if same_seed || !has_alternative {
                 break;
             }
@@ -1210,6 +1210,21 @@ mod tests {
         };
         assert!(dag.improve(&mut terms, &[0], MAX_TRIAL_VISITS).is_none());
         assert_eq!(terms, [Term::Leaf(0)]);
+    }
+
+    #[test]
+    fn sharing_tied_roots_prefers_the_first_written_term() {
+        let x = Term::Leaf(0);
+        let z = Term::Call("z".into(), vec![0]);
+        let a = Term::Call("a".into(), vec![0]);
+        let mut terms = vec![x.clone(), z.clone(), a.clone()];
+        let dag = ExecutionDag {
+            choices: vec![vec![x], vec![a, z]],
+            costs: vec![vec![0], vec![1, 1]],
+            original: vec![(0, 0), (1, 1), (1, 0)],
+        };
+        let result = dag.improve(&mut terms, &[1, 2], MAX_TRIAL_VISITS).unwrap();
+        assert_eq!(result.roots, [1, 1]);
     }
 
     #[test]
