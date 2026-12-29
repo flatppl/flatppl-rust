@@ -198,6 +198,42 @@ outputs = select.(points)
 }
 
 #[test]
+fn independent_sums_share_a_reducer_before_dependent_uses() {
+    let ir = emit(
+        r#"
+flatppl_compat = "0.1"
+x = elementof(cartpow(reals, 128))
+a = sum(exp.(x))
+b = sum(x .* x)
+c = sum(sin.(x .+ a))
+inputs = x
+outputs = (a, c, b)
+"#,
+    );
+    assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
+    assert_eq!(ir.matches("stablehlo.reduce(").count(), 1, "{ir}");
+    assert!(ir.contains("-> (tensor<f32>, tensor<f32>)"), "{ir}");
+    assert!(
+        ir.find("\"stablehlo.reduce\"") < ir.find("stablehlo.sine"),
+        "{ir}"
+    );
+}
+
+#[test]
+fn independent_sums_preserve_distinct_widths_and_operators() {
+    let ir = emit(
+        r#"
+flatppl_compat = "0.1"
+x = elementof(cartpow(reals, 128))
+y = elementof(cartpow(reals, 64))
+inputs = (x, y)
+outputs = (sum(x .* x), sum(y .* y), prod(sin.(x)))
+"#,
+    );
+    assert!(!ir.contains("\"stablehlo.reduce\""), "{ir}");
+}
+
+#[test]
 fn unequal_segment_sums_share_one_reduction() {
     let ir = emit(
         r#"

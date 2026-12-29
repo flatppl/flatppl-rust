@@ -85,6 +85,8 @@ mod matrix_svd;
 mod packed_gathers;
 #[path = "packing.rs"]
 mod packing;
+#[path = "parallel_sums.rs"]
+mod parallel_sums;
 #[path = "param_domains.rs"]
 mod param_domains;
 #[path = "pointwise.rs"]

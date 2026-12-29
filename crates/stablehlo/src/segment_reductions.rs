@@ -353,11 +353,18 @@ pub(super) fn finish(
     }
     let mut groups: Vec<Vec<Segment>> = Vec::new();
     let mut by_source = HashMap::new();
-    for line in &lines {
-        let (ssa, _) = line.split_once(" = ").unwrap();
+    let mut sums = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        let (ssa, rhs) = line.split_once(" = ").unwrap();
         let Some(producer) = out.pointwise.get(ssa) else {
             continue;
         };
+        if !out.restrict_enzyme_compatible
+            && rhs.starts_with("stablehlo.reduce(")
+            && let Some(n) = parallel_sums::size(out, producer)
+        {
+            sums.push((i, n));
+        }
         let Some(segment) = segment(out, producer, &definitions, &uses) else {
             continue;
         };
@@ -441,6 +448,10 @@ pub(super) fn finish(
             removed.extend(segment.views.iter().copied());
         }
         next = scratch.next;
+    }
+    if edits.is_empty() {
+        return parallel_sums::combine(&lines, &definitions, &sums, out)
+            .unwrap_or_else(|| lines.join("\n"));
     }
     let mut body = String::new();
     for (i, line) in lines.iter().enumerate() {
