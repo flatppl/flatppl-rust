@@ -1,18 +1,19 @@
 (ruleset ordered-scan)
 
-; The emitter supplies an eligible scalar scan and its bounded callback size.
-(relation ordered-scalar-scan (i64 i64))
-; Width 16 has a higher XLA compile cost. Require a longer loop before
-; trading that cost for the additional reduction in the number of groups.
-(relation ordered-group-width (i64 i64))
-(ordered-group-width 8 16)
-(ordered-group-width 16 32)
+; Expanding chains of transcendental operations can cost more than the saved
+; launches. Allow at most two single-precision calls or one double per step.
+; Reserve the largest groups for long arithmetic recurrences.
+(relation ordered-scalar-scan (i64 i64 i64))
+(relation ordered-group-width (i64 i64 i64))
+(ordered-group-width 8 8 2)
+(ordered-group-width 16 32 0)
 
 ; Keep the tail explicit. Its steps contribute to generated code size, not to
 ; the number of launch groups in the loop.
 (relation ordered-block-geometry (i64 i64 i64 i64 i64))
-(rule ((ordered-scalar-scan length nodes)
-       (ordered-group-width width minimum))
+(rule ((ordered-scalar-scan length nodes cost)
+       (ordered-group-width width minimum budget)
+       (<= cost budget))
       ((ordered-block-geometry width (/ length width) (% length width) nodes minimum))
   :ruleset ordered-scan :name "ordered-scan.block-geometry")
 
