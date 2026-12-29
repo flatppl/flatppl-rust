@@ -129,6 +129,21 @@ fn lag_matrix_is_fixed_before_backend_compilation() {
 }
 
 #[test]
+fn fixed_indices_stay_known_across_broadcast_cells() {
+    let source = "xs = [1, 3, 1, 1]\nbins = indicesof(ones(3))\n\
+        count(k) = sum(ifelse.(xs .== k, 1, 0))\n\
+        p = elementof(reals)\ninputs = p\noutputs = real.(count.(bins))";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        assert_fixed_values(&emit(source, dtype), &[3., 0., 1.], dtype);
+        for input in ["xs", "bins"] {
+            let live = source.replace("inputs = p", &format!("inputs = {input}"));
+            let ir = emit(&live, dtype);
+            assert!(ir.contains("stablehlo.reduce"), "{ir}");
+        }
+    }
+}
+
+#[test]
 fn fixed_selection_preserves_nested_cells_and_repeated_indices() {
     for (expression, expected) in [
         ("pick.([3, 1, 3])", vec![50., 60., 10., 20., 50., 60.]),
