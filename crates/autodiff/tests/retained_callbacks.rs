@@ -27,6 +27,19 @@ fn check_transforms(source: &str, inputs: &[&str]) {
 }
 
 #[test]
+fn shared_parameters_keep_iid_scores_together() {
+    for law in ["Binomial(n, p)", "Poisson(n * p)"] {
+        let module = lower(&format!(
+            "p = elementof(unitinterval)\n\
+             score(n,p) = logdensityof(iid({law},3),[0,2,1])\n\
+             inputs = p\noutputs = sum(score.([1,2,4],p))"
+        ));
+        let text = flatppl_syntax::print(&gradient(&module, &["p"]).unwrap());
+        assert_eq!(text.matches("builtin_logdensityof").count(), 1, "{text}");
+    }
+}
+
+#[test]
 fn differentiates_iid_truncated_normal_with_scalar_captures() {
     let source = "
 mu = elementof(reals)
