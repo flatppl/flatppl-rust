@@ -18,11 +18,9 @@ module {
     %28 = stablehlo.constant dense<1.4142135623730951> : tensor<128x15xf32>
     %29 = stablehlo.multiply %27, %28 : tensor<128x15xf32>
     %30, %31 = stablehlo.rng_bit_generator %16, algorithm =  THREE_FRY : (tensor<2xui64>) -> (tensor<2xui64>, tensor<128x15xui32>)
-    %32 = stablehlo.constant dense<9> : tensor<128x15xui32>
-    %33 = stablehlo.shift_right_logical %31, %32 : tensor<128x15xui32>
+    %33 = stablehlo.shift_right_logical %31, %18 : tensor<128x15xui32>
     %34 = stablehlo.convert %33 : (tensor<128x15xui32>) -> tensor<128x15xf32>
-    %35 = stablehlo.constant dense<1.1920929E-7> : tensor<128x15xf32>
-    %36 = stablehlo.multiply %34, %35 : tensor<128x15xf32>
+    %36 = stablehlo.multiply %34, %21 : tensor<128x15xf32>
     %37 = stablehlo.constant dense<0> : tensor<i32>
     %38 = stablehlo.constant dense<false> : tensor<15xi1>
     %39 = stablehlo.constant dense<0.0> : tensor<15xf32>

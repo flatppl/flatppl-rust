@@ -35,11 +35,9 @@ module attributes {flatppl.runtime_status = 2 : i64} {
     %33 = stablehlo.constant dense<1.4142135623730951> : tensor<128x3xf32>
     %34 = stablehlo.multiply %32, %33 : tensor<128x3xf32>
     %35, %36 = stablehlo.rng_bit_generator %21, algorithm =  THREE_FRY : (tensor<2xui64>) -> (tensor<2xui64>, tensor<128x3xui32>)
-    %37 = stablehlo.constant dense<9> : tensor<128x3xui32>
-    %38 = stablehlo.shift_right_logical %36, %37 : tensor<128x3xui32>
+    %38 = stablehlo.shift_right_logical %36, %23 : tensor<128x3xui32>
     %39 = stablehlo.convert %38 : (tensor<128x3xui32>) -> tensor<128x3xf32>
-    %40 = stablehlo.constant dense<1.1920929E-7> : tensor<128x3xf32>
-    %41 = stablehlo.multiply %39, %40 : tensor<128x3xf32>
+    %41 = stablehlo.multiply %39, %26 : tensor<128x3xf32>
     %42 = stablehlo.constant dense<false> : tensor<3xi1>
     %43 = stablehlo.constant dense<0.0> : tensor<3xf32>
     %47:3 = stablehlo.while(%44 = %4, %45 = %42, %46 = %43) : tensor<i32>, tensor<3xi1>, tensor<3xf32>

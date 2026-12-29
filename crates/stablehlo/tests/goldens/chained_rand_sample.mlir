@@ -10,11 +10,9 @@ module {
     %9 = stablehlo.constant dense<2.0> : tensor<f32>
     %13 = stablehlo.constant dense<1.4142135623730951> : tensor<f32>
     %17, %18 = stablehlo.rng_bit_generator %2, algorithm =  THREE_FRY : (tensor<2xui64>) -> (tensor<2xui64>, tensor<ui32>)
-    %19 = stablehlo.constant dense<9> : tensor<ui32>
-    %20 = stablehlo.shift_right_logical %18, %19 : tensor<ui32>
+    %20 = stablehlo.shift_right_logical %18, %4 : tensor<ui32>
     %21 = stablehlo.convert %20 : (tensor<ui32>) -> tensor<f32>
-    %22 = stablehlo.constant dense<1.1920929E-7> : tensor<f32>
-    %23 = stablehlo.multiply %21, %22 : tensor<f32>
+    %23 = stablehlo.multiply %21, %7 : tensor<f32>
     %24 = stablehlo.multiply %23, %9 : tensor<f32>
     %25 = stablehlo.subtract %24, %0 : tensor<f32>
     %26 = chlo.erf_inv %25 : tensor<f32> -> tensor<f32>
