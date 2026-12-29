@@ -145,6 +145,61 @@ fn fixed_counts_respect_input_boundaries_and_support() {
 }
 
 #[test]
+fn shared_shape_keeps_the_zero_count_law_and_tail_multiplicities() {
+    for law in ["NegativeBinomial2.(x,r)", "NegativeBinomial.(r,x)"] {
+        let m = lower_before_stage(&format!(
+            "x=elementof(cartpow(posreals,8))\nr=elementof(posreals)\ninputs=(x,r)\noutputs=logdensityof({law},[0,2,1,3,2,0,1,2])"
+        ));
+        let reduced = flatppl_optimise::optimise_fixed_counts(&m).expect("compact counts");
+        let text = flatppl_syntax::print(&reduced);
+        assert!(
+            text.contains("6.0 * log(r)") && text.contains("[4.0, 1.0]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("builtin_logdensityof.(NegativeBinomial") && text.contains(", 0)"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn count_tails_keep_only_occupied_terms_on_stablehlo() {
+    use flatppl_optimise::{Dtype, Target, optimise_stablehlo};
+    for (counts, positive) in [("[0,0,0,0]", false), ("[1,0,1,1]", true)] {
+        let m = lower_before_stage(&format!(
+            "x=elementof(cartpow(posreals,4))\nr=elementof(posreals)\ninputs=(x,r)\noutputs=logdensityof(NegativeBinomial2.(x,r),{counts})"
+        ));
+        let optimise = |enabled| optimise_stablehlo(&m, None, Target::Cpu, Dtype::F64, enabled);
+        assert!(optimise(false).is_none());
+        assert!(optimise_stablehlo(&m, None, Target::Gpu, Dtype::F64, true).is_none());
+        let text = flatppl_syntax::print(&optimise(true).expect("compact counts"));
+        assert_eq!(text.contains("3.0 * log(r)"), positive, "{text}");
+        assert!(!text.contains("r - 1.0"), "{text}");
+    }
+}
+
+#[test]
+fn count_tails_require_fixed_small_counts_and_one_shape() {
+    for (inputs, law, y) in [
+        ("(x,r,y)", "NegativeBinomial2.(x,r)", "y"),
+        ("(x,r)", "NegativeBinomial2.(x,x)", "y"),
+        ("(x,r)", "NegativeBinomial2.(x,r)", "[0,2,1,7,2,0,1,2]"),
+        ("(x,r)", "NegativeBinomial2.(x,r)", "[0,2,1,-1,2,0,1,2]"),
+        (
+            "(x,r)",
+            "NegativeBinomial.(r,x)",
+            "[0,2,1,1000000000,2,0,1,2]",
+        ),
+    ] {
+        let m = lower_before_stage(&format!(
+            "x=elementof(cartpow(posreals,8))\nr=elementof(posreals)\ny=[0,2,1,3,2,0,1,2]\ninputs={inputs}\noutputs=logdensityof({law},{y})"
+        ));
+        assert!(flatppl_optimise::optimise_fixed_counts(&m).is_none());
+    }
+}
+
+#[test]
 fn the_lowered_stage_does_not_run_without_a_ruleset_to_match() {
     let lowered = lower_before_stage(&format!(
         "{DESIGN}b = elementof(cartpow(reals, 2))\ninputs = b\n\

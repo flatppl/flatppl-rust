@@ -1,5 +1,7 @@
 //! Prove count summaries from fixed data without crossing query inputs.
 
+pub(super) mod tails;
+
 use flatppl_core::graph::{build_call, expect_builtin_call};
 use flatppl_core::{BuiltinId, ConstRef, DistId};
 use flatppl_core::{

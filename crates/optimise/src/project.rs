@@ -380,15 +380,22 @@ struct Project<'a> {
     poisson: Vec<(usize, usize, Partition)>,
     fixed_poisson: bool,
     fixed_counts: bool,
+    count_tails: HashMap<NodeId, Vec<i64>>,
     glm_operands: HashSet<NodeId>,
     glm_shaped: HashSet<usize>,
-    /// StableHLO projects only the calls of a law with a link parameter by
-    /// their lowered heads, which its link rules read.
+    /// Calls that the StableHLO link and count rules read by their lowered heads.
     linked: HashSet<NodeId>,
 }
 
 impl<'a> Project<'a> {
     fn new(m: &'a Module, profile: Profile, stage: Stage, sufficient_statistics: bool) -> Self {
+        let cpu = matches!(
+            profile,
+            Profile::StableHlo {
+                target: Target::Cpu,
+                ..
+            }
+        );
         Self {
             m,
             cuts: Cuts::new(m, profile),
@@ -404,9 +411,11 @@ impl<'a> Project<'a> {
             selectors: Selectors::default(),
             concats: vec![],
             poisson: vec![],
+            // GPU gradients are faster with the native negative binomial law.
             fixed_counts: sufficient_statistics
-                && profile == Profile::Portable
-                && stage == Stage::Lowered,
+                && stage == Stage::Lowered
+                && (profile == Profile::Portable || cpu),
+            count_tails: HashMap::new(),
             glm_shaped: HashSet::new(),
             linked: if matches!(profile, Profile::StableHlo { .. }) && stage == Stage::Lowered {
                 crate::lowered::linked_nodes(m)
@@ -418,14 +427,7 @@ impl<'a> Project<'a> {
                 .filter(|&id| glm_node(m, id, profile))
                 .flat_map(|id| m.node(id).children())
                 .collect(),
-            fixed_poisson: sufficient_statistics
-                && matches!(
-                    profile,
-                    Profile::StableHlo {
-                        target: Target::Cpu,
-                        ..
-                    }
-                ),
+            fixed_poisson: sufficient_statistics && cpu,
         }
     }
 
@@ -671,7 +673,7 @@ impl<'a> Project<'a> {
         false
     }
 
-    fn count_fact(&self, cells: usize) -> Option<Fact> {
+    fn count_fact(&mut self, cells: usize) -> Option<Fact> {
         let Term::Call(law, args) = &self.terms[cells] else {
             return None;
         };
@@ -682,7 +684,51 @@ impl<'a> Project<'a> {
         let Term::Call(record, fields) = &self.terms[params] else {
             return None;
         };
+        let mut tail = |head, shape, x| {
+            let observed = self.origins[y];
+            let (rows, tails) = fixed_counts::tails::counts(
+                self.m,
+                observed,
+                self.origins[shape],
+                self.origins[x],
+                |n| self.cuts.resolve(self.m, n),
+            )?;
+            self.count_tails.insert(observed, tails);
+            Some(fact(
+                "fixed-tails",
+                cells,
+                [
+                    FactArg::Str(head),
+                    FactArg::Expr(params),
+                    FactArg::Expr(shape),
+                    FactArg::Expr(x),
+                    FactArg::Expr(y),
+                    FactArg::Int(rows as i64),
+                ],
+            ))
+        };
         let (n, p) = match (family, record.as_str(), fields.as_slice()) {
+            (
+                "NegativeBinomial",
+                "broadcast.record.kalpha.kbeta" | "broadcast.record.falpha.fbeta",
+                &[r, x],
+            )
+            | (
+                "NegativeBinomial",
+                "broadcast.record.kbeta.kalpha" | "broadcast.record.fbeta.falpha",
+                &[x, r],
+            ) => return tail("tails.NegativeBinomial", r, x),
+            (
+                "NegativeBinomial2",
+                "broadcast.record.kmu.kpsi" | "broadcast.record.fmu.fpsi",
+                &[x, r],
+            )
+            | (
+                "NegativeBinomial2",
+                "broadcast.record.kpsi.kmu" | "broadcast.record.fpsi.fmu",
+                &[r, x],
+            ) => return tail("tails.NegativeBinomial2", r, x),
+            _ if self.hlo() => return None,
             ("Binomial", "broadcast.record.kn.kp" | "broadcast.record.fn.fp", &[n, p])
             | ("Binomial", "broadcast.record.kp.kn" | "broadcast.record.fp.fn", &[p, n]) => {
                 (Some(self.origins[n]), p)
@@ -932,7 +978,7 @@ impl<'a> Project<'a> {
                 self.facts.push(summary);
             }
             if self.fixed_poisson
-                && let Term::Call(head, children) = term
+                && let Term::Call(head, children) = &self.terms[i]
                 && head == "sum"
                 && let [cells] = children.as_slice()
                 && let Some(partition) = Partition::prove(m, id, &self.cuts)
@@ -1067,6 +1113,15 @@ impl<'a> Project<'a> {
                         continue;
                     }
                     match head.as_str() {
+                        head if let Some(family) = head.strip_prefix("tails.") => {
+                            let args: [NodeId; 4] = args.try_into().ok()?;
+                            fixed_counts::tails::score(
+                                m,
+                                family,
+                                args,
+                                self.count_tails.get(&args[3])?,
+                            )
+                        }
                         "special-functions.log_ndtr" => {
                             let module = flatppl_core::graph::special_functions_alias(m);
                             let fun = flatppl_core::graph::member_ref(
@@ -1294,7 +1349,10 @@ pub(super) fn optimise(
     } = prepare(m, names, profile, stage, sufficient_statistics)?;
     if lowered
         && rules.disables_ruleset("links")
-        && !project.facts.iter().any(|f| f.name == "fixed-trials")
+        && !project
+            .facts
+            .iter()
+            .any(|f| matches!(f.name, "fixed-trials" | "fixed-tails"))
     {
         return None;
     }
