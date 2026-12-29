@@ -214,6 +214,7 @@ fn binomial_scores_differentiate_only_supported_counts() {
         ("iid(Binomial(2, invlogit(x)), 2)", "[-1.0, 0.5]", 0.0),
         ("iid(Bernoulli(x), 2)", "[2, 1]", 2.0),
         ("Bernoulli(x)", "0.25", 0.0),
+        ("Bernoulli(invlogit(x))", "2", 0.0),
         ("Bernoulli(x)", "false", -2.0),
     ] {
         let score = format!("x = 0.5\nscore = logdensityof({law}, {y})\n");

@@ -24,6 +24,19 @@ fn expression_derivatives_compile_through_the_host_query_abi() {
 }
 
 #[test]
+fn bernoulli_logit_derivatives_share_one_sigmoid_for_both_outcomes() {
+    let score = "x = elementof(reals)\ny = elementof(integers)\ninputs = (x, y)\n\
+                 s = logdensityof(Bernoulli(invlogit(x)), y)\n";
+    for expr in ["gradient(s, x).x", "jvp(s, tangent((x = 1.0)), x)"] {
+        let query = Context::default()
+            .parse(&format!("{score}outputs = {expr}\n"), None, None)
+            .unwrap();
+        let ir = query.compile(&EmitOptions::default()).unwrap().stablehlo;
+        assert_eq!(ir.matches("stablehlo.logistic").count(), 1, "{ir}");
+    }
+}
+
+#[test]
 fn callable_derivatives_use_independent_formals_before_application() {
     for (source, expected) in [
         (
