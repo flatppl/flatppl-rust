@@ -1,4 +1,4 @@
-//! Size-bounded grouping for a verified scalar GPU scan.
+//! Size-bounded grouping for verified ordered GPU scans.
 
 use crate::{RulePolicy, engine::integer_plan_rows};
 
@@ -12,23 +12,30 @@ pub fn ordered_scan_width(length: u64, body_nodes: usize) -> u64 {
 
 /// Choose a block width using the caller's egglog rules.
 pub fn ordered_scan_width_with_rules(length: u64, body_nodes: usize, rules: &RulePolicy) -> u64 {
-    const ORIGINAL: u64 = 4;
     if length < 128 || !(1..=48).contains(&body_nodes) {
-        return ORIGINAL;
+        return 4;
     }
-    let Ok(length) = i64::try_from(length) else {
-        return ORIGINAL;
-    };
-    let Some(plans) = integer_plan_rows(
+    block_width("ordered-scalar-scan", length, body_nodes, rules).unwrap_or(4)
+}
+
+/// Group a short vector carry only when the extra steps fit the code budget.
+pub fn ordered_vector_width_with_rules(length: u64, body_nodes: usize, rules: &RulePolicy) -> u64 {
+    if length < 32 || !(1..=512).contains(&body_nodes) {
+        return 1;
+    }
+    block_width("ordered-vector-scan", length, body_nodes, rules).unwrap_or(1)
+}
+
+fn block_width(kind: &str, length: u64, body_nodes: usize, rules: &RulePolicy) -> Option<u64> {
+    let length = i64::try_from(length).ok()?;
+    let plans = integer_plan_rows(
         "ordered_scan.egg",
         RULES,
         "ordered-scan",
-        &[("ordered-scalar-scan", &[length, body_nodes as i64])],
+        &[(kind, &[length, body_nodes as i64])],
         "ordered-block-choice",
         rules,
-    ) else {
-        return ORIGINAL;
-    };
+    )?;
     plans
         .iter()
         .filter_map(|plan| match plan.as_slice() {
@@ -36,7 +43,6 @@ pub fn ordered_scan_width_with_rules(length: u64, body_nodes: usize, rules: &Rul
             _ => None,
         })
         .max()
-        .unwrap_or(ORIGINAL)
 }
 
 /// Use a counter-derived item for a fixed integer sequence in an ordered GPU scan.
@@ -81,7 +87,20 @@ pub fn plan_ordered_scan_index_with_rules(
 
 #[cfg(test)]
 mod tests {
-    use super::plan_ordered_scan_index;
+    use super::{RulePolicy, ordered_vector_width_with_rules, plan_ordered_scan_index};
+
+    #[test]
+    fn vector_blocks_budget_the_unrolled_tail_and_obey_rule_selection() {
+        let width =
+            |length, nodes| ordered_vector_width_with_rules(length, nodes, &RulePolicy::default());
+        assert_eq!(width(31, 1), 1);
+        assert_eq!(width(32, 250), 4);
+        assert_eq!(width(33, 250), 2);
+        assert_eq!(width(33, 400), 1);
+        assert_eq!(width(128, 40), 8);
+        let disabled = RulePolicy::new(&["ordered-scan.choose-vector-width"], &[]).unwrap();
+        assert_eq!(ordered_vector_width_with_rules(128, 40, &disabled), 1);
+    }
 
     #[test]
     fn range_plan_requires_an_ordered_block_and_matching_interval() {

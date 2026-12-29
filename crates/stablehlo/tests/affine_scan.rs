@@ -230,12 +230,27 @@ fn long_elementary_scalar_gpu_scans_widen_and_keep_the_exact_tail() {
 }
 
 #[test]
+fn compact_gpu_vector_scans_group_steps_for_history_and_terminal_state() {
+    let prefix = "seed = elementof(cartpow(reals,11))\n\
+                  xs = elementof(cartpow(reals,181))\n\
+                  states = scan((s,x) -> tanh.(s .+ x), seed, xs)\n\
+                  inputs = (seed,xs)\n";
+    for result in ["sum(states[181])", "sum(states[23]) + sum(states[181])"] {
+        let source = format!("{prefix}outputs = {result}");
+        for (target, steps) in [(Target::Cpu, 1), (Target::Gpu, 8 + 5)] {
+            let ir = emit(&source, target);
+            assert_eq!(ir.matches("stablehlo.tanh").count(), steps, "{ir}");
+        }
+    }
+}
+
+#[test]
 fn empty_and_large_state_scans_keep_their_existing_lowering() {
     let empty = "seed = elementof(reals)\n\
                  xs = filter(x -> x > 10.0, [1.0,2.0])\n\
                  states = scan((s,x) -> tanh(s+x), seed, xs)\n\
                  inputs = seed\noutputs = sum(states)";
-    let large = "seed = elementof(cartpow(reals,9))\n\
+    let large = "seed = elementof(cartpow(reals,17))\n\
                  xs = elementof(cartpow(reals,35))\n\
                  states = scan((s,x) -> tanh.(s .+ x), seed, xs)\n\
                  inputs = (seed,xs)\noutputs = sum(states[35])";

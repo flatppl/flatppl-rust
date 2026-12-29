@@ -27,8 +27,8 @@ pub use matrix_projection::{
     plan_matrix_projection_with_rules, plan_selected_product,
 };
 pub use ordered_scan::{
-    ordered_scan_width, ordered_scan_width_with_rules, plan_ordered_scan_index,
-    plan_ordered_scan_index_with_rules,
+    ordered_scan_width, ordered_scan_width_with_rules, ordered_vector_width_with_rules,
+    plan_ordered_scan_index, plan_ordered_scan_index_with_rules,
 };
 pub use policy::{
     RuleInfo, RulePolicy, RuleSelector, UnknownRuleSelector, available_passes, available_rules,

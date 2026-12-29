@@ -969,12 +969,11 @@ impl Emitter<'_> {
             debug_assert!(!terminal && selected.is_none());
             buffers = values;
         } else if n > first {
-            let width = if terminal || reduce {
+            let width = if reduce {
                 1
             } else {
-                self.scan_block_width(body, &state, xs, n)
+                self.scan_block_width(body, &state, xs, n, terminal)
             };
-            debug_assert!(!terminal || width == 1);
             let index_range = if !reduce
                 && !self.target.serial_scans()
                 && !self.host_batch
@@ -1314,18 +1313,27 @@ impl Emitter<'_> {
         state: &Components,
         xs: &Components,
         length: u64,
+        terminal: bool,
     ) -> u64 {
-        let compact_state = |v: &Value| {
-            v.elem == ElemKind::Real
-                && (v.ty == MlirTy::Scalar
-                    || matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [Some(1..=8)])))
-        };
-        let compact_items = |v: &Value| matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [_] | [_, Some(1..=8)]));
         if self.target.serial_scans()
             || length < 32
             || !self.call_frame.is_empty()
             || self.region_depth != 0
-            || state.values.len() > 4
+        {
+            return 1;
+        }
+        // A vector pullback also carries the accumulated parameter derivatives.
+        // Keep scalar scans on their existing schedule.
+        let vector = state.values.iter().any(|v| v.ty != MlirTy::Scalar);
+        let (max_fields, max_nodes) = if vector { (8, 512) } else { (4, 48) };
+        let compact_state = |v: &Value| {
+            v.elem == ElemKind::Real
+                && (v.ty == MlirTy::Scalar
+                    || matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [Some(1..=16)])))
+        };
+        let compact_items = |v: &Value| matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [_] | [_, Some(1..=8)]));
+        if (!vector && terminal)
+            || state.values.len() > max_fields
             || xs.values.len() > 4
             || !state.values.iter().all(compact_state)
             || !xs.values.iter().all(compact_items)
@@ -1341,19 +1349,18 @@ impl Emitter<'_> {
                     && matches!(&value.ty, MlirTy::Ranked(dims) if dims.len() == 1));
         // Bound repeated code and skip nested loops. Already-bound operands
         // are captured once in the enclosing function.
-        const MAX_NODES: usize = 48;
         let mut pending = vec![body];
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
             if self.memo.contains_key(&id) || !seen.insert(id) {
                 continue;
             }
-            if seen.len() > MAX_NODES {
+            if seen.len() > max_nodes {
                 return 1;
             }
             let node = self.m.node(id);
             if let Node::Call(call) = node {
-                if call.args.len() + call.named.len() > MAX_NODES {
+                if call.args.len() + call.named.len() > max_nodes {
                     return 1;
                 }
                 if matches!(
@@ -1370,14 +1377,16 @@ impl Emitter<'_> {
                 pending.push(target);
             }
         }
-        if allow_wide {
+        if vector {
+            flatppl_optimise::ordered_vector_width_with_rules(length, seen.len(), &self.rules)
+        } else if allow_wide {
             flatppl_optimise::ordered_scan_width_with_rules(length, seen.len(), &self.rules)
         } else {
             4
         }
     }
 
-    /// Widen only elementary arithmetic and statically named field reads. In
+    /// Widen scalar loops only for arithmetic and statically named field reads. In
     /// particular, indexing, checked operations and opaque callbacks keep the
     /// existing four-step plan.
     fn simple_scan_call(&self, call: &Call) -> bool {
