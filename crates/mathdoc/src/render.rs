@@ -405,6 +405,7 @@ fn owning_binding(module: &Module, node: NodeId) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::Math;
 
     #[test]
     fn untyped_tilt_keeps_its_measure_kind() {
@@ -591,6 +592,66 @@ mod tests {
                 "second_coefficient",
                 "third_coefficient"
             ]
+        );
+    }
+
+    #[test]
+    fn a_script_applies_to_the_whole_of_its_base() {
+        let src = "a = elementof(reals)\nb = elementof(posreals)\nlog_s = elementof(reals)\nv_sq = elementof(posreals)\nx = elementof(cartpow(reals, 3))\nf(t) = 2 * t\nfrac = (a / b)^2\nindexed = (x / b)[2]\ncases = ifelse(a > 0, a, b)^2\ntiny = Normal(0, 1e-5)\nlogname = log_s^2\nsquared = v_sq^2\ndensity = logdensityof(Normal(0, 1), a)^2\nfamily = transpose(f.(x))\nfactor = 2 * (a / b)\nterm = a / b + 1\nroot = sqrt(a / b)^2\ncall = exp(a)^2";
+        let r = render_source(src, "m.flatppl", &HashMap::new()).expect("renders");
+        let rhs = |name: &str| {
+            let b = r.bindings.iter().find(|b| b.name == name).unwrap();
+            &b.statement.rhs
+        };
+        for (name, tex) in [
+            ("frac", r"{\left(\frac{a}{b}\right)}^{2}"),
+            ("indexed", r"{\left(\frac{x}{b}\right)}_{2}"),
+            (
+                "cases",
+                r"{\left(\begin{cases}a & \text{if }a > 0 \\ b & \text{otherwise}\end{cases}\right)}^{2}",
+            ),
+            (
+                "tiny",
+                r"\mathcal{N}\left(0, {\left(1 \cdot {10}^{- 5}\right)}^{2}\right)",
+            ),
+            ("logname", r"{\left(\log s\right)}^{2}"),
+            ("squared", r"{\left({v}^{2}\right)}^{2}"),
+            (
+                "density",
+                r"{\left(\operatorname{log} p_{\mathcal{N}\left(0, 1\right)}\left(a\right)\right)}^{2}",
+            ),
+            ("factor", r"2 \cdot \frac{a}{b}"),
+            ("term", r"\frac{a}{b} + 1"),
+            ("root", r"{\sqrt{\frac{a}{b}}}^{2}"),
+            ("call", r"{\operatorname{exp}\left(a\right)}^{2}"),
+        ] {
+            assert_eq!(crate::tex::expr(rhs(name)), tex, "{name}");
+        }
+        let family = crate::tex::expr(rhs("family"));
+        assert!(family.starts_with(r"{\left(\left("), "{family}");
+        assert_eq!(
+            crate::typst::expr(rhs("frac")),
+            r"attach(lr(\( frac(a, b) \)), tr: 2)"
+        );
+        assert_eq!(
+            crate::typst::expr(rhs("indexed")),
+            r"attach(lr(\( frac(x, b) \)), br: 2)"
+        );
+        for (name, script) in [("frac", "msup"), ("indexed", "msub")] {
+            let m = crate::mathml::expr(rhs(name));
+            assert!(
+                m.starts_with(&format!("<{script}><mrow><mo>(</mo><mfrac>")),
+                "{m}"
+            );
+        }
+        let both = Math::SubSup(
+            Box::new(Math::frac(Math::binding("a"), Math::binding("b"))),
+            Box::new(Math::int(1)),
+            Box::new(Math::int(2)),
+        );
+        assert_eq!(
+            crate::tex::expr(&both),
+            r"{\left(\frac{a}{b}\right)}_{1}^{2}"
         );
     }
 

@@ -129,6 +129,28 @@ pub fn display_name(name: &str) -> DisplayName {
     }
 }
 
+/// The compact form of a name: a word head takes subscripts too, so
+/// `counts_data` reads counts_{data}. Every other name keeps the rules of
+/// [`display_name`], and so does a name with two markers: `log_sigma_sq`
+/// split at its underscores would read as a logarithm to base σ.
+pub(crate) fn compact_name(name: &str) -> DisplayName {
+    let mut shown = display_name(name);
+    let Atom::Word(word) = &shown.head else {
+        return shown;
+    };
+    if shown.wrap.is_none() && strip_marker(name).is_some() {
+        return shown;
+    }
+    let mut parts = word.split('_').map(str::to_string).collect::<Vec<_>>();
+    if parts.iter().any(String::is_empty) {
+        return shown;
+    }
+    let subs = parts.split_off(1);
+    shown.subs = subs.iter().map(|s| classify_segment(s)).collect();
+    shown.head = Atom::Word(parts.remove(0));
+    shown
+}
+
 /// The segment rules: a Greek or single-letter head takes subscripts from its
 /// trailing digits and underscore segments. `None` for a word head or a
 /// doubled underscore, which print as written.
@@ -328,6 +350,32 @@ mod tests {
             "poly6",
         ] {
             assert_eq!(dn(name), DisplayName::word(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn compact_names_keep_whole_words() {
+        let word = |s: &str| Word(s.into());
+        for (name, head, subs) in [
+            ("counts_data", word("counts"), vec![word("data")]),
+            (
+                "luminosity_pb_inv",
+                word("luminosity"),
+                vec![word("pb"), word("inv")],
+            ),
+            ("mcstat_0", word("mcstat"), vec![Digits("0".into())]),
+            ("rate_mu", word("rate"), vec![Greek('μ')]),
+            ("observations", word("observations"), vec![]),
+            ("theta_1", Greek('θ'), vec![Digits("1".into())]),
+        ] {
+            assert_eq!(compact_name(name), DisplayName::new(head, subs), "{name}");
+        }
+        assert_eq!(
+            compact_name("log_cell_rate"),
+            DisplayName::new(word("cell"), vec![word("rate")]).wrapped(Wrap::Log)
+        );
+        for name in ["log_sigma_sq", "cell__rate", "cell_", "_cell_rate"] {
+            assert_eq!(compact_name(name), DisplayName::word(name), "{name}");
         }
     }
 
