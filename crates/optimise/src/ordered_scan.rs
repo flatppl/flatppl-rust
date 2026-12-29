@@ -64,7 +64,7 @@ pub fn plan_ordered_scan_index_with_rules(
     width: u64,
     rules: &RulePolicy,
 ) -> Option<(i64, i64)> {
-    last.checked_sub(first)?;
+    last.checked_sub(first)?.checked_abs()?;
     let length = i64::try_from(length).ok()?;
     let width = i64::try_from(width).ok()?;
     integer_plan_rows(
@@ -106,6 +106,8 @@ mod tests {
     fn range_plan_requires_an_ordered_block_and_matching_interval() {
         assert_eq!(plan_ordered_scan_index(2, 500, 499, 4), Some((2, 500)));
         assert_eq!(plan_ordered_scan_index(-2, 32, 35, 4), Some((-2, 32)));
+        assert_eq!(plan_ordered_scan_index(32, -2, 35, 4), Some((32, -2)));
+        assert_eq!(plan_ordered_scan_index(32, -2, 34, 4), None);
         assert_eq!(plan_ordered_scan_index(2, 500, 499, 1), None);
         assert_eq!(plan_ordered_scan_index(2, 500, 500, 4), None);
         assert_eq!(plan_ordered_scan_index(1, 2, 2, 4), None);

@@ -39,7 +39,7 @@
 
 (ruleset ordered-scan-index)
 
-; The emitter proves the sequence has unit positive stride and fits the target
+; The emitter proves the sequence has stride +1 or -1 and fits the target
 ; integer width. Only an already-unrolled scan can reuse its block counter
 ; across several otherwise independent index-vector reads.
 (relation ordered-scan-range (i64 i64 i64))
@@ -49,6 +49,6 @@
        (ordered-scan-width length width)
        (> width 1)
        (<= width length)
-       (= (- last first) (- length 1)))
+       (= (abs (- last first)) (- length 1)))
       ((ordered-index-choice first last))
   :ruleset ordered-scan-index :name "ordered-scan-index.choose")

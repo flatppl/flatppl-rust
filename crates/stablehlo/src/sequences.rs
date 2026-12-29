@@ -1062,8 +1062,14 @@ impl Emitter<'_> {
                         item.clone()
                     };
                     if let Some((first, last)) = index_range {
-                        let item = e.scan_index_value(&index, first);
-                        scan_index = Some((item.ssa.clone(), first, last));
+                        let item = e.scan_index_value(&index, first, last);
+                        // Preserve producer bounds just as for a scan_row read.
+                        // Literal positions instead keep the checked lookup ABI.
+                        if let Some(&range) = e.index_ranges.get(&sequence.values[0].ssa) {
+                            e.set_range(&item, range);
+                        } else {
+                            scan_index = Some((item.ssa.clone(), first.min(last), first.max(last)));
+                        }
                         sequence_items.push(sequence.with_values(&[item]));
                         continue;
                     }
@@ -1482,28 +1488,38 @@ impl Emitter<'_> {
         if values.len() != len || len > super::constants::MAX_FOLDED_ELEMENTS {
             return None;
         }
-        let Scalar::Int(first) = values[0] else {
+        let (&Scalar::Int(first), &Scalar::Int(last)) = (&values[0], &values[len - 1]) else {
             return None;
         };
-        let last = first.checked_add(i64::try_from(len - 1).ok()?)?;
-        (self.int_fits(first)
-            && self.int_fits(last)
-            && values
-                .iter()
-                .zip(first..=last)
-                .all(|(value, expect)| matches!(value, Scalar::Int(i) if *i == expect)))
-        .then_some((first, last))
+        if first.abs_diff(last) != (len - 1) as u64 || !self.int_fits(first) || !self.int_fits(last)
+        {
+            return None;
+        }
+        let stride = if first > last { -1 } else { 1 };
+        values
+            .iter()
+            .zip(0..)
+            .all(|(value, i)| matches!(value, Scalar::Int(x) if *x == first + stride * i))
+            .then_some((first, last))
     }
 
-    fn scan_index_value(&mut self, position: &Value, first: i64) -> Value {
+    fn scan_index_value(&mut self, position: &Value, first: i64, last: i64) -> Value {
+        let descending = first > last;
         let first = self.int_value_const(first);
         let ty = position.ty.render(self.dtype, ElemKind::Int);
         // Even a constant tail position must retain the scan's runtime
         // out-of-bounds behavior when the full index range cannot be proved.
-        let ssa = self.pure(format!(
-            "stablehlo.add {}, {} : {ty}",
-            position.ssa, first.ssa
-        ));
+        let ssa = if descending {
+            self.pure(format!(
+                "stablehlo.subtract {}, {} : {ty}",
+                first.ssa, position.ssa
+            ))
+        } else {
+            self.pure(format!(
+                "stablehlo.add {}, {} : {ty}",
+                position.ssa, first.ssa
+            ))
+        };
         Value {
             ssa,
             ty: MlirTy::Scalar,
