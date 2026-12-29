@@ -2905,6 +2905,11 @@ impl<'m> Emitter<'m> {
         let Some(([m, k], axis)) = plan else {
             return Ok(None);
         };
+        // A short row reduction can add a GPU kernel and a materialized
+        // update buffer. Scatter directly below one block of updates.
+        if self.target == crate::Target::Gpu && axis == 1 && m * k < 1024 {
+            return Ok(None);
+        }
         let source = source.cloned();
         let matrix = self.reshape(values, MlirTy::Ranked(vec![Some(m), Some(k)]));
         let updates = self.reduce_axis("stablehlo.add", "0.000000e+00", &matrix, axis);
