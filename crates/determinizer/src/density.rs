@@ -6797,12 +6797,17 @@ fn lower_normalize(
         // Dynamic bounds retain the existing explicit numerical-integral route.
     }
 
+    let start = m.node_count();
     if let Some(normalizer) = integral::mass(m, m_inner) {
         let log_z = normalizer?;
+        let checked = integral::log_mass_for_check(m, start, log_z);
         let density =
             lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
-        // The general mass route has the same domain as a closed-form
-        // sum, including mixtures with an implicit unit weight.
+        if checked != log_z {
+            // A failed lane keeps its NaN score and zero pullback.
+            let score = normalized_logdensity(m, density, log_z);
+            return Ok(with_normalizer_check(m, score, checked));
+        }
         return Ok(checked_mass_ratio(m, density, log_z));
     }
 
