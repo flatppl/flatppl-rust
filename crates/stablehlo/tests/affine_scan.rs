@@ -5,6 +5,15 @@ fn emit(source: &str, target: Target) -> String {
 }
 
 fn emit_with_dtype(source: &str, target: Target, dtype: Dtype) -> String {
+    emit_scan(source, target, dtype, true)
+}
+
+fn emit_scan(
+    source: &str,
+    target: Target,
+    dtype: Dtype,
+    restrict_enzyme_compatible: bool,
+) -> String {
     let mut module = flatppl_syntax::parse(source).expect("parse");
     let diagnostics = flatppl_infer::infer(&mut module);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -21,6 +30,7 @@ fn emit_with_dtype(source: &str, target: Target, dtype: Dtype) -> String {
         &EmitOptions {
             dtype,
             target,
+            restrict_enzyme_compatible,
             ..Default::default()
         },
     )
@@ -240,6 +250,30 @@ fn compact_gpu_vector_scans_group_steps_for_history_and_terminal_state() {
         for (target, steps) in [(Target::Cpu, 1), (Target::Gpu, 8 + 5)] {
             let ir = emit(&source, target);
             assert_eq!(ir.matches("stablehlo.tanh").count(), steps, "{ir}");
+        }
+    }
+}
+
+#[test]
+fn gpu_steps_keep_short_vectors_of_scalars_available_by_component() {
+    let source = "init = elementof(cartpow(reals,2))
+xs = elementof(cartpow(reals,128))
+step(s,t) = s .+ t .* [s[2], -sin(s[1])]
+states = scan(step,init,xs)
+inputs = (init,xs)
+outputs = sum(states[128])";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        for (target, enzyme, split) in [
+            (Target::Gpu, false, true),
+            (Target::Gpu, true, false),
+            (Target::Cpu, false, false),
+        ] {
+            let ir = emit_scan(source, target, dtype, enzyme);
+            assert!(ir.contains("stablehlo.while"), "{ir}");
+            let adds_vectors = ir
+                .lines()
+                .any(|line| line.contains(" = stablehlo.add ") && line.contains("tensor<2xf"));
+            assert_eq!(adds_vectors, !split, "{ir}");
         }
     }
 }

@@ -787,6 +787,29 @@ impl<'m> Emitter<'m> {
         if let Some(value) = self.fold_binary(op, a, b) {
             return value;
         }
+        // A loop step often reads these components again before storing the
+        // vector. Keeping them scalar avoids one GPU kernel per intermediate
+        // vector. Slicing a computed tensor can instead duplicate its producer.
+        if let Some(width) = self.step_width(a)
+            && matches!(
+                op,
+                "stablehlo.add" | "stablehlo.subtract" | "stablehlo.multiply" | "stablehlo.divide"
+            )
+            && self.batch_rank(a) == 0
+            && self.batch_rank(b) == 0
+            && ((self.known_rows.contains_key(&a.ssa) && self.simple_step_operand(b))
+                || (self.known_rows.contains_key(&b.ssa) && self.simple_step_operand(a)))
+        {
+            let rows = (0..width)
+                .map(|i| {
+                    let a = self.step_component(a, i);
+                    let b = self.step_component(b, i);
+                    self.emit_binary(op, &a, &b)
+                })
+                .collect::<Vec<_>>();
+            let v = self.vector(&rows);
+            return self.axes_view(&v, self.axes_of(a));
+        }
         // Scalar dots through slice/reshape chains crash Enzyme's adjoint.
         // Only products of two dynamic tensors need the dot lowering to
         // preserve zero-factor derivatives.
@@ -2331,14 +2354,47 @@ impl<'m> Emitter<'m> {
     /// tensor<1x3xf32>) -> tensor<2x3xf32>`).
     pub fn vector(&mut self, elems: &[Value]) -> Value {
         let value = self.vector_rows(elems);
-        // Rows are kept for unrolled scan histories only.
-        if self.unrolling > 0
+        if (self.unrolling > 0 || self.step_width(&value).is_some())
             && self.batch_rank(&value) == 0
             && elems.iter().all(|v| self.batch_rank(v) == 0)
         {
             self.remember_rows(&value, elems.to_vec());
         }
         value
+    }
+
+    fn step_width(&self, v: &Value) -> Option<u64> {
+        if self.region_depth == 0
+            || self.target != crate::Target::Gpu
+            || self.restrict_enzyme_compatible
+        {
+            return None;
+        }
+        match shape(&v.ty) {
+            [Some(n @ 2..=4)] if v.elem == ElemKind::Real => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn simple_step_operand(&self, v: &Value) -> bool {
+        self.known_rows.contains_key(&v.ssa)
+            || matches!(
+                self.pointwise.get(&v.ssa).map(|p| &p.op),
+                None | Some(Pointwise::Broadcast(..))
+            )
+    }
+
+    fn step_component(&mut self, v: &Value, i: u64) -> Value {
+        if let Some(row) = self.known_row(v, i) {
+            return row;
+        }
+        if let Some(Pointwise::Broadcast(scalar, _)) = self.pointwise.get(&v.ssa).map(|p| &p.op)
+            && scalar.ty == MlirTy::Scalar
+        {
+            return scalar.clone();
+        }
+        let row = self.slice(v, &[i], &[i + 1], &[1]);
+        self.reshape(&row, MlirTy::Scalar)
     }
 
     /// Remember the leading-axis rows of an unbatched tensor.
