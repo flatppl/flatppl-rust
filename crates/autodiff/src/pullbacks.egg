@@ -755,13 +755,22 @@
   :ruleset pullbacks)
 
 ; The symmetric positive-definite covariance lives in its full matrix layout.
+(constructor MvNormalLower () Expr :unextractable)
+(constructor MvNormalInverseLower () Expr :unextractable)
 (constructor MvNormalSolve () Expr :unextractable)
 (constructor MvNormalCovariance () Expr :unextractable)
-(rewrite (MvNormalSolve) (Binary "linsolve" (Arg 1) (Binary "sub" (Arg 2) (Arg 0)))
+(rewrite (MvNormalLower) (Unary "lower_cholesky" (Arg 1)) :ruleset pullbacks)
+(rewrite (MvNormalInverseLower) (Unary "inv" (MvNormalLower)) :ruleset pullbacks)
+; Reuse L and the standardized residual from the score. Only a covariance
+; derivative needs the full precision matrix.
+(rewrite (MvNormalSolve)
+  (Binary "linsolve" (Unary "transpose" (MvNormalLower))
+    (Binary "linsolve" (MvNormalLower) (Binary "sub" (Arg 2) (Arg 0))))
   :ruleset pullbacks)
 (rewrite (MvNormalCovariance)
   (Binary "mul" (Real 0.5)
-    (Binary "sub" (Unary "self_outer" (MvNormalSolve)) (Unary "inv" (Arg 1))))
+    (Binary "sub" (Unary "self_outer" (MvNormalSolve))
+      (Binary "mul" (Unary "transpose" (MvNormalInverseLower)) (MvNormalInverseLower))))
   :ruleset pullbacks)
 (rewrite (Pullback "MvNormal log density" 3 0)
   (Binary "mul" (Bar) (MvNormalSolve)) :ruleset pullbacks)

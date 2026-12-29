@@ -3526,7 +3526,6 @@ impl<'m> Emitter<'m> {
     // ---- matrix helpers -----------------------------------------------------
 
     /// Lower Cholesky factor with the input's matrix-cell and batch shapes.
-    /// Enzyme-restricted small matrices use arithmetic decomposition.
     pub fn cholesky(&mut self, a: &Value) -> Value {
         let a = if self.restrict_enzyme_compatible {
             // Retain the symmetric cotangent even when the native op reads one
@@ -3543,30 +3542,24 @@ impl<'m> Emitter<'m> {
         } else {
             a.clone()
         };
-        // Tiny CPU gradients favor arithmetic over native adjoint solve calls.
-        let limit = match self.target {
-            crate::Target::Cpu => 2,
-            crate::Target::Gpu => MATRIX_UNROLL_LIMIT,
-        };
-        if self.decompose_small_matrix(&a, limit) {
-            return self.cholesky_decomposed(&a);
-        }
-        self.native_cholesky(&a)
+        self.cholesky_factor(&a)
     }
 
-    /// Leading axes of `a` are batch dimensions of the native factorization.
-    pub(super) fn native_cholesky(&mut self, a: &Value) -> Value {
-        let ssa = self.fresh();
-        let ty_text = a.ty.render(self.dtype, a.elem);
-        self.push(&format!(
-            "{ssa} = stablehlo.cholesky {}, lower = true : {ty_text}",
-            a.ssa
-        ));
-        self.remember_axes(&ssa, self.axes_of(a));
-        let result = Value {
-            ssa,
-            ty: a.ty.clone(),
-            elem: ElemKind::Real,
+    /// Keep the factor identifiable for subsequent solves even when unrolled.
+    pub(super) fn cholesky_factor(&mut self, a: &Value) -> Value {
+        let result = if self.decompose_small_matrix(a) {
+            self.cholesky_decomposed(a)
+        } else {
+            let ty_text = a.ty.render(self.dtype, a.elem);
+            let ssa = self.pure_like(
+                format!("stablehlo.cholesky {}, lower = true : {ty_text}", a.ssa),
+                a,
+            );
+            Value {
+                ssa,
+                ty: a.ty.clone(),
+                elem: ElemKind::Real,
+            }
         };
         self.remember_pointwise(&result.ssa, &result, Pointwise::Cholesky(a.clone()));
         result
@@ -3951,15 +3944,10 @@ impl<'m> Emitter<'m> {
     }
 
     /// Solve `l @ y = b` for matrix cells `[n, n]` and `[n, k]`, preserving
-    /// the RHS shape. Enzyme-restricted small GPU matrices use unrolled
-    /// forward substitution. Tiny CPU matrices with two RHS columns use the
-    /// same arithmetic decomposition.
+    /// the RHS shape.
     pub fn tri_solve(&mut self, l: &Value, b: &Value) -> Value {
         let (l, b) = self.broadcast_batches(l, b);
-        if self.decompose_tri_solve(&l, *shape(&b.ty).last().unwrap()) {
-            return self.tri_solve_decomposed(&l, &b);
-        }
-        self.native_tri_solve(&l, &b, false, true)
+        self.tri_solve_matrix(&l, &b, false, true)
     }
 
     /// Solve `l @ y = b` for vector cells `[n]`. On CPU the native form solves
@@ -3968,51 +3956,47 @@ impl<'m> Emitter<'m> {
     /// which measured faster for A100 gradients.
     pub fn tri_solve_vector(&mut self, l: &Value, b: &Value, n: u64) -> Value {
         let vector = MlirTy::Ranked(vec![Some(n)]);
-        if self.target == crate::Target::Gpu || self.decompose_tri_solve(l, Some(1)) {
+        if self.target == crate::Target::Gpu {
             let column = self.reshape_cell(b, MlirTy::Ranked(vec![Some(n), Some(1)]));
             let y = self.tri_solve(l, &column);
             return self.reshape_cell(&y, vector);
         }
         let row = self.reshape_cell(b, MlirTy::Ranked(vec![Some(1), Some(n)]));
         let (l, row) = self.broadcast_batches(l, &row);
-        let y = self.native_tri_solve(&l, &row, true, true);
+        let y = self.tri_solve_matrix(&l, &row, true, true);
         self.reshape_cell(&y, vector)
-    }
-
-    fn decompose_tri_solve(&self, l: &Value, rhs_columns: Option<u64>) -> bool {
-        let limit = match self.target {
-            crate::Target::Cpu => 2,
-            crate::Target::Gpu => MATRIX_UNROLL_LIMIT,
-        };
-        // Native vector solves let mapped points fold into shared RHS columns.
-        self.decompose_small_matrix(l, limit)
-            && (self.target == crate::Target::Gpu || rhs_columns == Some(2))
     }
 
     /// `right_side` solves `x @ l^T = b`, the transpose of `l @ x^T = b^T`.
     /// `l` and `b` share their leading batch dimensions.
-    pub(super) fn native_tri_solve(
+    pub(super) fn tri_solve_matrix(
         &mut self,
         l: &Value,
         b: &Value,
         right_side: bool,
         lower: bool,
     ) -> Value {
+        // Avoid kernel launches on small GPU cells. CPU vector solves stay
+        // native so that mapped points can share the right-hand side.
+        if !right_side
+            && self.decompose_small_matrix(l)
+            && (self.target == crate::Target::Gpu || shape(&b.ty).last() == Some(&Some(2)))
+        {
+            return self.tri_solve_decomposed(l, b, lower);
+        }
         let (left_side, transpose) = if right_side {
             ("false", "TRANSPOSE")
         } else {
             ("true", "NO_TRANSPOSE")
         };
-        let ssa = self.fresh();
         let l_ty = l.ty.render(self.dtype, l.elem);
         let b_ty = b.ty.render(self.dtype, b.elem);
         let result_ty = b.ty.clone();
         let result_ty_text = result_ty.render(self.dtype, ElemKind::Real);
-        self.push(&format!(
-            "{ssa} = \"stablehlo.triangular_solve\"({}, {}) <{{left_side = {left_side}, lower = {lower}, unit_diagonal = false, transpose_a = #stablehlo<transpose {transpose}>}}> : ({l_ty}, {b_ty}) -> {result_ty_text}",
+        let ssa = self.pure_like(format!(
+            "\"stablehlo.triangular_solve\"({}, {}) <{{left_side = {left_side}, lower = {lower}, unit_diagonal = false, transpose_a = #stablehlo<transpose {transpose}>}}> : ({l_ty}, {b_ty}) -> {result_ty_text}",
             l.ssa, b.ssa
-        ));
-        self.remember_axes(&ssa, self.axes_of(b));
+        ), b);
         let result = Value {
             ssa,
             ty: result_ty,
