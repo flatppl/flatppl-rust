@@ -517,6 +517,8 @@ fn event_layout(ty: &Type) -> Option<(EventLayout, u32)> {
 struct Event {
     layout: EventLayout,
     cells: Vec<Cell>,
+    /// Original nested rows, if the columns are still a complete input.
+    rows: Option<NodeId>,
 }
 
 impl Event {
@@ -524,6 +526,7 @@ impl Event {
         Self {
             layout: EventLayout::Vector,
             cells,
+            rows: None,
         }
     }
 
@@ -617,7 +620,11 @@ impl Scope<'_> {
     fn array_operand(&mut self, value: NodeId, shape: &[Dim], elem: &Type) -> Option<Operand> {
         if let Some((layout, width)) = event_layout(elem) {
             let cells = self.nested_components(value, shape, layout, width)?;
-            return Some(Operand::Vector(Event { layout, cells }));
+            return Some(Operand::Vector(Event {
+                layout,
+                cells,
+                rows: (layout == EventLayout::Vector && shape.len() == 1).then_some(value),
+            }));
         }
         let [Dim::Static(rows)] = *shape else {
             return None;
@@ -1002,6 +1009,7 @@ impl Scope<'_> {
             Event {
                 layout,
                 cells: event_components(self.module, node, layout, width),
+                rows: None,
             }
         } else {
             match self.module.node(node) {
@@ -1243,7 +1251,11 @@ impl Scope<'_> {
                     self.score(tag, fields, observation)
                 })
                 .collect::<Option<_>>()?;
-            return Some(Event { layout, cells });
+            return Some(Event {
+                layout,
+                cells,
+                rows: None,
+            });
         }
         if !pointwise(name) {
             return None;
@@ -1266,10 +1278,18 @@ impl Scope<'_> {
                 self.pointwise_call(name, args)
             })
             .collect::<Option<_>>()?;
-        Some(Event { layout, cells })
+        Some(Event {
+            layout,
+            cells,
+            rows: None,
+        })
     }
 
-    fn apply_vector_callable(&mut self, function: NodeId, args: &[NodeId]) -> Option<Event> {
+    fn vector_callable(
+        &mut self,
+        function: NodeId,
+        args: &[NodeId],
+    ) -> Option<(NodeId, Vec<(Ref, Operand)>)> {
         self.check_nested_scope(function, 0)?;
         let callable = graph::expect_call(self.module, function, BuiltinId::Functionof)?;
         let Some(Inputs::Spec(entries)) = callable.inputs.as_ref() else {
@@ -1279,15 +1299,21 @@ impl Scope<'_> {
         let entries = entries.clone();
         let names: Vec<_> = entries.iter().map(|&(name, _)| name).collect();
         let args = bind_call_args(self.module, &names, args, &[], false)?;
-        let operands: Vec<_> = args
-            .into_iter()
-            .map(|arg| self.operand(arg))
+        let operands: Vec<_> = entries
+            .iter()
+            .zip(args)
+            .map(|((_, target), arg)| Some((*target, self.operand(arg)?)))
             .collect::<Option<_>>()?;
-        let (layout, width) = operand_shape(&operands)?;
+        Some((body, operands))
+    }
+
+    fn apply_vector_callable(&mut self, function: NodeId, args: &[NodeId]) -> Option<Event> {
+        let (body, operands) = self.vector_callable(function, args)?;
+        let (layout, width) = operand_shape(operands.iter().map(|(_, op)| op))?;
         let mut result = Vec::with_capacity(width);
         for index in 0..width {
             let mut nested = Scope::new(self.module, self.inputs);
-            for ((_, target), operand) in entries.iter().zip(&operands) {
+            for (target, operand) in &operands {
                 nested
                     .bound
                     .push((*target, Operand::Scalar(operand.item(index)?)));
@@ -1299,6 +1325,7 @@ impl Scope<'_> {
         Some(Event {
             layout,
             cells: result,
+            rows: None,
         })
     }
 
@@ -1493,11 +1520,99 @@ impl Scope<'_> {
         let [values] = *args else {
             return None;
         };
+        if let Some(result) = self.sum_callback(values) {
+            return Some(result);
+        }
         let mut terms = self.vector(values)?.cells.into_iter();
         let first = terms.next()?;
         terms.try_fold(first, |a, b| {
             self.pointwise_call(BuiltinId::Add, vec![a, b])
         })
+    }
+
+    // Lift a nested sum as one matrix operation. Unrolling a callback
+    // duplicates its forward and reverse graphs for each event component.
+    fn sum_callback(&mut self, values: NodeId) -> Option<Cell> {
+        let call = graph::expect_call(
+            self.module,
+            self.resolve_structure(values),
+            BuiltinId::Broadcast,
+        )?;
+        if !call.named.is_empty() || call.inputs.is_some() {
+            return None;
+        }
+        let args = call.args.clone();
+        let (&head, args) = args.split_first()?;
+        let (body, operands) = self.vector_callable(self.resolve_structure(head), args)?;
+        let (EventLayout::Vector, width) =
+            operand_shape(operands.iter().map(|(_, operand)| operand))?
+        else {
+            return None;
+        };
+        // For short events, expanding the columns avoids the cost of a
+        // separate reduction in the derivative.
+        if width < 16 {
+            return None;
+        }
+        let mut nested = Scope::new(self.module, self.inputs);
+        for (reference, operand) in operands {
+            let matrix = nested.matrix_operand(operand)?;
+            nested.bound.push((reference, Operand::Scalar(matrix)));
+        }
+        let result = nested.expression(body)?;
+        let [rows, Dim::Static(cols)] = *result.shape.as_slice() else {
+            return None;
+        };
+        if cols as usize != width {
+            return None;
+        }
+        self.retain_primal |= nested.retain_primal;
+        self.shared.extend(nested.shared);
+        let value = tensor::reduce_rows(self.module, BuiltinId::Sum, result.value);
+        Some(Cell {
+            value,
+            shape: vec![rows],
+        })
+    }
+
+    fn matrix_operand(&mut self, operand: Operand) -> Option<Cell> {
+        if let Operand::Vector(event) = &operand
+            && event.cells.len() > 1
+        {
+            let rows = event.rows?;
+            let Type::Array { shape, .. } = self.module.type_of(rows)? else {
+                return None;
+            };
+            let [count] = **shape else {
+                return None;
+            };
+            let cols = u32::try_from(event.cells.len()).ok()?;
+            let value = graph::call(self.module, BuiltinId::Rowstack, &[rows]);
+            return Some(Cell {
+                value,
+                shape: vec![count, Dim::Static(cols)],
+            });
+        }
+        let mut cell = operand.item(0)?;
+        if cell.shape.is_empty() {
+            return Some(cell);
+        }
+        if cell.shape.len() != 1 {
+            return None;
+        }
+        let zero = tensor::int(self.module, 0);
+        let one = tensor::int(self.module, 1);
+        // Keep a logit or log-rate parameter visible to density derivatives.
+        let source = resolve_unpromoted(self.module, self.inputs, cell.value).unwrap_or(cell.value);
+        cell.value = match crate::pointwise_call(self.module, source) {
+            Some((link @ (BuiltinId::Exp | BuiltinId::Invlogit), &[arg], true)) => {
+                let promoted = graph::call(self.module, BuiltinId::Addaxes, &[arg, zero, one]);
+                tensor::broadcast(self.module, link, &[promoted])
+            }
+            _ => graph::call(self.module, BuiltinId::Addaxes, &[cell.value, zero, one]),
+        };
+        cell.shape.push(Dim::Static(1));
+        Some(cell)
     }
 
     fn inner_product(&mut self, args: &[NodeId]) -> Option<Cell> {
@@ -1892,7 +2007,9 @@ fn negative_infinity(module: &mut Module) -> NodeId {
     graph::call(module, BuiltinId::Neg, &[inf])
 }
 
-fn operand_shape(operands: &[Operand]) -> Option<(EventLayout, usize)> {
+fn operand_shape<'a>(
+    operands: impl IntoIterator<Item = &'a Operand>,
+) -> Option<(EventLayout, usize)> {
     let mut shape = None;
     for item in operands {
         let Operand::Vector(event) = item else {

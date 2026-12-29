@@ -2824,7 +2824,13 @@ fn binomial_mass(
     };
     let prob = match success_parameter {
         Success::Logit(logit) => {
-            let safe = e.select(&supported, &logit, &zero);
+            // A select would expand shared logits to the observation shape
+            // before computing the two nonlinear terms.
+            let safe = if e.always_true(&supported) {
+                logit
+            } else {
+                e.select(&supported, &logit, &zero)
+            };
             let term = binomial_logit_score(e, &safe, &v, &n_minus_k);
             let score = e.add(&log_choose_nk, &term);
             return Ok(outside_count_support(e, &supported, &score));

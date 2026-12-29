@@ -907,6 +907,12 @@ impl Emitter<'_> {
         self.folded_constant(values, a.ty.clone(), self.axes_of(a))
     }
 
+    pub(crate) fn always_true(&self, value: &Value) -> bool {
+        self.constants.get(&value.ssa).is_some_and(|values| {
+            !values.is_empty() && values.iter().all(|v| matches!(v, Scalar::Bool(true)))
+        })
+    }
+
     pub(super) fn fold_select(&mut self, c: &Value, a: &Value, b: &Value) -> Option<Value> {
         if c.ty != MlirTy::Scalar && c.ty != a.ty {
             return None;
