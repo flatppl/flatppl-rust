@@ -61,6 +61,8 @@ fn in_bounds_scan_positions_keep_the_status_signature_and_skip_the_lookup_check(
         for (indices, lookup) in [
             (positions(2..=36), "get(data, j)"),
             (positions(0..35), "get0(data, j)"),
+            (positions((2..=36).rev()), "get(data, j)"),
+            (positions((0..35).rev()), "get0(data, j)"),
         ] {
             let model = source(&indices, lookup, 36, "x");
             let cpu = emit(&model, Target::Cpu, dtype);
@@ -72,6 +74,20 @@ fn in_bounds_scan_positions_keep_the_status_signature_and_skip_the_lookup_check(
             assert!(!reads_position_vector(&gpu, 35, index_type), "{gpu}");
             assert!(cpu.contains("stablehlo.compare GE"), "{cpu}");
             assert!(!gpu.contains("stablehlo.compare GE"), "{gpu}");
+        }
+    }
+}
+
+#[test]
+fn consecutive_scan_indices_keep_their_proven_bounds() {
+    for indices in ["indicesof(zeros(35))", "reverse(indicesof(zeros(35)))"] {
+        let model = source(indices, "get(data, j)", 35, "x");
+        for (dtype, index_type) in [(Dtype::F32, "i32"), (Dtype::F64, "i64")] {
+            let cpu = emit(&model, Target::Cpu, dtype);
+            let gpu = emit(&model, Target::Gpu, dtype);
+            assert_eq!(signature(&cpu), signature(&gpu));
+            assert!(!gpu.contains("flatppl.runtime_status"), "{gpu}");
+            assert!(!reads_position_vector(&gpu, 35, index_type), "{gpu}");
         }
     }
 }
@@ -89,7 +105,11 @@ fn a_scan_without_dynamic_lookup_keeps_its_status_free_signature() {
 #[test]
 fn unproved_positions_and_single_step_scans_keep_the_position_reads() {
     for (indices, length, inputs) in [
-        (positions((2..=36).rev()), 35, "x"),
+        (
+            positions((2..=36).rev().map(|i| if i == 17 { 18 } else { i })),
+            35,
+            "x",
+        ),
         (positions((1..=36).filter(|i| *i != 2)), 35, "x"),
         (positions(std::iter::once(1).chain(1..=34)), 35, "x"),
         ("[1, 2, 3]".to_string(), 3, "x"),
@@ -109,7 +129,11 @@ fn unproved_positions_and_single_step_scans_keep_the_position_reads() {
 
 #[test]
 fn out_of_bounds_scan_positions_remain_runtime_errors_in_the_tail() {
-    for indices in [positions(-2..33), positions(3..=37)] {
+    for indices in [
+        positions(-2..33),
+        positions(3..=37),
+        positions((-2..33).rev()),
+    ] {
         let model = source(&indices, "get(data, j)", 36, "x");
         let cpu = emit(&model, Target::Cpu, Dtype::F64);
         let gpu = emit(&model, Target::Gpu, Dtype::F64);
