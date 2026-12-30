@@ -37,6 +37,20 @@ fn evaluates_logit(line: &str) -> bool {
 }
 
 #[test]
+fn a_common_guard_applies_after_the_sum_only_for_a_uniform_predicate() {
+    let source = "x = elementof(cartpow(reals, 16))\ng = elementof(reals)\n\
+        inputs = (x,g)\noutputs = sum(ifelse.(g > 0.0, exp.(x), 0.0))";
+    for (guard, scalar) in [("g > 0.0", true), ("x .> g", false)] {
+        let ir = emit(&source.replace("g > 0.0", guard), Dtype::F64);
+        let select = ir
+            .lines()
+            .find(|line| line.contains("stablehlo.select"))
+            .unwrap();
+        assert_eq!(select.contains("-> tensor<f64>"), scalar, "{ir}");
+    }
+}
+
+#[test]
 fn fixed_negative_binomial_counts_share_the_shape_normalizer() {
     let source = "k=[8,15]\na=elementof(cartpow(posreals,2))\nr=elementof(posreals)\n\
         inputs=(a,r)\noutputs=logdensityof(NegativeBinomial2.(a,r),k)";
@@ -59,6 +73,60 @@ fn fixed_negative_binomial_counts_share_the_shape_normalizer() {
     assert!(!guarded(
         &flatppl_stablehlo::emit(&model(source), Mode::LogDensity, &gpu).unwrap()
     ));
+}
+
+#[test]
+fn only_supported_binary_logit_sums_share_block_logarithms() {
+    let labels = format!("[{}1]", "1,0,".repeat(32));
+    let source = format!(
+        "x=elementof(cartpow(reals,65))\ny={labels}\ninputs=x\n\
+         outputs=logdensityof(Bernoulli.(invlogit.(x)),y)"
+    );
+    let blocked = |ir: &str| {
+        ir.lines()
+            .any(|line| line.contains("stablehlo.log_plus_one ") && line.contains("tensor<3xf"))
+    };
+    let ir = emit(&source, Dtype::F64);
+    assert!(blocked(&ir), "{ir}");
+    assert!(
+        !ir.lines()
+            .any(|line| line.contains("stablehlo.log ") && line.contains("65xf64"))
+    );
+    assert!(!blocked(&emit(&source, Dtype::F32)));
+    let gpu = EmitOptions {
+        dtype: Dtype::F64,
+        target: flatppl_stablehlo::Target::Gpu,
+        ..Default::default()
+    };
+    assert!(!blocked(
+        &flatppl_stablehlo::emit(&model(&source), Mode::LogDensity, &gpu).unwrap()
+    ));
+    for fallback in [
+        source.replace("inputs=x", "inputs=(x,y)"),
+        source.replace("[1,0,", "[1,2,"),
+        source.replace(
+            "logdensityof(Bernoulli.(invlogit.(x)),y)",
+            "builtin_logdensityof.(Bernoulli,broadcast(record,p=invlogit.(x)),y)",
+        ),
+    ] {
+        assert!(!blocked(&emit(&fallback, Dtype::F64)), "{fallback}");
+    }
+}
+
+#[test]
+fn matrix_logit_blocks_divide_the_observation_count_without_padding() {
+    let labels = format!("[{}]", ["[1,0,1,1,0,0]"; 8].join(","));
+    let source = format!(
+        "x=elementof(cartpow(reals,[8,6]))\ny=rowstack({labels})\ninputs=x\n\
+         outputs=logdensityof(Bernoulli.(invlogit.(x)),y)"
+    );
+    let ir = emit(&source, Dtype::F64);
+    assert!(!ir.contains("stablehlo.pad"), "{ir}");
+    assert!(
+        ir.lines()
+            .any(|line| line.contains("stablehlo.log_plus_one ") && line.contains("tensor<3xf64>")),
+        "{ir}"
+    );
 }
 
 #[test]

@@ -3524,7 +3524,7 @@ fn lower_weighted(
         _ => match crate::canon::folded_weight(m, w_scored) {
             Some(crate::canon::FoldedWeight::Zero) => return Ok(zero_log_density(m, base_density)),
             Some(crate::canon::FoldedWeight::Log(log)) => Some(log),
-            None if w_scored == w_node => exponential_argument(m, w_scored),
+            None if w_scored == w_node => linked_log_weight(m, w_scored),
             None => None,
         },
     };
@@ -4916,6 +4916,57 @@ fn sum_terms(m: &mut Module, terms: &[NodeId]) -> NodeId {
     graph::call(m, BuiltinId::Logsumexp, &[vector])
 }
 
+// At an atom with base probability P the mixture has mass (1-w) + w P.
+// Keep its difference from one for likely events, including P ≈ 1.
+fn complementary_atom_mass(m: &mut Module, w: NodeId, q: NodeId, score: NodeId) -> NodeId {
+    let p = graph::call(m, BuiltinId::Exp, &[score]);
+    let included = graph::call(m, BuiltinId::Mul, &[w, p]);
+    let mass = graph::call(m, BuiltinId::Add, &[q, included]);
+    // The correction above half a unit is at most a few rounding errors.
+    // Below half a unit use the direct sum of nonnegative terms.
+    let half = m.alloc(Node::Lit(Scalar::Real(0.5)));
+    let near = graph::call(m, BuiltinId::Ge, &[mass, half]);
+    let diff = graph::call(m, BuiltinId::Expm1, &[score]);
+    let delta = graph::call(m, BuiltinId::Mul, &[w, diff]);
+    let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
+    let rounded = graph::call(m, BuiltinId::Sub, &[mass, one]);
+    let error = graph::call(m, BuiltinId::Sub, &[delta, rounded]);
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    let error = graph::call(m, BuiltinId::Ifelse, &[near, error, zero]);
+    // At q = 0 the log score is the base score. Use it directly in
+    // the subnormal tail where the reciprocal in d log(mass) overflows.
+    let tiny = m.alloc(Node::Lit(Scalar::Real(f64::MIN_POSITIVE)));
+    let small = graph::call(m, BuiltinId::Le, &[mass, tiny]);
+    let boundary = graph::call(m, BuiltinId::Iszero, &[q]);
+    let empty = graph::call(m, BuiltinId::Land, &[boundary, small]);
+    let held = graph::call(m, BuiltinId::Ifelse, &[empty, one, mass]);
+    let log = graph::call(m, BuiltinId::Log, &[held]);
+    let correction = graph::call(m, BuiltinId::Divide, &[error, held]);
+    let log = graph::call(m, BuiltinId::Add, &[log, correction]);
+    graph::call(m, BuiltinId::Ifelse, &[empty, score, log])
+}
+
+// For w = invlogit(eta), log((1-w) + w p) equals
+// logaddexp(-eta, log(p)) - softplus(-eta). Use the change
+// from one instead when the logarithms nearly cancel.
+fn logit_atom_mass(m: &mut Module, eta: NodeId, score: NodeId) -> NodeId {
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    let cut = m.alloc(Node::Lit(Scalar::Real(-std::f64::consts::LN_2)));
+    let likely = graph::call(m, BuiltinId::Ge, &[score, cut]);
+    let small_weight = graph::call(m, BuiltinId::Le, &[eta, zero]);
+    let near = graph::call(m, BuiltinId::Lor, &[likely, small_weight]);
+    let w = graph::call(m, BuiltinId::Invlogit, &[eta]);
+    let safe = graph::call(m, BuiltinId::Ifelse, &[near, w, zero]);
+    let diff = graph::call(m, BuiltinId::Expm1, &[score]);
+    let change = graph::call(m, BuiltinId::Mul, &[safe, diff]);
+    let likely = graph::call(m, BuiltinId::Log1p, &[change]);
+    let negative = graph::call(m, BuiltinId::Neg, &[eta]);
+    let total = sum_terms(m, &[negative, score]);
+    let shift = graph::call(m, BuiltinId::Softplus, &[negative]);
+    let rare = graph::call(m, BuiltinId::Sub, &[total, shift]);
+    graph::call(m, BuiltinId::Ifelse, &[near, likely, rare])
+}
+
 /// Express all summands against the common reference before adding densities.
 fn lower_superpose(
     m: &mut Module,
@@ -4956,6 +5007,51 @@ fn lower_superpose(
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(sum_on_supports(m, &regions, &terms, &[]));
     };
+    // A fixed point and a count law use the same counting measure.
+    if let [a, b] = inner_measures.as_slice()
+        && let Some((main, spike)) = match references.as_slice() {
+            [
+                SuperpositionReference::Counting,
+                SuperpositionReference::Atoms(_),
+            ] => Some((*a, *b)),
+            [
+                SuperpositionReference::Atoms(_),
+                SuperpositionReference::Counting,
+            ] => Some((*b, *a)),
+            _ => None,
+        }
+        && let Some((atom, _, q)) = fixed_atom_weight(m, spike)
+        && let Some((w, base)) = weighted_component(m, main)
+        && let Some(weights) = complementary_weights(m, w, q)
+        && probability_component(m, base)
+    {
+        check_weight(m, main)?;
+        check_weight(m, spike)?;
+        let difference = graph::call(m, BuiltinId::Sub, &[v, atom]);
+        let hit = graph::call(m, BuiltinId::Iszero, &[difference]);
+        let event = lower_measure_density(m, base, v)?;
+        return Ok(match weights {
+            BinaryWeights::Probability(input) => {
+                let log_w = component_logmass(m, main)?;
+                let single = graph::call(m, BuiltinId::Add, &[log_w, event]);
+                let together = complementary_atom_mass(m, w, q, event);
+                let score = graph::call(m, BuiltinId::Ifelse, &[hit, together, single]);
+                let valid = unit_weight(m, input);
+                exponential_tilt::checked_mass(m, score, valid)
+            }
+            BinaryWeights::Logit(eta) => {
+                // Evaluate the log sum only at the fixed point. Broadcasts
+                // over observations can share it across the whole row.
+                let at_atom = lower_measure_density(m, base, atom)?;
+                let negative = graph::call(m, BuiltinId::Neg, &[eta]);
+                let penalty = graph::call(m, BuiltinId::Softplus, &[negative]);
+                let log_w = graph::call(m, BuiltinId::Neg, &[penalty]);
+                let single = graph::call(m, BuiltinId::Add, &[log_w, event]);
+                let together = logit_atom_mass(m, eta, at_atom);
+                graph::call(m, BuiltinId::Ifelse, &[hit, together, single])
+            }
+        });
+    }
     let combined: Vec<_> = inner_measures
         .iter()
         .zip(&references)
@@ -5108,7 +5204,7 @@ fn fixed_atom_weight(m: &mut Module, node: NodeId) -> Option<(NodeId, NodeId, No
     };
     let base = resolve_ref_chain(m, base).0;
     let atom = named_or_positional(m, graph::expect_call(m, base, BuiltinId::Dirac)?, "value")?;
-    static_real(m, atom).filter(|a| a.is_finite())?;
+    static_real(m, weight_expression(m, atom)?).filter(|a| a.is_finite())?;
     // Compare typed expressions, not lossy f64 keys: distinct integer atoms may
     // round to the same real, and the Dirac gate must retain integer equality.
     let atom = resolve_ref_chain(m, atom).0;
@@ -6496,6 +6592,11 @@ fn lower_normalize(
         _ => None,
     };
 
+    if let Some(valid) = unit_mixture(m, m_inner_resolved) {
+        let density =
+            lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms)?;
+        return Ok(exponential_tilt::checked_mass(m, density, valid));
+    }
     if inner_mass == Some(Mass::Normalized) {
         // Probability measure: Z = 1, logZ = 0. `normalize(M)` ≡ density(M, v).
         return lower_measure_density_in_reference(m, m_inner, v, VariateOrigin::Other, atoms);
@@ -6917,7 +7018,7 @@ fn scalar_weight_guard(m: &mut Module, inner: NodeId) -> Option<(NodeId, NodeId)
         Node::Lit(Scalar::Int(value)) => Some(*value as f64),
         _ => None,
     };
-    let valid = if !logarithmic && let Some(log) = exponential_argument(m, weight) {
+    let valid = if !logarithmic && let Some(log) = linked_log_weight(m, weight) {
         graph::call(m, BuiltinId::Isfinite, &[log])
     } else if let Some(value) = literal {
         m.alloc(Node::Lit(Scalar::Bool(
@@ -7061,10 +7162,66 @@ pub(crate) fn ksuperpose_expanded_weights(
     ))
 }
 
-fn exponential_argument(m: &Module, weight: NodeId) -> Option<NodeId> {
-    let c = graph::expect_call(m, resolve_ref(m, weight).0, BuiltinId::Exp)?;
-    let [x] = *c.args else { return None };
-    Some(x)
+// A query, derivative or applied kernel can supply a probability directly.
+// In that case the defining link no longer gives its value.
+fn weight_expression(m: &Module, weight: NodeId) -> Option<NodeId> {
+    let (id, binding) = resolve_ref(m, weight);
+    if let Some(binding) = binding {
+        let name = m.binding(binding).name;
+        let inputs = if m.has_graph_ad() {
+            crate::query_analysis::input_names(m)
+        } else {
+            crate::canon::promoted_input_names(m)
+        };
+        if inputs.contains(&name)
+            || matches!(m.node(weight), Node::Ref(r)
+                if m.alias_chain(r.name).iter().any(|&a| m.is_conditioned_input(a)))
+        {
+            return None;
+        }
+    }
+    Some(id)
+}
+
+fn complement_of(m: &Module, weight: NodeId) -> Option<NodeId> {
+    let c = graph::expect_call(m, weight_expression(m, weight)?, BuiltinId::Sub)?;
+    let [one, p] = *c.args else { return None };
+    (static_real(m, weight_expression(m, one)?) == Some(1.0)).then_some(p)
+}
+
+enum WeightLink {
+    Exp(NodeId),
+    Logit(NodeId),
+    Complement(NodeId),
+}
+
+// Read the link before the probability or its complement rounds to zero.
+fn weight_link(m: &Module, weight: NodeId) -> Option<WeightLink> {
+    let id = weight_expression(m, weight)?;
+    let Node::Call(call) = m.node(id) else {
+        return None;
+    };
+    match (call.head.builtin()?, call.args.as_ref()) {
+        (BuiltinId::Exp, &[x]) => Some(WeightLink::Exp(x)),
+        (BuiltinId::Invlogit, &[x]) => Some(WeightLink::Logit(x)),
+        (BuiltinId::Sub, _) => {
+            let p = weight_expression(m, complement_of(m, id)?)?;
+            let link = graph::expect_call(m, p, BuiltinId::Invlogit)?;
+            let [x] = *link.args else { return None };
+            Some(WeightLink::Complement(x))
+        }
+        _ => None,
+    }
+}
+
+fn linked_log_weight(m: &mut Module, weight: NodeId) -> Option<NodeId> {
+    let negative = match weight_link(m, weight)? {
+        WeightLink::Exp(x) => return Some(x),
+        WeightLink::Logit(x) => graph::call(m, BuiltinId::Neg, &[x]),
+        WeightLink::Complement(x) => x,
+    };
+    let penalty = graph::call(m, BuiltinId::Softplus, &[negative]);
+    Some(graph::call(m, BuiltinId::Neg, &[penalty]))
 }
 
 /// Return the log of a single scalar factor, before multiplying by the base mass.
@@ -7094,7 +7251,7 @@ pub(crate) fn component_logmass(m: &mut Module, id: NodeId) -> Result<NodeId, Re
         Some(crate::canon::FoldedWeight::Log(log)) => log,
         // Keep the live factor visible to the derivative of logsumexp.
         // A separate zero branch would erase its one-sided derivative.
-        None => exponential_argument(m, w).unwrap_or_else(|| graph::call(m, BuiltinId::Log, &[w])),
+        None => linked_log_weight(m, w).unwrap_or_else(|| graph::call(m, BuiltinId::Log, &[w])),
     })
 }
 
@@ -7115,7 +7272,7 @@ fn composite_log_mass(m: &mut Module, law: NodeId) -> Result<Option<(NodeId, boo
             let log = component_logmass(m, node)?;
             let required = special
                 || op == BuiltinId::Logweighted
-                || exponential_argument(m, w).is_some()
+                || weight_link(m, w).is_some()
                 || matches!(
                     crate::canon::folded_weight(m, w),
                     Some(crate::canon::FoldedWeight::Log(_))
@@ -7245,6 +7402,95 @@ fn weighted_mass(
     Some(guard(m, mass, nonnegative))
 }
 
+fn probability_component(m: &mut Module, base: NodeId) -> bool {
+    let (base, _) = resolve_ref(m, base);
+    let ty = m.type_of(base).cloned().or_else(|| {
+        flatppl_infer::infer_expression(m, base, &[])
+            .0
+            .remove(&base)
+    });
+    matches!(
+        ty,
+        Some(Type::Measure {
+            mass: Mass::Normalized,
+            ..
+        })
+    ) || is_constructor_broadcast(m, base)
+}
+
+fn weighted_component(m: &Module, id: NodeId) -> Option<(NodeId, NodeId)> {
+    let c = graph::expect_call(m, resolve_ref(m, id).0, BuiltinId::Weighted)?;
+    let [weight, base] = *c.args else { return None };
+    (!weight_is_variate_dependent(m, weight)).then_some((weight, base))
+}
+
+// Compare repeated deterministic operands or references. Two separate
+// draws with the same syntax need not have the same value.
+fn same_operand(m: &Module, x: NodeId, y: NodeId) -> bool {
+    x == y
+        || (matches!(m.node(x), Node::Ref(_))
+            || matches!(
+                m.phase_of(x),
+                Some(flatppl_core::Phase::Fixed | flatppl_core::Phase::Parametric)
+            ))
+            && m.structural_eq(x, y)
+}
+
+enum BinaryWeights {
+    Probability(NodeId),
+    Logit(NodeId),
+}
+
+// Match (w, 1-w) or (invlogit(x), invlogit(-x)) in either order.
+fn complementary_weights(m: &mut Module, w: NodeId, q: NodeId) -> Option<BinaryWeights> {
+    let complement = |x, y| complement_of(m, y).is_some_and(|arg| same_operand(m, x, arg));
+    let logit = |id| match weight_link(m, id)? {
+        WeightLink::Logit(x) => Some(x),
+        _ => None,
+    };
+    if complement(w, q) {
+        return Some(logit(w).map_or(BinaryWeights::Probability(w), BinaryWeights::Logit));
+    }
+    if complement(q, w) {
+        return Some(match logit(q) {
+            Some(y) => BinaryWeights::Logit(graph::call(m, BuiltinId::Neg, &[y])),
+            None => BinaryWeights::Probability(q),
+        });
+    }
+    let (x, y) = (logit(w)?, logit(q)?);
+    let opposite = |x, y| {
+        graph::expect_call(m, y, BuiltinId::Neg)
+            .is_some_and(|c| matches!(c.args.as_ref(), &[arg] if same_operand(m, x, arg)))
+    };
+    (opposite(x, y) || opposite(y, x)).then_some(BinaryWeights::Logit(x))
+}
+
+fn unit_weight(m: &mut Module, w: NodeId) -> NodeId {
+    // Test the original operand. Subtracting a tiny negative value from one can round to one.
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
+    let left = graph::call(m, BuiltinId::Ge, &[w, zero]);
+    let right = graph::call(m, BuiltinId::Le, &[w, one]);
+    graph::call(m, BuiltinId::Land, &[left, right])
+}
+
+// A redundant normalizer can still cancel a small derivative when its
+// unit contributions accumulate in the same adjoint. Keep only the guard.
+fn unit_mixture(m: &mut Module, node: NodeId) -> Option<NodeId> {
+    let c = graph::expect_call(m, node, BuiltinId::Superpose)?;
+    let [a, b] = *c.args else { return None };
+    let (w, left) = weighted_component(m, a)?;
+    let (q, right) = weighted_component(m, b)?;
+    let weights = complementary_weights(m, w, q)?;
+    if !probability_component(m, left) || !probability_component(m, right) {
+        return None;
+    }
+    Some(match weights {
+        BinaryWeights::Probability(input) => unit_weight(m, input),
+        BinaryWeights::Logit(_) => m.alloc(Node::Lit(Scalar::Bool(true))),
+    })
+}
+
 /// Return the weighted masses in summand order. A weight depending on
 /// the variate requires an integral, so the scalar product rule cannot apply.
 fn weighted_component_masses(m: &mut Module, node: NodeId) -> Option<Vec<NodeId>> {
@@ -7265,20 +7511,8 @@ fn weighted_component_masses(m: &mut Module, node: NodeId) -> Option<Vec<NodeId>
             }
             (w.args[0], w.args[1])
         };
-        // A probability measure contributes just its weight.
         let (base_resolved, _) = resolve_ref(m, base);
-        let base_ty = m.type_of(base_resolved).cloned().or_else(|| {
-            flatppl_infer::infer_expression(m, base_resolved, &[])
-                .0
-                .remove(&base_resolved)
-        });
-        let base_normalized = matches!(
-            base_ty,
-            Some(Type::Measure {
-                mass: Mass::Normalized,
-                ..
-            })
-        ) || is_constructor_broadcast(m, base_resolved);
+        let base_normalized = probability_component(m, base_resolved);
         // The weight must be variate-independent: a v-dependent weight makes
         // `totalmass(weighted(w, A)) = ∫ w(x) dA(x)` a v-dependent integral, not
         // the scalar Σ wᵢ closed form.
@@ -11607,10 +11841,11 @@ pub(crate) fn static_real(m: &Module, id: NodeId) -> Option<f64> {
                 ns: RefNs::SelfMod,
                 name,
             }) => {
-                // Query inputs replace their initial value, including through aliases.
-                if promoted
-                    .get_or_insert_with(|| crate::canon::promoted_input_names(m))
-                    .contains(name)
+                // A kernel argument can replace a constant just like a query input.
+                if m.is_conditioned_input(*name)
+                    || promoted
+                        .get_or_insert_with(|| crate::canon::promoted_input_names(m))
+                        .contains(name)
                 {
                     return None;
                 }

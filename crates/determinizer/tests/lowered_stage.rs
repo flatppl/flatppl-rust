@@ -95,6 +95,20 @@ fn lowered_laws_and_their_links_rebuild_unchanged() {
 }
 
 #[test]
+fn log_complements_stop_at_supplied_values() {
+    let source = |input| {
+        let module = lower(&format!(
+            "x = elementof(reals)\np = invlogit(x)\nq = 1 - p\ninputs = {input}\noutputs = log(q)"
+        ));
+        flatppl_syntax::print(&module)
+    };
+    assert!(source("x").contains("outputs = -softplus(x)"));
+    for input in ["p", "q"] {
+        assert!(!source(input).contains("softplus"));
+    }
+}
+
+#[test]
 fn vector_links_stop_at_supplied_values() {
     let score = |inputs: &str, values: &str| {
         let m = lower_before_stage(&format!(
@@ -363,6 +377,26 @@ fn binomial_logit_keeps_large_trial_coefficients_for_runtime_counts() {
 fn link_laws_lower_to_their_stable_forms() {
     // (model, names the stable form keeps, names it removes)
     let cases = [
+        (
+            "x = elementof(reals)\ninputs = x\noutputs = log(invlogit(x))\n".to_owned(),
+            &["softplus"][..],
+            &["invlogit"][..],
+        ),
+        (
+            format!("{VECTOR}outputs = log.(invlogit.(v))\n"),
+            &["softplus"][..],
+            &["invlogit"][..],
+        ),
+        (
+            "x = elementof(reals)\ninputs = x\noutputs = log(1.0 - invlogit(x))\n".to_owned(),
+            &["softplus"][..],
+            &["invlogit"][..],
+        ),
+        (
+            format!("{VECTOR}outputs = log.(1 .- invlogit.(v))\n"),
+            &["softplus"][..],
+            &["invlogit"][..],
+        ),
         (
             format!("{VECTOR}outputs = logdensityof(Bernoulli.(invlogit.(v)), [1, 0, 1])\n"),
             &["log1p", "abs"][..],

@@ -134,6 +134,19 @@ impl Pointwise {
 }
 
 impl Emitter<'_> {
+    /// Follow scalar broadcasts through views. A nonuniform operand
+    /// keeps its original shape.
+    pub(super) fn scalar_source(&self, x: &Value) -> Value {
+        let mut source = x.clone();
+        while source.ty != MlirTy::Scalar {
+            match self.pointwise.get(&source.ssa).map(|p| &p.op) {
+                Some(Pointwise::Broadcast(a, _) | Pointwise::Reshape(a)) => source = a.clone(),
+                _ => return x.clone(),
+            }
+        }
+        source
+    }
+
     /// A joint value and gradient can repeat the same sine or cosine in
     /// several CPU loops. Keep one array in that case. Single scores and
     /// pointwise uses within one loop usually benefit from fusion.
