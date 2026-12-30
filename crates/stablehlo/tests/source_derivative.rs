@@ -2,6 +2,16 @@
 use flatppl_stablehlo::{EmitOptions, Mode};
 
 fn emit(source: &str, source_derivative: bool) -> Result<String, String> {
+    emit_with(
+        source,
+        EmitOptions {
+            source_derivative,
+            ..Default::default()
+        },
+    )
+}
+
+fn emit_with(source: &str, options: EmitOptions) -> Result<String, String> {
     let mut module = flatppl_syntax::parse(source).expect("parse");
     let diagnostics = flatppl_infer::infer(&mut module);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -12,10 +22,6 @@ fn emit(source: &str, source_derivative: bool) -> Result<String, String> {
         Some(&roots),
     )
     .expect("determinize");
-    let options = EmitOptions {
-        source_derivative,
-        ..EmitOptions::default()
-    };
     flatppl_stablehlo::emit(&lowered, Mode::LogDensity, &options).map_err(|e| e.to_string())
 }
 
@@ -49,6 +55,24 @@ fn complex_cumprod_lowers_for_a_source_derivative_and_refuses_for_enzyme() {
 fn a_source_derivative_keeps_the_restricted_cumsum_lowering() {
     let source = "x = elementof(cartpow(reals, 3))\ninputs = x\noutputs = sum(cumsum(exp.(x)))\n";
     assert_eq!(emit(source, true), emit(source, false));
+}
+
+#[test]
+fn logsumexp_guards_allow_independent_rows_to_pack() {
+    let source = "x = elementof(cartpow(reals, [4, 16]))\ninputs = x\n\
+                  outputs = [logsumexp(x[1, :]), logsumexp(x[2, :]),\n\
+                             logsumexp(x[3, :]), logsumexp(x[4, :])]\n";
+    let ir = emit_with(
+        source,
+        EmitOptions {
+            source_derivative: true,
+            restrict_enzyme_compatible: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ir.matches("stablehlo.exponential ").count(), 1, "{ir}");
+    assert!(ir.contains("applies stablehlo.and"), "{ir}");
 }
 
 #[test]
