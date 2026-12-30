@@ -134,6 +134,13 @@ impl Pointwise {
 }
 
 impl Emitter<'_> {
+    /// Two compatible operands will broadcast together. If the second
+    /// already has more cells, the first must repeat along some axis.
+    pub(crate) fn repeats_over(&self, input: &Value, cells: &Value) -> bool {
+        matches!((constants::element_count(&input.ty), constants::element_count(&cells.ty)),
+            (Some(inputs), Some(outputs)) if inputs < outputs)
+    }
+
     /// A sibling output may have materialized a softmax before its score.
     /// Reuse the shifted logits and their sum from that exact SSA expression.
     pub(crate) fn log_of_softmax(&mut self, p: &Value) -> Option<Value> {
