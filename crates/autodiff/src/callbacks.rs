@@ -1487,8 +1487,13 @@ impl Scope<'_> {
             return None;
         };
         let terms = self.vector(values)?.into_vector()?;
+        // Use the same packing threshold as sum_callback.
+        if terms.len() >= 16 && matches!(joined_shape(&terms)?.as_slice(), [Dim::Static(_)]) {
+            return self.row_logsumexp(terms);
+        }
         let (first, rest) = terms.split_first()?;
         let mut result = first.clone();
+        let mut excess = None;
         for next in rest {
             let shape = join(&result.shape, &next.shape)?;
             let call = if shape.is_empty() {
@@ -1513,11 +1518,68 @@ impl Scope<'_> {
             let gap = call(m, BuiltinId::Sub, &[low, high]);
             let gap = call(m, BuiltinId::Ifelse, &[saturated, zero, gap]);
             let relative = call(m, BuiltinId::Exp, &[gap]);
-            let correction = call(m, BuiltinId::Log1p, &[relative]);
-            let value = call(m, BuiltinId::Add, &[high, correction]);
-            result = Cell { value, shape };
+            // Keep the relative mass apart from the peak. Adding log1p
+            // here can round away all previous terms at a large offset.
+            excess = Some(if let Some(prev) = excess {
+                self.shared.extend([prev, relative]);
+                let rescaled = call(m, BuiltinId::Mul, &[relative, prev]);
+                let carried = call(m, BuiltinId::Ifelse, &[left, prev, rescaled]);
+                call(m, BuiltinId::Add, &[relative, carried])
+            } else {
+                relative
+            });
+            result = Cell { value: high, shape };
+        }
+        if let Some(excess) = excess {
+            let call = if result.shape.is_empty() {
+                graph::call
+            } else {
+                tensor::broadcast
+            };
+            let correction = call(self.module, BuiltinId::Log1p, &[excess]);
+            result.value = call(self.module, BuiltinId::Add, &[result.value, correction]);
         }
         Some(result)
+    }
+
+    // A single shift for each row keeps all the relative weights available to
+    // AD. Put the independent observations on the inner axis for elementwise work.
+    fn row_logsumexp(&mut self, terms: Vec<Cell>) -> Option<Cell> {
+        let (matrix, rows, _) = self.column_matrix(terms)?;
+        let m = &mut *self.module;
+        let rows_matrix = tensor::broadcast(m, BuiltinId::Real, &[matrix]);
+        let high = tensor::reduce_rows(m, BuiltinId::Maximum, rows_matrix);
+        let matrix = graph::call(m, BuiltinId::Transpose, &[rows_matrix]);
+        let zero = tensor::int(m, 0);
+        let one = tensor::int(m, 1);
+        let row = graph::call(m, BuiltinId::Addaxes, &[high, one, zero]);
+        // Mask only infinite winners. A NaN in the same row must propagate.
+        let maxima = tensor::broadcast(m, BuiltinId::Ge, &[matrix, row]);
+        let infinite = tensor::broadcast(m, BuiltinId::Isinf, &[row]);
+        let saturated = tensor::broadcast(m, BuiltinId::Land, &[infinite, maxima]);
+        let gap = tensor::broadcast(m, BuiltinId::Sub, &[matrix, row]);
+        let zero = crate::real(m, 0.0);
+        let gap = tensor::broadcast(m, BuiltinId::Ifelse, &[saturated, zero, gap]);
+        let weights = tensor::broadcast(m, BuiltinId::Exp, &[gap]);
+        // Pull out each exact unit weight before summing the small tails.
+        // Keep the exponentials differentiable even at tied maxima.
+        let flags = tensor::broadcast(m, BuiltinId::Real, &[maxima]);
+        let tails = tensor::broadcast(m, BuiltinId::Sub, &[weights, flags]);
+        let tails = graph::call(m, BuiltinId::Transpose, &[tails]);
+        let by_row = graph::call(m, BuiltinId::Transpose, &[flags]);
+        let tail = tensor::reduce_rows(m, BuiltinId::Sum, tails);
+        let count = tensor::reduce_rows(m, BuiltinId::Sum, by_row);
+        let one = crate::real(m, 1.0);
+        let extra = tensor::broadcast(m, BuiltinId::Sub, &[count, one]);
+        let extra = tensor::broadcast(m, BuiltinId::Add, &[tail, extra]);
+        let correction = tensor::broadcast(m, BuiltinId::Log1p, &[extra]);
+        let value = tensor::broadcast(m, BuiltinId::Add, &[high, correction]);
+        self.shared
+            .extend([rows_matrix, matrix, high, row, maxima, flags]);
+        Some(Cell {
+            value,
+            shape: vec![Dim::Static(rows)],
+        })
     }
 
     fn sum(&mut self, args: &[NodeId]) -> Option<Cell> {

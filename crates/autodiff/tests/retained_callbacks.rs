@@ -150,17 +150,23 @@ outputs = sum(row.(points, means))
 
 #[test]
 fn differentiates_nested_fixed_event_callbacks() {
-    check_transforms(
-        "
-means = elementof(cartpow(reals, 2))
+    for width in [2, 3, 24] {
+        let source = format!(
+            "
+means = elementof(cartpow(reals, {width}))
 points = elementof(cartpow(reals, 4))
 quadratic(x, m) = -((x - m)^2)
 mixture(x, m) = logsumexp(quadratic.(x, m))
 inputs = (points, means)
 outputs = sum(mixture.(points, [means]))
-",
-        &["points", "means"],
-    );
+"
+        );
+        let inputs = &["points", "means"];
+        check_transforms(&source, inputs);
+        let text = flatppl_syntax::print(&gradient(&lower(&source), inputs).unwrap());
+        assert_eq!(text.contains("aggregate(maximum,"), width == 24, "{text}");
+        assert_eq!(text.matches("log1p.(").count(), 1, "{text}");
+    }
 }
 
 const PROBABILITY_SCAN: &str = "
