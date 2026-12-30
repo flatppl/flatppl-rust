@@ -380,6 +380,7 @@ struct Project<'a> {
     poisson: Vec<(usize, usize, Partition)>,
     fixed_poisson: bool,
     fixed_counts: bool,
+    portable_links: bool,
     count_tails: HashMap<NodeId, Vec<i64>>,
     glm_operands: HashSet<NodeId>,
     glm_shaped: HashSet<usize>,
@@ -428,6 +429,7 @@ impl<'a> Project<'a> {
                 .flat_map(|id| m.node(id).children())
                 .collect(),
             fixed_poisson: sufficient_statistics && cpu,
+            portable_links: false,
         }
     }
 
@@ -826,6 +828,24 @@ impl<'a> Project<'a> {
         }) == Some(true)
     }
 
+    // Expose a named inverse logit in the probability field without
+    // changing the binding itself or looking through supplied inputs.
+    fn resolve_probability(&self, head: &str, operands: &mut [NodeId]) {
+        let p = match (head.strip_prefix("broadcast.").unwrap_or(head), operands) {
+            ("record.fp" | "record.kp", [p]) | ("mapped.Bernoulli", [_, p, _]) => p,
+            ("record.fn.fp" | "record.kn.kp", [_, p]) | ("mapped.Binomial", [_, _, p, _]) => p,
+            _ => return,
+        };
+        if let Some(rhs) = self.cuts.resolve(self.m, *p)
+            && rhs != *p
+            && let Node::Call(call) = self.m.node(rhs)
+            && let Some((op, _)) = crate::lowered::head(self.m, call)
+            && matches!(op.as_str(), "invlogit" | "broadcast.invlogit")
+        {
+            *p = rhs;
+        }
+    }
+
     fn project_node(&mut self, id: NodeId, depth: usize) -> Option<usize> {
         if let Some(&i) = self.by_node.get(&id) {
             return Some(i);
@@ -882,8 +902,11 @@ impl<'a> Project<'a> {
             Node::Call(c)
                 if allowed
                     && self.lowered_head(id)
-                    && let Some((head, operands)) = crate::lowered::head(m, c) =>
+                    && let Some((head, mut operands)) = crate::lowered::head(m, c) =>
             {
+                if self.portable_links {
+                    self.resolve_probability(&head, &mut operands);
+                }
                 let args = operands
                     .iter()
                     .map(|&a| self.project(a, depth + 1))
@@ -903,7 +926,13 @@ impl<'a> Project<'a> {
         // Distinct physical numeric operations may accumulate adjoints in different orders.
         // Keep a separate occurrence opaque, even when its operands are identical.
         // Zero tests and literal differences have no value adjoints.
+        // Keep repeated links, records and scores visible to the portable
+        // logit rewrites. Pre-AD projections have links disabled.
         let share = matches!(&term, Term::Call(head, _) if head == "iszero" || head == "broadcast.iszero")
+            || matches!(&term, Term::Call(head, _) if self.portable_links
+                && matches!(head.strip_prefix("broadcast.").unwrap_or(head),
+                    "invlogit" | "record.fp" | "record.kp" | "density.Bernoulli" | "mapped.Bernoulli"
+                    | "record.fn.fp" | "record.kn.kp" | "density.Binomial" | "mapped.Binomial"))
             || matches!(&term, Term::Call(head, args) if self.hlo() && head == "sub"
                 && args.iter().all(|&id| matches!(self.terms[id], Term::Integer(_) | Term::Real(_))));
         let term = if matches!(term, Term::Call(_, _)) && !share && self.indices.contains_key(&term)
@@ -1258,8 +1287,10 @@ fn prepare<'a>(
     profile: Profile,
     stage: Stage,
     sufficient_statistics: bool,
+    portable_links: bool,
 ) -> Option<Prepared<'a>> {
     let mut project = Project::new(m, profile, stage, sufficient_statistics);
+    project.portable_links = portable_links;
     let mut selected: HashSet<_> = names.into_iter().flatten().copied().collect();
     if names.is_some() && !project.hlo() {
         let mut work: Vec<_> = selected.iter().copied().collect();
@@ -1315,7 +1346,7 @@ pub(super) fn roundtrip(m: &Module, names: Option<&[Symbol]>) -> Option<(Module,
         outputs,
         roots,
         ..
-    } = prepare(m, names, Profile::Portable, Stage::Lowered, false)?;
+    } = prepare(m, names, Profile::Portable, Stage::Lowered, false, false)?;
     let mut out = m.clone();
     let mut created: HashMap<usize, NodeId> = HashMap::new();
     let mut rebuilt = 0;
@@ -1380,7 +1411,14 @@ pub(super) fn optimise(
         bindings,
         outputs,
         roots,
-    } = prepare(m, names, profile, stage, sufficient_statistics)?;
+    } = prepare(
+        m,
+        names,
+        profile,
+        stage,
+        sufficient_statistics,
+        lowered && !rules.disables_ruleset("links"),
+    )?;
     if lowered
         && rules.disables_ruleset("links")
         && !project

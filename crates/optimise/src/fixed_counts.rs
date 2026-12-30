@@ -2,7 +2,8 @@
 
 pub(super) mod tails;
 
-use flatppl_core::graph::{build_call, expect_builtin_call};
+use flatppl_core::graph::{build_call, expect_builtin_call, member_ref, special_functions_alias};
+use flatppl_core::member::members::SpecialFunctions;
 use flatppl_core::{BuiltinId, ConstRef, DistId};
 use flatppl_core::{
     Call, CallHead, Dim, Module, NamedArg, NamedKind, Node, NodeId, Phase, Scalar, ScalarType,
@@ -195,6 +196,34 @@ pub(super) fn binomial_counts(
         m.valueset_of(trials)?
     };
     Some(matches!(set, ValueSet::CartPow(elem, _) if **elem == ValueSet::PosIntegers))
+}
+
+/// Compute log C(n,k) as -log1p(n) - log B(k+1,n-k+1). Subtracting
+/// separately rounded log-gammas can lose the entire coefficient in f32.
+pub(super) fn log_choose(m: &mut Module, n: NodeId, k: NodeId) -> NodeId {
+    // Both endpoints have coefficient one. Keep logbeta's arguments positive
+    // even outside the support, where the link rule returns negative infinity.
+    let zero = m.alloc(Node::Lit(Scalar::Int(0)));
+    let positive = map(m, "gt", &[k, zero]);
+    let below = map(m, "lt", &[k, n]);
+    let interior = map(m, "land", &[positive, below]);
+    let k = map(m, "ifelse", &[interior, k, zero]);
+    let remaining = map(m, "sub", &[n, k]);
+    let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
+    let a = map(m, "add", &[k, one]);
+    let b = map(m, "add", &[remaining, one]);
+    let alias = special_functions_alias(m);
+    let beta = member_ref(
+        m,
+        alias,
+        flatppl_core::MemberId::SpecialFunctions(SpecialFunctions::Logbeta),
+    );
+    let log_beta = build_call(m, "broadcast", &[beta, a, b]);
+    let scale = map(m, "log1p", &[n]);
+    let scale = map(m, "neg", &[scale]);
+    let coefficient = map(m, "sub", &[scale, log_beta]);
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    map(m, "ifelse", &[interior, coefficient, zero])
 }
 
 /// Bernoulli, binomial and geometric log scores are affine in log(p) and

@@ -175,6 +175,9 @@ fn constant_node(m: &mut Module, name: &str) -> NodeId {
 
 /// The call a lowered head came from, or `None` for any other head.
 pub(super) fn rebuild(m: &mut Module, head: &str, args: &[NodeId]) -> Option<NodeId> {
+    if let ("log-choose", &[n, k]) = (head, args) {
+        return Some(crate::fixed_counts::log_choose(m, n, k));
+    }
     if head.starts_with("broadcast.mapped.") {
         return Some(build_call(m, "broadcast", args));
     }

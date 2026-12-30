@@ -685,7 +685,8 @@ P = bayesupdate(likelihoodof(kernelof(y,x),{data}), lawof((x=x)))"
             "P",
         );
         let source = target["source"].as_str().unwrap();
-        assert_eq!(source.matches("log1p").count(), 1, "{source}");
+        // The Binomial coefficient has a separate log1p(n).
+        assert_eq!(source.matches("log1p.(exp.").count(), 1, "{source}");
     }
 }
 

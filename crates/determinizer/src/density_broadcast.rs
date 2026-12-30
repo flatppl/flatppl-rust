@@ -796,35 +796,47 @@ fn bind_call(
     };
     let mut inputs = Vec::new();
     let mut args = Vec::new();
+    // Keep each scalar constructor parameter visible to density rewrites.
+    // Broadcast already repeats scalars over the collection's axes.
+    let mapped = ctor.is_some()
+        && positional
+            .iter()
+            .copied()
+            .chain(named.iter().map(|&(_, v)| v))
+            .any(|v| {
+                matches!(
+                    known_type(m, v),
+                    Some(Type::Array { .. } | Type::Table { .. })
+                )
+            });
     let mut bind = |m: &mut Module, value, index: Option<usize>| {
         let (resolved, _) = resolve_ref_chain(m, value);
-        match known_type(m, value).or_else(|| known_type(m, resolved)) {
+        let param = || ctor.zip(index).and_then(|(c, i)| scalar_parameter(c, i));
+        let cell = match known_type(m, value).or_else(|| known_type(m, resolved)) {
             Some(Type::Array { .. } | Type::Table { .. }) => {
-                cell_input(m, value, &mut inputs, &mut args)
+                return cell_input(m, value, &mut inputs, &mut args);
             }
+            Some(cell @ Type::Scalar(_)) if mapped && param().is_some() => cell,
             None | Some(Type::Any | Type::Deferred | Type::Var(_))
                 if !matches!(m.node(resolved), Node::Const(_))
                     && !matches!(m.type_of(resolved), Some(Type::Measure { .. })) =>
             {
                 // Callable specialization can reveal the operand's frame later.
                 // Ordinary broadcast repeats a scalar and zips a collection.
-                let cell = ctor
-                    .zip(index)
-                    .and_then(|(ctor, i)| scalar_parameter(ctor, i))
-                    .ok_or_else(|| {
-                        refuse(
-                            value,
-                            m,
-                            "density broadcast cannot determine whether an operand is a collection",
-                        )
-                    })?;
-                let (label, reference, point) = placeholder(m, cell);
-                inputs.push((label, reference));
-                args.push(value);
-                Ok(point)
+                param().ok_or_else(|| {
+                    refuse(
+                        value,
+                        m,
+                        "density broadcast cannot determine whether an operand is a collection",
+                    )
+                })?
             }
-            _ => Ok(value),
-        }
+            _ => return Ok(value),
+        };
+        let (label, reference, point) = placeholder(m, cell);
+        inputs.push((label, reference));
+        args.push(value);
+        Ok(point)
     };
     let mixed: Vec<_> = if !positional.is_empty() && !named.is_empty() {
         names
