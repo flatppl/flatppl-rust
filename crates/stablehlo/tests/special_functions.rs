@@ -516,6 +516,21 @@ fn normal_interval_mass_keeps_cdfs_compact_until_restoring_row_order() {
     assert!(!ir.contains("tensor<80xf64>"), "{ir}");
 }
 
+#[test]
+fn fixed_low_orders_of_scaled_i_avoid_iterative_solvers() {
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let source = format!(
+            "{SF}\nx = external(cartpow(reals, 3))\ninputs = x\n\
+             outputs = (real.(sf.bessel_i_scaled.(0, x)), \
+                        real.(sf.bessel_i_scaled.(1.0, x)), \
+                        real.(sf.bessel_i_scaled.(-2.0, x)))"
+        );
+        let ir = emit_with(&source, Mode::LogDensity, dtype).unwrap();
+        assert!(ir.contains("flatppl.runtime_status"));
+        assert!(!ir.contains("stablehlo.while"));
+    }
+}
+
 // Direct tails, logarithms and scaled Bessels must remain live arithmetic with
 // every parameter exposed, including named argument binding and cell broadcasts.
 #[test]
