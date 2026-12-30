@@ -241,6 +241,37 @@ fn a_fixed_budget_bounds_special_function_loops() {
 }
 
 #[test]
+fn shape_derivatives_wait_for_all_lanes_but_keep_static_enzyme_bounds() {
+    let m = determinize_abi(&format!(
+        "{SF}\na = external(reals)\nx = external(cartpow(reals, 3))\n\
+         inputs = (a, x)\noutputs = sf.gammainc_grad_a.(a, x)"
+    ));
+    for target in [Target::Cpu, Target::Gpu] {
+        for source_derivative in [true, false] {
+            let opts = EmitOptions {
+                target,
+                source_derivative,
+                ..Default::default()
+            };
+            let ir = flatppl_stablehlo::emit(&m, Mode::LogDensity, &opts).unwrap();
+            let conditions = ir
+                .split("cond {")
+                .skip(1)
+                .map(|r| r.split_once("} do {").unwrap().0)
+                .collect::<Vec<_>>();
+            assert_eq!(conditions.len(), 2);
+            for cond in conditions {
+                assert_eq!(
+                    cond.contains("stablehlo.minimum"),
+                    source_derivative,
+                    "{cond}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn incomplete_gamma_tails_share_one_broadcast_evaluation() {
     let src = format!(
         "{SF}\na = external(reals)\nx = external(cartpow(reals, 3))\ninputs = (a, x)\n\
