@@ -946,6 +946,25 @@ fn emitter_matvec_result_type_is_lhs_leading_dim() {
     assert_ne!(mv.ty, vec3.ty);
 }
 
+#[test]
+fn matvec_contracts_the_original_cpu_matrix_without_a_transpose() {
+    let lower = |rows| {
+        let src = format!(
+            "m = elementof(cartpow(reals, [{rows}, 64]))\n\
+             x = elementof(cartpow(reals, {rows}))\n\
+             inputs = (m, x)\noutputs = transpose(m) * x\n"
+        );
+        emit_logdensity(&determinize_abi_roots(&src, &["inputs", "outputs"]))
+    };
+    let ir = lower(128);
+    assert!(!ir.contains("stablehlo.transpose"), "{ir}");
+    assert!(ir.contains("contracting_dims = [0] x [0]"), "{ir}");
+    assert!(ir.contains("-> tensor<64xf32>"), "{ir}");
+    // Keep row dots for skinny matrices and long f32 sums.
+    assert!(lower(1).contains("contracting_dims = [1] x [0]"));
+    assert!(lower(2048).contains("contracting_dims = [1] x [0]"));
+}
+
 /// `matvec` panics rather than mis-lowering when the shapes don't line up
 /// (mirrors the panic-on-bad-shape discipline `diag`/`reduce_axis` already
 /// follow) — a mismatched trailing dim is an internal invariant violation

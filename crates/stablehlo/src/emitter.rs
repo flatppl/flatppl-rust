@@ -3732,6 +3732,27 @@ impl<'m> Emitter<'m> {
             );
         }
 
+        // A CPU column dot avoids copying the transpose. Keep row dots for
+        // skinny products (throughput) and long f32 sums (roundoff). A dot
+        // producer can choose its own layout. A fixed leading entry suggests
+        // a foldable design, where keeping the row form enables group reuse.
+        if self.target == crate::Target::Cpu
+            && let [Some(columns), Some(rows)] = *a_dims
+            && columns.min(rows) >= 8
+            && (matches!(self.dtype, Dtype::F64) || rows <= 128)
+            && let Some(Pointwise::Transpose(input, perm)) =
+                self.pointwise.get(&a.ssa).map(|p| &p.op)
+            && perm == &[1, 0]
+            && self.batch_rank(input) == 0
+            && !matches!(
+                self.pointwise.get(&input.ssa).map(|p| &p.op),
+                Some(Pointwise::Dot(..))
+            )
+            && self.fixed_scalar_at(input, 0).is_none()
+        {
+            let input = input.clone();
+            return self.dot_contract(&input, b, 0, 0, MlirTy::Ranked(vec![a_dims[0]]));
+        }
         self.dot_contract(a, b, 1, 0, MlirTy::Ranked(vec![a_dims[0]]))
     }
 
