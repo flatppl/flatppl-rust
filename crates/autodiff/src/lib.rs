@@ -37,6 +37,7 @@ mod tensor;
 mod transforms;
 mod tuple;
 mod vector_scan;
+mod weighted_sum;
 
 pub use expansion::expand_graph_requests;
 pub use expressions::{has_graph_requests, lower_graph_requests, lower_graph_requests_with};
@@ -558,6 +559,10 @@ fn reverse_values(
         }
         let scope = plan.integrals.get(&step.node);
         let aggregate = plan.aggregates.get(&step.node);
+        let weighted = plan
+            .weighted_sums
+            .get(&step.node)
+            .map(|sum| sum.prepare(emitter));
         let batched_regression = plan.batched_regressions.contains(&step.node);
         if scope.is_none() && aggregate.is_none() && !batched_regression {
             step.check_types(plan.module)?;
@@ -589,6 +594,8 @@ fn reverse_values(
                 scope.pullback(emitter, rules, slot, bar)?
             } else if batched_regression {
                 batched_regression::pullback(emitter, rules, step, slot, bar)?
+            } else if let Some(sum) = &weighted {
+                sum.product(emitter, slot, bar, false)?
             } else if step.operator == Some(BuiltinId::Tuple) {
                 tuple::project(&mut emitter.module, bar, slot)
             } else {
@@ -739,6 +746,10 @@ fn forward_values(
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
+        let weighted = plan
+            .weighted_sums
+            .get(&step.node)
+            .map(|sum| sum.prepare(emitter));
         let terms: Vec<_> = step
             .targets
             .iter()
@@ -749,6 +760,9 @@ fn forward_values(
                     .map(|&tangent| (slot, tangent))
             })
             .map(|(slot, tangent)| {
+                if let Some(sum) = &weighted {
+                    return sum.product(emitter, slot, tangent, true);
+                }
                 let template = step.rule(rules, Mode::Jvp, slot)?;
                 let term = template.instantiate(emitter, step, slot, tangent)?;
                 // A term of the output's shape already spans every output cell.
@@ -1148,6 +1162,7 @@ struct Plan<'a> {
     integrals: HashMap<NodeId, integral::Scope<'a>>,
     aggregates: HashMap<NodeId, aggregate::Scope<'a>>,
     batched_regressions: HashSet<NodeId>,
+    weighted_sums: HashMap<NodeId, weighted_sum::WeightedSum>,
 }
 
 impl<'a> Plan<'a> {
@@ -1165,6 +1180,7 @@ impl<'a> Plan<'a> {
             integrals: HashMap::new(),
             aggregates: HashMap::new(),
             batched_regressions: HashSet::new(),
+            weighted_sums: HashMap::new(),
         }
     }
 
@@ -1186,7 +1202,9 @@ impl<'a> Plan<'a> {
 
     fn collect_rules(&self, mode: Mode, requests: &mut BTreeSet<rules::RuleKey<'a>>) {
         for step in &self.steps {
-            if matches!(step.op, scan::OP | companion_scan::OP) {
+            if matches!(step.op, scan::OP | companion_scan::OP)
+                || self.weighted_sums.contains_key(&step.node)
+            {
                 continue;
             }
             if let Some(scope) = self.integrals.get(&step.node) {
@@ -1514,6 +1532,12 @@ impl<'a> Plan<'a> {
             array_transforms::operands(self.module, self.query, head, &call.args, node)
         {
             (rule, args, false)
+        } else if matches!(head, Some(BuiltinId::Logsumexp | BuiltinId::Broadcast))
+            && let Some(sum) = weighted_sum::WeightedSum::read(self.module, self.query, node)
+        {
+            let args = sum.args();
+            self.weighted_sums.insert(node, sum);
+            ("weighted logsumexp", args, false)
         } else if let Some((rule, arg)) = self.unary_chain(node, head, call, broadcast_operands)? {
             (rule, vec![arg], head == Some(BuiltinId::Broadcast))
         } else if head == Some(BuiltinId::Aggregate)
