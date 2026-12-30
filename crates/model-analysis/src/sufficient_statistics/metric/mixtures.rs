@@ -1,54 +1,81 @@
 use super::*;
 
+pub(super) enum Components {
+    Terms(NodeId),
+    Atom { point: NodeId, count: NodeId },
+}
+
 // Recognize the mixture separately from the available ways to integrate it.
-pub(super) fn components(m: &Module, term: NodeId) -> Option<(Iid, NodeId)> {
+pub(super) fn components(m: &Module, term: NodeId) -> Option<(Iid, Components)> {
     let rows = Iid::new(m, term)?;
     // Inspect the valid arm to identify the components. The probability
     // expression below still evaluates the guarded broadcast at each outcome.
-    let body = if m.is_measure_guard(rows.body) {
-        call(m, rows.body, "ifelse")?.args[1]
-    } else {
-        rows.body
-    };
+    let mut body = rows.body;
+    while m.is_measure_guard(body) {
+        body = call(m, body, "ifelse")?.args[1];
+    }
+    // A complementary point mass is scored as a separate case at its
+    // atom. Everywhere else the score is the weighted count law alone.
+    if let Some(choice) = call(m, body, "ifelse") {
+        let [hit, _, single] = *choice.args else {
+            return None;
+        };
+        let [delta] = *call(m, hit, "iszero")?.args else {
+            return None;
+        };
+        let [y, point] = *call(m, delta, "sub")?.args else {
+            return None;
+        };
+        if !rows.data(m, y) {
+            return None;
+        }
+        let count = call(m, single, "add")?.args[1];
+        return Some((rows, Components::Atom { point, count }));
+    }
     let score = call(m, body, "sub").map_or(body, |c| c.args[0]);
     let [values] = *call(m, score, "logsumexp")?.args else {
         return None;
     };
-    Some((rows, values))
+    Some((rows, Components::Terms(values)))
 }
 
 // A mixture score belongs to the marginal outcome. Sum the component
 // masses before differentiation, including coincident atoms.
 pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)> {
-    let (rows, values) = components(m, term)?;
-    if let Some(repeated) = call(m, values, "broadcast") {
-        return fixed_normals(m, &rows, repeated);
-    }
-    let entries = &call(m, values, "vector")?.args;
-    let mut max = 0;
-    for &entry in entries.iter() {
-        // Only the factor determines the support bound. The original score
-        // retains the log weight, which for exp(x) is already x.
-        let [_, k] = *call(m, entry, "add")?.args else {
+    let (rows, components) = components(m, term)?;
+    let fixed = |id| {
+        let Node::Lit(Scalar::Int(n)) = m.node(rows.value(m, id)?) else {
             return None;
         };
+        (*n >= 0).then_some(*n)
+    };
+    let upper = |k| {
         let f = factor(m, k)?;
         if !rows.data(m, f.observed) {
             return None;
         }
-        let upper = match m.resolve(f.constructor) {
-            "Binomial" => parameter(m, &f, "n")?,
-            "Dirac" => parameter(m, &f, "value")?,
-            _ => return None,
-        };
-        let Node::Lit(Scalar::Int(n)) = m.node(rows.value(m, upper)?) else {
-            return None;
-        };
-        if *n < 0 {
-            return None;
+        match m.resolve(f.constructor) {
+            "Binomial" => fixed(parameter(m, &f, "n")?),
+            "Dirac" => fixed(parameter(m, &f, "value")?),
+            _ => None,
         }
-        max = max.max(*n);
-    }
+    };
+    let max = match components {
+        Components::Atom { point, count } => fixed(point)?.max(upper(count)?),
+        Components::Terms(values) => {
+            if let Some(repeated) = call(m, values, "broadcast") {
+                return fixed_normals(m, &rows, repeated);
+            }
+            let mut max = 0;
+            for &entry in call(m, values, "vector")?.args.iter() {
+                let [_, k] = *call(m, entry, "add")?.args else {
+                    return None;
+                };
+                max = max.max(upper(k)?);
+            }
+            max
+        }
+    };
     let label = rows.observed?;
     let count = rows.count;
     let cells = call(
