@@ -1000,33 +1000,72 @@ impl Emitter<'_> {
         value
     }
 
-    /// Coalesce scalar slice stretches, retaining existing selection boundaries.
-    /// Bypassing gathered chunks can inline them into costly downstream fusions.
-    pub(super) fn coalesce_input_slices(&mut self, parts: &[Value], axes: &Axes) -> Vec<Value> {
+    /// Keep gathered chunks intact. Inlining them into later fusions can cost
+    /// more than referring to the existing selection.
+    pub(super) fn coalesce_input_slices(&mut self, mut parts: &[Value], axes: &Axes) -> Vec<Value> {
         let mut output = Vec::with_capacity(parts.len());
-        let mut start = 0;
-        for end in 0..=parts.len() {
-            if end < parts.len()
-                && matches!(
-                    self.selection_producer(&parts[end]),
-                    Some(Pointwise::Slice(..))
-                )
+        while let Some(first) = parts.first() {
+            let is_slice = |v| matches!(self.selection_producer(v), Some(Pointwise::Slice(..)));
+            let is_fill = |v: &Value| {
+                v.ty == first.ty
+                    && matches!(self.selection_producer(v), Some(Pointwise::Broadcast(..)))
+            };
+            let (len, block) = if is_slice(first) {
+                let len = parts.iter().take_while(|v| is_slice(v)).count();
+                let block =
+                    self.static_selections(&parts[..len], true)
+                        .and_then(|(source, indices)| {
+                            self.gather_input_selection(&source, &indices, axes.clone())
+                        });
+                (len, block)
+            } else if self.target == crate::Target::Cpu
+                && axes.batch == 0
+                && shape(&first.ty).len() == 1
+                && is_fill(first)
             {
-                continue;
-            }
-            if let Some((source, indices)) = self.static_selections(&parts[start..end], true)
-                && let Some(value) = self.gather_input_selection(&source, &indices, axes.clone())
-            {
+                let len = parts.iter().take_while(|v| is_fill(v)).count();
+                (len, self.repeated_slice(&parts[..len], axes))
+            } else {
+                (1, None)
+            };
+            if let Some(value) = block {
                 output.push(value);
             } else {
-                output.extend_from_slice(&parts[start..end]);
+                output.extend_from_slice(&parts[..len]);
             }
-            if let Some(part) = parts.get(end) {
-                output.push(part.clone());
-            }
-            start = end + 1;
+            parts = &parts[len..];
         }
         output
+    }
+
+    /// Avoid the CPU fusion of many piecewise concatenations. Equal runs of
+    /// adjacent entries expand in a single broadcast along the new inner axis.
+    fn repeated_slice(&mut self, parts: &[Value], axes: &Axes) -> Option<Value> {
+        let scalars = parts
+            .iter()
+            .map(|part| match self.selection_producer(part)? {
+                Pointwise::Broadcast(x, _) if x.ty == MlirTy::Scalar => Some(x.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let (source, indices) = self.static_selections(&scalars, false)?;
+        if !indices.windows(2).all(|pair| pair[0] + 1 == pair[1]) {
+            return None;
+        }
+        let count = parts.len() as u64;
+        let width = shape(&parts[0].ty)[0]?;
+        let start = indices[0];
+        let section = self.slice(&source, &[start], &[start + count], &[1]);
+        let block = self.broadcast_in_dim(
+            &section,
+            &[0],
+            MlirTy::Ranked(vec![Some(count), Some(width)]),
+        );
+        Some(self.reshape_axes(
+            &block,
+            MlirTy::Ranked(vec![Some(count * width)]),
+            axes.clone(),
+        ))
     }
 
     fn selection_producer(&self, value: &Value) -> Option<&Pointwise> {
