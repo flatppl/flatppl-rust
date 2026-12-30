@@ -296,6 +296,21 @@ fn binomial_logit_recognizes_positive_trial_vectors() {
 }
 
 #[test]
+fn binomial_logit_keeps_large_trial_coefficients_for_runtime_counts() {
+    // At k = 1 the coefficient is log(n), even when f32 rounds n + 1 to n.
+    let source = "n = [1000, 16777216, 2147483647]\n\
+                  v = elementof(cartpow(reals, 3))\ny = external(cartpow(integers, 3))\n\
+                  inputs = (v, y)\noutputs = logdensityof(Binomial.(n, invlogit.(v)), y)";
+    let lowered = lower(source);
+    flatppl_determinizer::is_flatpdl(&lowered).unwrap();
+    let text = flatppl_syntax::print(&lowered);
+    assert!(
+        text.contains(".logbeta.") && !text.contains("loggamma"),
+        "{text}"
+    );
+}
+
+#[test]
 fn link_laws_lower_to_their_stable_forms() {
     // (model, names the stable form keeps, names it removes)
     let cases = [
