@@ -1088,6 +1088,23 @@ outputs=logdensityof(iid(event_law,6),obs)";
 }
 
 #[test]
+fn a_distinct_prefix_can_still_meet_the_event_reuse_threshold() {
+    for (levels, expected) in [(512, 1), (513, 0), (1024, 0)] {
+        let obs = (0..1024).map(|i| i % levels).collect::<Vec<_>>();
+        let source = format!(
+            "p=elementof(unitinterval)\n\
+             m=normalize(superpose(weighted(p,Geometric(p)),weighted(1-p,Dirac(0))))\n\
+             obs={obs:?}\ninputs=p\noutputs=logdensityof(iid(m,1024),obs)"
+        );
+        let mut m = lower(&source, false);
+        assert_eq!(
+            flatppl_determinizer::sufficient_statistics(&mut m),
+            expected
+        );
+    }
+}
+
+#[test]
 fn a_split_count_keeps_the_final_observation_in_order() {
     // All 31 counts occur three times. One occurrence of the last count can
     // fill the last score lane without adding an out-of-support dummy event.

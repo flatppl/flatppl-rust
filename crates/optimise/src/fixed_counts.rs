@@ -369,30 +369,38 @@ impl Groups {
         let rows = y.len();
         let mut lookup = HashMap::new();
         let mut summaries = Vec::new();
-        let mut table = Vec::with_capacity(rows);
-        for (site, count) in indices.into_iter().zip(y) {
-            let at = *lookup.entry(site).or_insert_with(|| {
+        let mut remaining = rows / 4;
+        let mut native_rows = 0;
+        for (&site, &count) in indices.iter().zip(&y) {
+            let at = *lookup.entry(site).or_insert(summaries.len());
+            if at == summaries.len() {
+                // Every site retains at least one row.
+                remaining = remaining.checked_sub(1)?;
                 summaries.push((site, Group::default()));
-                summaries.len() - 1
-            });
+            }
             let group = &mut summaries[at].1;
-            if let Some(&log_factorial) = log_factorial.get(count as usize) {
+            if group.native {
+                remaining = remaining.checked_sub(1)?;
+                native_rows += 1;
+            } else if let Some(&log_factorial) = log_factorial.get(count as usize) {
                 group.size += 1;
                 group.total += count as usize;
                 group.log_factorial += log_factorial;
             } else {
+                // The first large count also restores this site's earlier rows.
+                remaining = remaining.checked_sub(group.size)?;
+                native_rows += group.size + 1;
                 group.native = true;
             }
-            table.push((site, count));
         }
-        let native: Vec<_> = table
-            .into_iter()
-            .filter(|(site, _)| summaries[lookup[site]].1.native)
-            .collect();
-        summaries.retain(|(_, group)| !group.native);
-        let retained = summaries.len() + native.len();
-        if retained * 4 > rows {
-            return None;
+        let mut native = Vec::with_capacity(native_rows);
+        if native_rows != 0 {
+            for (site, count) in indices.into_iter().zip(y) {
+                if summaries[lookup[&site]].1.native {
+                    native.push((site, count));
+                }
+            }
+            summaries.retain(|(_, group)| !group.native);
         }
         let guard_sites = (lookup.len() != width).then(|| {
             let mut sites: Vec<_> = lookup.into_keys().collect();
