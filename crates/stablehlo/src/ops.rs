@@ -2815,7 +2815,8 @@ fn lower_pi(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitE
 /// (StableHLO's elementwise ops require identical operand shapes — no
 /// implicit scalar broadcast).
 ///
-/// The shift is `floor(max(v))`, not `max(v)`, for reverse-mode AD. The
+/// Enzyme uses `floor(max(v))` as the shift. A source derivative uses the
+/// maximum itself to share the shifted weights with the pullback. The
 /// value and gradient do not depend on the shift, but the adjoint of a
 /// max-reduce must recover which element attained the max, so Enzyme-JAX
 /// keeps an argmax on the tape. `floor` has a zero derivative, so no adjoint
@@ -2829,7 +2830,7 @@ fn lower_pi(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitE
 /// shape, not inside the per-element loop. A `NaN` max fails the test and
 /// propagates.
 ///
-/// The terms pass through `optimization_barrier`, so XLA computes them once
+/// In the Enzyme path the terms pass through `optimization_barrier`, so XLA computes them once
 /// for both reductions. Without it, any op between the max-reduce and its
 /// broadcast lets XLA CPU recompute the terms inside each reduce fusion,
 /// which doubled the forward cost of a Poisson mixture.
@@ -2852,6 +2853,31 @@ fn lower_logsumexp(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value
         // the elements' own axes, which the scalar identity cannot express.
     }
     let v = e.lower_node(v)?;
+    // The source pullback uses exp(v - maximum(v)) / sum(exp(...)).
+    // Use that exact shift to share the maximum, numerator and denominator.
+    // Enzyme never differentiates a source derivative.
+    if e.source_derivative {
+        let m = e.reduce_max(&v);
+        let m_full = broadcast_to(e, id, &m, &v)?;
+        let shifted = e.sub(&v, &m_full);
+        let weights = e.exp(&shifted);
+        let sum = e.reduce_sum(&weights);
+        let log_sum = e.log(&sum);
+        let result = e.add(&log_sum, &m);
+        let magnitude = e.abs(&m);
+        let inf = e.inf(MlirTy::Scalar);
+        let saturated = e.compare("EQ", &magnitude, &inf);
+        // A CPU max reduction can return its identity on a NaN row. In
+        // that case propagate the NaN from the shifted sum as before.
+        let saturated = if e.target() == crate::Target::Cpu {
+            let valid = e.compare("EQ", &v, &v);
+            let valid = e.reduce_all(&valid);
+            e.and(&saturated, &valid)
+        } else {
+            saturated
+        };
+        return Ok(e.select(&saturated, &m, &result));
+    }
     let v = e.unary("stablehlo.optimization_barrier", &v);
     let m = e.reduce_max(&v);
     let shift = e.floor(&m);

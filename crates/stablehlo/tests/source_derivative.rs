@@ -1,6 +1,4 @@
-//! A source derivative is not differentiated by Enzyme, so refusals that exist only
-//! for Enzyme's sake do not apply to it, while every lowering choice stays as
-//! restricted.
+//! Source derivatives can reuse score intermediates and need no Enzyme pass.
 use flatppl_stablehlo::{EmitOptions, Mode};
 
 fn emit(source: &str, source_derivative: bool) -> Result<String, String> {
@@ -48,8 +46,19 @@ fn complex_cumprod_lowers_for_a_source_derivative_and_refuses_for_enzyme() {
 }
 
 #[test]
-fn a_source_derivative_keeps_the_restricted_lowering_choices() {
-    // Without probit or complex cumprod, the option changes no emitted byte.
+fn a_source_derivative_keeps_the_restricted_cumsum_lowering() {
     let source = "x = elementof(cartpow(reals, 3))\ninputs = x\noutputs = sum(cumsum(exp.(x)))\n";
     assert_eq!(emit(source, true), emit(source, false));
+}
+
+#[test]
+fn logsumexp_shares_its_weights_with_the_source_pullback() {
+    let source = "x = elementof(cartpow(reals, 16))\n\
+                  w = exp.(x .- maximum(x))\n\
+                  inputs = x\noutputs = (logsumexp(x), w ./ sum(w))\n";
+    let ir = emit(source, true).unwrap();
+    assert_eq!(ir.matches("stablehlo.exponential ").count(), 1);
+    assert_eq!(ir.matches("applies stablehlo.maximum").count(), 1);
+    assert_eq!(ir.matches("applies stablehlo.add").count(), 1);
+    assert!(emit(source, false).unwrap().contains("stablehlo.floor"));
 }
