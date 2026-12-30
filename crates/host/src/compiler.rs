@@ -1147,14 +1147,14 @@ impl Context {
                 "the transformed input must be declared with elementof".into(),
             ));
         }
-        if !typed
+        let Some(ty) = typed
             .type_of(rhs)
-            .is_some_and(crate::transforms::supported_container)
-        {
+            .filter(|ty| crate::transforms::supported_container(ty))
+        else {
             return Err(fail(
                 "coordinate transforms require scalar or scalar-array leaves in records and table rows".into(),
             ));
-        }
+        };
         let output = binding("outputs")
             .ok_or_else(|| fail("declare outputs before transforming a query".into()))?;
         if logdensity
@@ -1168,7 +1168,7 @@ impl Context {
         let domain = typed
             .valueset_of(rhs)
             .ok_or_else(|| fail("the input has no known domain".into()))?;
-        let domain = Domain::of(typed, domain);
+        let domain = Domain::of_value(typed, domain, ty);
         let chart = domain
             .chart_with_correlation_factors("point", correlation_factors)
             .map_err(fail)?;
