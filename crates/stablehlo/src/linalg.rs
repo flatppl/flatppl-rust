@@ -357,7 +357,6 @@ impl Emitter<'_> {
         let batch = self.batch_rank(l);
         let n = shape(&l.ty)[batch].expect("static triangular solve dimension");
         let axes = self.axes_of(b);
-        let rows = self.axis_indices(l, batch);
         let rhs_rows = self.axis_indices(b, batch);
         let zero = self.constant_like(0.0, b);
         let result = self.matrix_loop(n, MATRIX_UNROLL_LIMIT, &[zero], |e, step, args| {
@@ -368,10 +367,9 @@ impl Emitter<'_> {
                 e.sub(&last, step)
             };
             let x = e.axes_view(&args[0], axes.clone());
-            let at_row = e.compare("EQ", &rows, &index);
             let rhs_at_row = e.compare("EQ", &rhs_rows, &index);
-            let row = e.selected_row(l, &at_row);
-            let rhs = e.selected_row(b, &rhs_at_row);
+            let row = e.indexed_matrix_axis(l, &index, 0);
+            let rhs = e.indexed_matrix_axis(b, &index, 0);
             let indices = e.axis_indices(&row, batch);
             let at_pivot = e.compare("EQ", &indices, &index);
             let row_zero = e.constant_like(0.0, &row);
