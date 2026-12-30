@@ -28,6 +28,22 @@ fn lower(source: &str, opts: &EmitOptions) -> String {
 }
 
 #[test]
+fn log_rate_reuses_the_exponential_across_the_count_threshold() {
+    let source = "eta = external(cartpow(reals, 4))\ninputs = eta\n\
+        outputs = sum(builtin_logdensityof.(Poisson, broadcast(record, rate = exp.(eta)), [0, 63, 64, 700]))\n";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let ir = lower(
+            source,
+            &EmitOptions {
+                dtype,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ir.matches("stablehlo.exponential ").count(), 1, "{ir}");
+    }
+}
+
+#[test]
 fn grouped_poisson_preserves_a_lazy_native_fallback() {
     let source = query("", "", 64);
     for dtype in [Dtype::F32, Dtype::F64] {

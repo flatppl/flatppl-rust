@@ -3052,7 +3052,15 @@ fn poisson_log_score(
         let log_x = e.log(&large_x);
         let log_cutoff = e.log(&cutoff);
         let large_eta = e.select(&large, &finite_eta, &log_cutoff);
-        let large_rate = e.exp(&large_eta);
+        let large_rate = if e.target() == crate::Target::Cpu {
+            // Reuse exp(eta) on the active lanes. The guarded log rate is
+            // zero at either boundary and log(cutoff) for small counts.
+            let finite_rate = e.select(&overflow_or_zero, &safe, &rate);
+            e.select(&large, &finite_rate, &cutoff)
+        } else {
+            // Separate exponentials let XLA fuse each GPU branch independently.
+            e.exp(&large_eta)
+        };
         let log_x_over_rate = e.sub(&log_x, &large_eta);
         let stable = poisson_large_logpdf(e, &large_x, &large_rate, &log_x, &log_x_over_rate);
         let regular = e.select(&large, &stable, &small);
