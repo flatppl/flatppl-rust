@@ -222,7 +222,7 @@ outputs = sum(v .* v)
     let printed = flatppl_syntax::print(&result);
     assert!(printed.contains("_ad_value = [2, 2, 4]"), "{printed}");
     assert!(
-        printed.contains("d_x = scatter(_ad_bar_1, 4, _ad_value)"),
+        printed.contains("d_x = scatter(_ad_bar, 4, _ad_value)"),
         "{printed}"
     );
     let mut reparsed = flatppl_syntax::parse(&printed).unwrap();
