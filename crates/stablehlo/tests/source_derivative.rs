@@ -58,6 +58,32 @@ fn a_source_derivative_keeps_the_restricted_cumsum_lowering() {
 }
 
 #[test]
+fn shared_cpu_maps_count_consumers_instead_of_operand_slots() {
+    use flatppl_stablehlo::Target::{Cpu, Gpu};
+
+    let source = "x = elementof(cartpow(reals, 128))\ny = sin.(x)\ninputs = x\n";
+    let shared = format!("{source}outputs = (y .* y, y .+ 1.0)");
+    let options = |target| EmitOptions {
+        target,
+        restrict_enzyme_compatible: false,
+        ..Default::default()
+    };
+    let barrier = "stablehlo.optimization_barrier";
+    let ir = emit_with(&shared, options(Cpu)).unwrap();
+    assert_eq!(ir.matches(barrier).count(), 1, "{ir}");
+    for expression in [
+        "(sum(y .* y), x)",
+        "(sum(y .* y .+ y .* x), x)",
+        "sum(y .* y) + sum(y .* x)",
+    ] {
+        let fused = format!("{source}outputs = {expression}");
+        assert!(!emit_with(&fused, options(Cpu)).unwrap().contains(barrier));
+    }
+    assert!(!emit_with(&shared, options(Gpu)).unwrap().contains(barrier));
+    assert!(!emit(&shared, false).unwrap().contains(barrier));
+}
+
+#[test]
 fn logsumexp_guards_allow_independent_rows_to_pack() {
     let source = "x = elementof(cartpow(reals, [4, 16]))\ninputs = x\n\
                   outputs = [logsumexp(x[1, :]), logsumexp(x[2, :]),\n\
