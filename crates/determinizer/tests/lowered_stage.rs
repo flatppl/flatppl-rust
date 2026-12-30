@@ -251,12 +251,31 @@ fn mapped_logit_scores_respect_the_probability_boundary() {
     let source = "x = elementof(cartpow(reals,4))\n\
                   p = invlogit.(array(x,[2,2],[1,2]))\n\
                   inputs = p\n\
-                  outputs = logdensityof(Bernoulli.(p),array([0,1,1,0],[2,2],[1,2]))";
+                  outputs = logdensityof(Bernoulli.(p),array([false,1,true,0],[2,2],[1,2]))";
     let after = flatppl_syntax::print(&lower(source));
     assert!(after.contains("Bernoulli"), "{after}");
     let live = source.replace("inputs = p", "inputs = x");
     let before = lower_before_stage(&live);
     round_trip(&before);
+    let after = flatppl_syntax::print(&lower(&live));
+    assert!(
+        !after.contains("Bernoulli") && after.contains("log1p"),
+        "{after}"
+    );
+}
+
+#[test]
+fn bernoulli_logit_scores_survive_a_discrete_pushforward() {
+    // The inverse of exp maps the atom at 1.0 back to a real-valued zero.
+    // The inline and named scores must all stay finite at x = 800.
+    let source = "x = elementof(reals)\np = invlogit(x)\ninputs = x\n\
+                  outputs = (p,logdensityof(pushfwd(exp,Bernoulli(invlogit(x))),1.0),\
+                             logdensityof(Bernoulli(p),false),logdensityof(Bernoulli(p),0))";
+    let after = flatppl_syntax::print(&lower(source));
+    assert!(
+        !after.contains("Bernoulli") && after.contains("log1p"),
+        "{after}"
+    );
 }
 
 #[test]
@@ -272,13 +291,34 @@ fn log_links_preserve_the_integer_support_of_discrete_laws() {
 }
 
 #[test]
+fn binomial_logit_recognizes_shared_trials_and_named_probabilities() {
+    let source = "x = elementof(cartpow(reals,[2,2]))\np = invlogit.(x)\nq = p\ninputs = x\n\
+                  outputs = (p,logdensityof(Binomial.(2,q),array([0,1,1,0],[2,2],[1,2])),\
+                             logdensityof(Binomial.(2,invlogit.(x)),array([0,1,1,0],[2,2],[1,2])))";
+    let after = flatppl_syntax::print(&lower(source));
+    assert!(
+        !after.contains("Binomial") && after.contains("logbeta"),
+        "{after}"
+    );
+    let external = source.replace("inputs = x", "inputs = (x,q)");
+    let after = flatppl_syntax::print(&lower(&external));
+    assert!(
+        after.contains("Binomial") && after.contains("logbeta"),
+        "{after}"
+    );
+}
+
+#[test]
 fn binomial_logit_recognizes_positive_trial_vectors() {
     for data in [
         "n = [2,3,5]",
         "years = table(load_data(\"data.json\",cartprod(N=cartpow(posintegers,3))))\nn=years.N",
     ] {
-        let source =
-            format!("{data}\n{VECTOR}outputs = logdensityof(Binomial.(n,invlogit.(v)),[2,0,4])");
+        let source = format!(
+            "{data}\n{VECTOR}p = invlogit.(v)\n\
+             outputs = (logdensityof(Binomial.(n,p),[2,0,4]),\
+                        logdensityof(Binomial.(n,invlogit.(v)),[1,1,1]))"
+        );
         let after = flatppl_syntax::print(&lower(&source));
         assert!(
             after.contains("log1p") && !after.contains("Binomial"),
@@ -286,7 +326,16 @@ fn binomial_logit_recognizes_positive_trial_vectors() {
         );
         let supplied = source.replace("inputs = v", "inputs = (n,v)");
         let after = flatppl_syntax::print(&lower(&supplied));
-        assert!(after.contains("Binomial"), "{after}");
+        assert!(
+            after.contains("Binomial") && !after.contains("log1p"),
+            "{after}"
+        );
+        let supplied = source.replace("inputs = v", "inputs = (p,v)");
+        let after = flatppl_syntax::print(&lower(&supplied));
+        assert!(
+            after.contains("Binomial") && after.contains("log1p"),
+            "{after}"
+        );
     }
     for (n, y) in [("[0,3,5]", "[0,2,4]"), ("[2,3,5]", "[0.5,2.0,4.0]")] {
         let source = format!("{VECTOR}outputs = logdensityof(Binomial.({n},invlogit.(v)),{y})");
