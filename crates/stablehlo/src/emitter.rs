@@ -2797,6 +2797,38 @@ impl<'m> Emitter<'m> {
 
     // ---- reductions -------------------------------------------------------
 
+    // A broadcast guard can prevent CPU vectorization of an entire score.
+    // Sum each arm in the original order and check the predicate once.
+    // A uniform fallback adds no second traversal of the input data.
+    fn guarded_sum(&mut self, a: &Value) -> Option<Value> {
+        if a.elem != ElemKind::Real
+            || self.batch_rank(a) != 0
+            || !matches!(batching::shape(&a.ty), [Some(1..)])
+        {
+            return None;
+        }
+        let mut current = a;
+        while let Some(Pointwise::Reshape(v)) = self.pointwise.get(&current.ssa).map(|p| &p.op) {
+            if v.ty != a.ty || v.ssa == current.ssa {
+                return None;
+            }
+            current = v;
+        }
+        let Pointwise::Select(c, x, y) = &self.pointwise.get(&current.ssa)?.op else {
+            return None;
+        };
+        let predicate = self.scalar_source(c);
+        if predicate.ty != MlirTy::Scalar || self.scalar_source(y).ty != MlirTy::Scalar {
+            return None;
+        }
+        let (x, y) = (x.clone(), y.clone());
+        let terms = self.axes_view(&x, self.axes_of(a));
+        let fallback = self.axes_view(&y, self.axes_of(a));
+        let sum = self.reduce_sum(&terms);
+        let other = self.reduce_sum(&fallback);
+        Some(self.select(&predicate, &sum, &other))
+    }
+
     /// Full reduction (all axes) to a scalar via repeated `stablehlo.add`.
     pub fn reduce_sum(&mut self, a: &Value) -> Value {
         self.reduce_full("stablehlo.add", "0.000000e+00", a)
@@ -3220,6 +3252,11 @@ impl<'m> Emitter<'m> {
         a: &Value,
         axis: usize,
     ) -> Value {
+        if combine_op == "stablehlo.add"
+            && let Some(sum) = self.guarded_sum(a)
+        {
+            return sum;
+        }
         let promoted = if a.elem == ElemKind::Bool {
             self.convert(a, ElemKind::Int)
         } else {

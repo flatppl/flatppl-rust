@@ -37,6 +37,20 @@ fn evaluates_logit(line: &str) -> bool {
 }
 
 #[test]
+fn a_common_guard_applies_after_the_sum_only_for_a_uniform_predicate() {
+    let source = "x = elementof(cartpow(reals, 16))\ng = elementof(reals)\n\
+        inputs = (x,g)\noutputs = sum(ifelse.(g > 0.0, exp.(x), 0.0))";
+    for (guard, scalar) in [("g > 0.0", true), ("x .> g", false)] {
+        let ir = emit(&source.replace("g > 0.0", guard), Dtype::F64);
+        let select = ir
+            .lines()
+            .find(|line| line.contains("stablehlo.select"))
+            .unwrap();
+        assert_eq!(select.contains("-> tensor<f64>"), scalar, "{ir}");
+    }
+}
+
+#[test]
 fn fixed_negative_binomial_counts_share_the_shape_normalizer() {
     let source = "k=[8,15]\na=elementof(cartpow(posreals,2))\nr=elementof(posreals)\n\
         inputs=(a,r)\noutputs=logdensityof(NegativeBinomial2.(a,r),k)";
