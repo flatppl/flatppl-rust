@@ -62,6 +62,60 @@ fn fixed_negative_binomial_counts_share_the_shape_normalizer() {
 }
 
 #[test]
+fn only_supported_binary_logit_sums_share_block_logarithms() {
+    let labels = format!("[{}1]", "1,0,".repeat(32));
+    let source = format!(
+        "x=elementof(cartpow(reals,65))\ny={labels}\ninputs=x\n\
+         outputs=logdensityof(Bernoulli.(invlogit.(x)),y)"
+    );
+    let blocked = |ir: &str| {
+        ir.lines()
+            .any(|line| line.contains("stablehlo.log_plus_one ") && line.contains("tensor<3xf"))
+    };
+    let ir = emit(&source, Dtype::F64);
+    assert!(blocked(&ir), "{ir}");
+    assert!(
+        !ir.lines()
+            .any(|line| line.contains("stablehlo.log ") && line.contains("65xf64"))
+    );
+    assert!(!blocked(&emit(&source, Dtype::F32)));
+    let gpu = EmitOptions {
+        dtype: Dtype::F64,
+        target: flatppl_stablehlo::Target::Gpu,
+        ..Default::default()
+    };
+    assert!(!blocked(
+        &flatppl_stablehlo::emit(&model(&source), Mode::LogDensity, &gpu).unwrap()
+    ));
+    for fallback in [
+        source.replace("inputs=x", "inputs=(x,y)"),
+        source.replace("[1,0,", "[1,2,"),
+        source.replace(
+            "logdensityof(Bernoulli.(invlogit.(x)),y)",
+            "builtin_logdensityof.(Bernoulli,broadcast(record,p=invlogit.(x)),y)",
+        ),
+    ] {
+        assert!(!blocked(&emit(&fallback, Dtype::F64)), "{fallback}");
+    }
+}
+
+#[test]
+fn matrix_logit_blocks_divide_the_observation_count_without_padding() {
+    let labels = format!("[{}]", ["[1,0,1,1,0,0]"; 8].join(","));
+    let source = format!(
+        "x=elementof(cartpow(reals,[8,6]))\ny=rowstack({labels})\ninputs=x\n\
+         outputs=logdensityof(Bernoulli.(invlogit.(x)),y)"
+    );
+    let ir = emit(&source, Dtype::F64);
+    assert!(!ir.contains("stablehlo.pad"), "{ir}");
+    assert!(
+        ir.lines()
+            .any(|line| line.contains("stablehlo.log_plus_one ") && line.contains("tensor<3xf64>")),
+        "{ir}"
+    );
+}
+
+#[test]
 fn repeated_fixed_designs_gather_only_occupied_bernoulli_logits() {
     let base = "b=elementof(reals)\nx=rowstack([[1,2,1],[2,1,2]])\n\
         y=rowstack([[1,0,1],[1,0,0]])\ninputs=b\n\

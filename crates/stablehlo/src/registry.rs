@@ -2581,13 +2581,22 @@ pub(crate) fn bernoulli_logit_score(
     success: &Value,
     supported: &Value,
 ) -> Value {
-    let zero = e.scalar(0.0);
     let z = supported_logit(e, logit, supported);
     let (common, log_odds) = binary_logit_terms(e, &z);
-    let nonnegative = e.compare("GE", &z, &zero);
-    let likely = e.compare("EQ", success, &nonnegative);
-    let offset = e.select(&likely, &zero, &log_odds);
+    let offset = bernoulli_offset(e, &z, success, &log_odds);
     e.add(&offset, &common)
+}
+
+pub(crate) fn bernoulli_offset(
+    e: &mut Emitter,
+    z: &Value,
+    success: &Value,
+    log_odds: &Value,
+) -> Value {
+    let zero = e.scalar(0.0);
+    let nonnegative = e.compare("GE", z, &zero);
+    let likely = e.compare("EQ", success, &nonnegative);
+    e.select(&likely, &zero, log_odds)
 }
 
 /// A Bernoulli or Binomial success parameter: a probability, or its logit.

@@ -4,6 +4,8 @@ use super::constants::{MAX_FOLDED_ELEMENTS, element_count};
 use super::*;
 use std::collections::HashSet;
 
+const LOGIT_BLOCK: u64 = 32;
+
 #[derive(Default)]
 struct Design {
     // One fixed, typed column per component of a row key. Compare the real bits,
@@ -172,7 +174,10 @@ impl Emitter<'_> {
         }
         let observed_type = self.type_of(observed)?;
         let (ty, _) = crate::types::mlir_type_of_ty(observed, observed_type, self.dtype).ok()?;
-        if !matches!(element_count(&ty), Some(2..=MAX_FOLDED_ELEMENTS)) {
+        let rows = element_count(&ty)?;
+        let group = (2..=MAX_FOLDED_ELEMENTS).contains(&rows);
+        let block = trials.is_none() && self.block_binary_rows(&ty, rows as u64);
+        if !group && !block {
             return None;
         }
         // A bound argument has no fixed cells. This also catches the usual
@@ -201,7 +206,7 @@ impl Emitter<'_> {
             }
             None => None,
         };
-        trial.fold_design_scans = true;
+        trial.fold_design_scans = group;
         let p = trial.lower_node(parameter).ok()?;
         trial.fold_design_scans = false;
         if p.ty != y.ty || trial.batch_rank(&p) != 0 {
@@ -212,9 +217,72 @@ impl Emitter<'_> {
         } else {
             trial.invlogit_operand(&p)?
         };
-        let result = trial.count_binary_rows(&z, &y, trials.as_ref())?;
+        let result = if group && let Some(score) = trial.count_binary_rows(&z, &y, trials.as_ref())
+        {
+            score
+        } else if block {
+            trial.block_bernoulli_logits(&z, &y, rows as u64)?
+        } else {
+            return None;
+        };
         *self = trial;
         Some(result)
+    }
+
+    // Padding a flattened matrix forces a copy before the reduction.
+    // Block a matrix only when the factors fit without padding.
+    pub(crate) fn block_binary_rows(&self, ty: &MlirTy, rows: u64) -> bool {
+        self.target == crate::Target::Cpu
+            && matches!(self.dtype, Dtype::F64)
+            && !self.host_batch
+            && (shape(ty).len() == 1 || rows.is_multiple_of(4))
+            && rows >= LOGIT_BLOCK
+    }
+
+    /// Combine up to 32 factors (1 + exp(-|z|)) before taking a logarithm. Carry
+    /// the excess above one to preserve small tails. Each product is at most
+    /// 2^32, and zero padding contributes a factor of one.
+    pub(crate) fn block_bernoulli_logits(
+        &mut self,
+        z: &Value,
+        y: &Value,
+        rows: u64,
+    ) -> Option<Value> {
+        let one = self.scalar(1.0);
+        let zero = self.scalar(0.0);
+        let success = self.compare("EQ", y, &one);
+        let failure = self.compare("EQ", y, &zero);
+        let supported = self.or(&success, &failure);
+        if !self.always_true(&supported) {
+            return None;
+        }
+        let magnitude = self.abs(z);
+        let log_odds = self.neg(&magnitude);
+        let offset = crate::registry::bernoulli_offset(self, z, &success, &log_odds);
+        let linear = self.reduce_sum(&offset);
+        let mut excess = self.exp(&log_odds);
+        let mut height = LOGIT_BLOCK;
+        if shape(&excess.ty).len() > 1 {
+            height = height.min(1 << rows.trailing_zeros());
+            excess = self.reshape(&excess, MlirTy::Ranked(vec![Some(rows)]));
+        }
+        let width = rows.div_ceil(height);
+        if !rows.is_multiple_of(height) {
+            excess = self.pad_zeros(&excess, &[0], &[width * height - rows]);
+        }
+        excess = self.reshape(&excess, MlirTy::Ranked(vec![Some(height), Some(width)]));
+        while height > 1 {
+            height /= 2;
+            let a = self.slice(&excess, &[0, 0], &[height, width], &[1, 1]);
+            let b = self.slice(&excess, &[height, 0], &[height * 2, width], &[1, 1]);
+            let sum = self.add(&a, &b);
+            let product = self.mul(&a, &b);
+            excess = self.add(&sum, &product);
+        }
+        let excess = self.reshape(&excess, MlirTy::Ranked(vec![Some(width)]));
+        let logs = self.log1p(&excess);
+        let common = self.reduce_sum(&logs);
+        Some(self.sub(&linear, &common))
     }
 
     /// Select fixed rows before applying a shared GLM coefficient vector.
