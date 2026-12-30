@@ -341,6 +341,7 @@ fn unsafe_target_rounding_retains_original_cellwise_scoring() {
     for source in [
         "outputs=logdensityof(iid(Gamma(1,2),2),[1e-50,2e-50])",
         "outputs=logdensityof(iid(Beta(2,1),2),[0.99999999,0.99999998])",
+        "outputs=logdensityof(iid(Normal(3e38,3e38),2),[-3e38,3e38])",
     ] {
         let mut module = flatppl_syntax::parse(source).unwrap();
         flatppl_infer::infer(&mut module);
@@ -366,6 +367,29 @@ fn unsafe_target_rounding_retains_original_cellwise_scoring() {
         )
         .unwrap();
         assert_eq!(emit(source, Dtype::F32), direct);
+    }
+}
+
+#[test]
+fn normal_residuals_keep_their_scale_before_squaring() {
+    // Both standardized residuals have magnitude one. Their unscaled
+    // squares round to the smallest positive f64.
+    let source = "outputs=logdensityof(Normal.([0.0,0.0],2e-162),[-2e-162,2e-162])";
+    let expected = -2.0 * 2e-162_f64.ln() - (2.0 * std::f64::consts::PI).ln() - 1.0;
+    assert!((returned_constant(&emit(source, Dtype::F64), Dtype::F64) - expected).abs() < 1e-12);
+}
+
+#[test]
+fn normal_half_squares_can_sum_to_a_finite_score() {
+    // Each square fits in f32, and so does their half sum.
+    for (law, data) in [
+        ("iid(Normal(0.0,6e-20),2)", "[-1.0,1.0]"),
+        ("Normal.([0.0,0.0],6e-20)", "[-1.0,1.0]"),
+        ("Normal.([0.0,0.0],6e-20)", "[1.0,1.0]"),
+    ] {
+        let source = format!("outputs=logdensityof({law},{data})");
+        let actual = returned_constant(&emit(&source, Dtype::F32), Dtype::F32);
+        assert!((actual * 6e-20 * 6e-20 + 1.0).abs() < 1e-6);
     }
 }
 
