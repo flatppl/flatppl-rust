@@ -1672,13 +1672,26 @@ impl<'a> Plan<'a> {
         let Key::Node(value) = self.query.key(self.module, value)? else {
             return Ok(None);
         };
-        let Some((op, &[arg], _)) = pointwise_call(self.module, value) else {
+        let Some((op, args, _)) = pointwise_call(self.module, value) else {
             return Ok(None);
         };
-        let rule = match (outer, op) {
-            (BuiltinId::Real, BuiltinId::Floor | BuiltinId::Ceil) => "real floor or ceil",
-            (BuiltinId::Real, BuiltinId::Round) => "real round",
-            (BuiltinId::Log, BuiltinId::Exp) => "identity",
+        let (rule, arg) = match (outer, op, args) {
+            (BuiltinId::Real, BuiltinId::Floor | BuiltinId::Ceil, &[x]) => {
+                ("real floor or ceil", x)
+            }
+            (BuiltinId::Real, BuiltinId::Round, &[x]) => ("real round", x),
+            (BuiltinId::Log, BuiltinId::Exp, &[x]) => ("identity", x),
+            (BuiltinId::Log, BuiltinId::Invlogit, &[x]) => ("log invlogit", x),
+            (BuiltinId::Log, BuiltinId::Sub, &[one, p])
+                if matches!(
+                    self.module.node(one),
+                    Node::Lit(Scalar::Real(1.0) | Scalar::Int(1))
+                ) && let Key::Node(p) = self.query.key(self.module, p)?
+                    && let Some((BuiltinId::Invlogit, &[x], _)) =
+                        pointwise_call(self.module, p) =>
+            {
+                ("log complement invlogit", x)
+            }
             _ => return Ok(None),
         };
         let Some(shape) = tensor::real_shape(self.module, arg) else {

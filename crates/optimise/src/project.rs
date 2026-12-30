@@ -832,7 +832,15 @@ impl<'a> Project<'a> {
     // changing the binding itself or looking through supplied inputs.
     fn resolve_probability(&self, head: &str, operands: &mut [NodeId]) {
         let p = match (head.strip_prefix("broadcast.").unwrap_or(head), operands) {
-            ("record.fp" | "record.kp", [p]) | ("mapped.Bernoulli", [_, p, _]) => p,
+            ("log" | "record.fp" | "record.kp", [p]) | ("mapped.Bernoulli", [_, p, _]) => p,
+            ("sub", [one, p])
+                if matches!(
+                    self.m.node(*one),
+                    Node::Lit(Scalar::Int(1) | Scalar::Real(1.0))
+                ) =>
+            {
+                p
+            }
             ("record.fn.fp" | "record.kn.kp", [_, p]) | ("mapped.Binomial", [_, _, p, _]) => p,
             _ => return,
         };
@@ -840,7 +848,9 @@ impl<'a> Project<'a> {
             && rhs != *p
             && let Node::Call(call) = self.m.node(rhs)
             && let Some((op, _)) = crate::lowered::head(self.m, call)
-            && matches!(op.as_str(), "invlogit" | "broadcast.invlogit")
+            && (matches!(op.as_str(), "invlogit" | "broadcast.invlogit")
+                || (matches!(head, "log" | "broadcast.log")
+                    && matches!(op.as_str(), "sub" | "broadcast.sub")))
         {
             *p = rhs;
         }

@@ -296,17 +296,6 @@ impl Emitter<'_> {
         })
     }
 
-    fn scalar_source(&self, x: &Value) -> Value {
-        let mut source = x.clone();
-        while source.ty != MlirTy::Scalar {
-            match self.pointwise.get(&source.ssa).map(|p| &p.op) {
-                Some(Pointwise::Broadcast(a, _) | Pointwise::Reshape(a)) => source = a.clone(),
-                _ => return x.clone(),
-            }
-        }
-        source
-    }
-
     /// Hillis-Steele scan of `x_t = coef_t * x_(t-1) + offset_t` from `init`.
     /// After the level with shift `s`, each cell composes the last `2s` steps.
     fn doubling(

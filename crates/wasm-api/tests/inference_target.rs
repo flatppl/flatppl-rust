@@ -350,6 +350,21 @@ P = bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))";
 }
 
 #[test]
+fn fisher_sums_the_atom_and_count_probability_after_logit_lowering() {
+    for weight in ["invlogit(x)", "0.5"] {
+        let source = format!(
+            "x~Normal(0,1)
+p={weight}
+M=normalize(superpose(weighted(p,Binomial(2,invlogit(x))),weighted(1-p,Dirac(0))))
+y~iid(M,3)
+P=bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))"
+        );
+        let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+        assert_eq!(target["dimension"], 1);
+    }
+}
+
+#[test]
 fn fisher_accepts_exponential_mixture_weights() {
     for components in [
         "weighted(exp(x),Binomial(1,0.5)),weighted(1.0,Dirac(0))",
