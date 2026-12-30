@@ -6524,8 +6524,21 @@ impl<'m> Emitter<'m> {
         ));
         let emitter = packed.as_ref().map_or(&self, |(emitter, _)| emitter);
         let body = segment_reductions::finish(emitter, args, &rets);
+        let shared = emitter.shared_cpu_maps(&body, &rets);
         for line in body.lines() {
             out.push_str("    ");
+            if !shared.is_empty()
+                && let Some((name, rhs)) = line.split_once(" = ")
+                && let Some(&value) = shared.get(name)
+            {
+                let mut temp = value.clone();
+                temp.ssa = format!("%map{}", &name[1..]);
+                if !args.iter().any(|(arg, ..)| arg == &temp.ssa) {
+                    let barrier = emitter.unary_rhs("stablehlo.optimization_barrier", &temp);
+                    out.push_str(&format!("{} = {rhs}\n    {name} = {barrier}\n", temp.ssa));
+                    continue;
+                }
+            }
             out.push_str(line);
             out.push('\n');
         }

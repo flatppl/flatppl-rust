@@ -134,6 +134,67 @@ impl Pointwise {
 }
 
 impl Emitter<'_> {
+    /// A joint value and gradient can repeat the same sine or cosine in
+    /// several CPU loops. Keep one array in that case. Single scores and
+    /// pointwise uses within one loop usually benefit from fusion.
+    pub(super) fn shared_cpu_maps<'a>(
+        &'a self,
+        body: &'a str,
+        results: &[&'a Value],
+    ) -> HashMap<&'a str, &'a Value> {
+        let mut shared = HashMap::new();
+        if self.target != crate::Target::Cpu
+            || self.restrict_enzyme_compatible
+            || results.iter().filter(|v| v.elem == ElemKind::Real).count() < 2
+            || !self.pointwise.values().any(|p| {
+                matches!(&p.op, Pointwise::Unary(name, _)
+                    if matches!(name.as_str(), "stablehlo.sine" | "stablehlo.cosine"))
+            })
+        {
+            return shared;
+        }
+
+        // Each entry records the sole direct user and the sole downstream
+        // loop, if unique. A shared consumer needs just one input.
+        let mut uses = HashMap::new();
+        for r in results {
+            let name = r.ssa.as_str();
+            uses.insert(name, (Some(name), Some(name)));
+        }
+        for line in body.lines().rev() {
+            let Some((ssa, rhs)) = line.split_once(" = ") else {
+                continue;
+            };
+            let (user, mut sink) = uses.remove(ssa).unwrap_or((None, Some(ssa)));
+            if user.is_none()
+                && sink.is_none()
+                && (rhs.starts_with("stablehlo.sine ") || rhs.starts_with("stablehlo.cosine "))
+                && let Some(Producer { value, .. }) = self.pointwise.get(ssa)
+                && value.elem == ElemKind::Real
+                && matches!(constants::element_count(&value.ty), Some(64..))
+            {
+                shared.insert(ssa, value);
+                sink = Some(ssa);
+            }
+            if rhs.starts_with("stablehlo.reduce(") || rhs.starts_with("stablehlo.dot_general ") {
+                sink = Some(ssa);
+            }
+            // Each lane of a packed sum has a separate input expression.
+            let packed = rhs.starts_with("\"stablehlo.reduce\"");
+            for (_, input) in packing::ssa_uses(rhs) {
+                let loop_id = if packed { Some(input) } else { sink };
+                let (direct, root) = uses.entry(input).or_insert((Some(ssa), loop_id));
+                if *direct != Some(ssa) {
+                    *direct = None;
+                }
+                if *root != loop_id {
+                    *root = None;
+                }
+            }
+        }
+        shared
+    }
+
     /// Two compatible operands will broadcast together. If the second
     /// already has more cells, the first must repeat along some axis.
     pub(crate) fn repeats_over(&self, input: &Value, cells: &Value) -> bool {
