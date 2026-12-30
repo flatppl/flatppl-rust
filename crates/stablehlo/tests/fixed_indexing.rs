@@ -62,6 +62,25 @@ fn builtin_broadcast_indexes_each_held_vector_cell() {
 }
 
 #[test]
+fn concatenated_fills_repeat_adjacent_elements_by_block() {
+    let source = "x = elementof(cartpow(reals, 5))\ninputs = x\n\
+        y = exp.(x)\noutputs = cat(fill(y[2], 7), fill(y[3], 7), fill(y[4], 7))";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let ir = emit(source, dtype);
+        assert!(ir.contains("tensor<3x7xf"), "{ir}");
+        assert!(!ir.contains("stablehlo.concatenate"), "{ir}");
+    }
+
+    for mixed in [
+        source.replace("y[3]", "x[3]"),
+        source.replace("y[3]", "y[4]"),
+        source.replace("y[3], 7", "y[3], 2"),
+    ] {
+        assert!(emit(&mixed, Dtype::F64).contains("stablehlo.concatenate"));
+    }
+}
+
+#[test]
 fn repeated_fixed_values_share_an_expensive_map_and_keep_the_output_shape() {
     let source = "x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]\n\
         d = (addaxes(x, 0, 1) .- addaxes(x, 1, 0)).^2\n\
