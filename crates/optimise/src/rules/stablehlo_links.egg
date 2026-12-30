@@ -127,7 +127,13 @@
 (rule ((= e (U "log" (T "ifelse" c (Real 4607182418800017408) y))))
       ((union e (T "ifelse" c (Real 0) (U "log" y))))
       :ruleset stablehlo-links :name "stablehlo-links.guarded-log-scalar")
+; Retain the log probability when the sigmoid rounds to zero or one.
+(rule ((= e (U "log" (U "invlogit" x))))
+      ((union e (U "neg" (U "softplus" (U "neg" x)))) (linked-law e))
+      :ruleset stablehlo-links :name "stablehlo-links.log-invlogit-scalar")
+(rule ((= e (U "broadcast.log" (U "broadcast.invlogit" x))))
+      ((union e (U "broadcast.neg" (U "broadcast.softplus" (U "broadcast.neg" x)))) (linked-law e))
+      :ruleset stablehlo-links :name "stablehlo-links.log-invlogit-cells")
 (rule ((= e (U "broadcast.log" (U "softmax" x))))
       ((union e (U "logsoftmax" x)))
       :ruleset stablehlo-links :name "stablehlo-links.log-softmax")
-

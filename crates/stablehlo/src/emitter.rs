@@ -1343,25 +1343,28 @@ impl<'m> Emitter<'m> {
         self.select(&near, &near_v, &far_v)
     }
 
-    /// `softplus(x) = ln(1 + eˣ)` (spec §07). Positive `x` reads
-    /// `x + log1p(e⁻ˣ)`, the rest `log1p(eˣ)`, so no lane exponentiates a large
-    /// positive number. Each branch reads `x` held at an interior point of its
-    /// range (1 and −1), not at the cut 0, so the derivative at 0 is ½.
+    /// softplus(x) = max(x, 0) + log1p(exp(−|x|)). For downstream AD
+    /// select both signs with the same predicate to give derivative ½ at zero.
     pub(crate) fn softplus(&mut self, a: &Value) -> Value {
         let a = self.convert(a, ElemKind::Real);
         let zero = self.constant_like(0.0, &a);
         let positive = self.compare("GT", &a, &zero);
-        let high_hold = self.constant_like(1.0, &a);
-        let low_hold = self.constant_like(-1.0, &a);
-        let high = self.select(&positive, &a, &high_hold);
-        let low = self.select(&positive, &low_hold, &a);
-        let decay = self.neg(&high);
-        let decay = self.exp(&decay);
-        let high_v = self.log1p(&decay);
-        let high_v = self.add(&high, &high_v);
-        let growth = self.exp(&low);
-        let low_v = self.log1p(&growth);
-        self.select(&positive, &high_v, &low_v)
+        let exponent = if self.restrict_enzyme_compatible {
+            let negative = self.neg(&a);
+            self.select(&positive, &negative, &a)
+        } else {
+            // Opposite logits have the same tail.
+            let operand = match self.pointwise.get(&a.ssa).map(|p| &p.op) {
+                Some(Pointwise::Unary(op, x)) if op == "stablehlo.negate" => x.clone(),
+                _ => a.clone(),
+            };
+            let magnitude = self.abs(&operand);
+            self.neg(&magnitude)
+        };
+        let decay = self.exp(&exponent);
+        let tail = self.log1p(&decay);
+        let shift = self.select(&positive, &a, &zero);
+        self.add(&shift, &tail)
     }
 
     /// `logaddexp(a, b) = ln(eᵃ + eᵇ)` (spec §07): the larger argument plus

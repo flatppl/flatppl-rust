@@ -97,6 +97,9 @@
 (rewrite (Pullback "exp" 1 0) (Binary "mul" (Bar) (Out)) :ruleset pullbacks)
 (rewrite (Pullback "expm1" 1 0) (Binary "mul" (Bar) (Unary "exp" (Arg 0))) :ruleset pullbacks)
 (rewrite (Pullback "log" 1 0) (Binary "divide" (Bar) (Arg 0)) :ruleset pullbacks)
+; Differentiate before the probability underflows.
+(rewrite (Pullback "log invlogit" 1 0)
+  (Binary "mul" (Bar) (Unary "invlogit" (Unary "neg" (Arg 0)))) :ruleset pullbacks)
 (rewrite (Pullback "log1p" 1 0) (Binary "divide" (Bar) (Binary "add" (Real 1.0) (Arg 0))) :ruleset pullbacks)
 (rewrite (Pullback "log1mexp" 1 0)
   (Unary "neg" (Binary "divide" (Bar) (Unary "expm1" (Unary "neg" (Arg 0)))))

@@ -364,6 +364,16 @@ fn link_laws_lower_to_their_stable_forms() {
     // (model, names the stable form keeps, names it removes)
     let cases = [
         (
+            "x = elementof(reals)\ninputs = x\noutputs = log(invlogit(x))\n".to_owned(),
+            &["softplus"][..],
+            &["invlogit"][..],
+        ),
+        (
+            format!("{VECTOR}outputs = log.(invlogit.(v))\n"),
+            &["softplus"][..],
+            &["invlogit"][..],
+        ),
+        (
             format!("{VECTOR}outputs = logdensityof(Bernoulli.(invlogit.(v)), [1, 0, 1])\n"),
             &["log1p", "abs"][..],
             &["Bernoulli", "invlogit"][..],

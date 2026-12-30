@@ -285,16 +285,19 @@ pub(super) fn reduced_log_rate_term(
             head.strip_prefix("broadcast.").unwrap_or(head),
             link_term(terms, x),
         ),
-        ("log", Some("exp" | "softmax")) | ("iszero", Some("exp"))
+        ("log", Some("exp" | "softmax" | "invlogit")) | ("iszero", Some("exp"))
     )
 }
 
 /// A head the link rules replace by a stable form in the same class: a law of
-/// a link family, or `iszero` of an `exp` that underflows.
+/// a link family, a log probability, or `iszero` of an `exp` that underflows.
 pub(super) fn unstable_head(head: &str) -> bool {
     link_law_head(head)
         || head.starts_with("broadcast.mapped.")
-        || matches!(head, "iszero" | "broadcast.iszero")
+        || matches!(
+            head,
+            "iszero" | "broadcast.iszero" | "log" | "broadcast.log"
+        )
 }
 
 /// A lowered density head of a family the link rules read.
@@ -380,7 +383,7 @@ fn reduced_log_rate_path(m: &Module, id: NodeId) -> Option<Vec<NodeId>> {
         return None;
     };
     let (path, link) = link_path(m, x)?;
-    (link == "exp" || (op == "log" && link == "softmax"))
+    (link == "exp" || (op == "log" && matches!(link, "softmax" | "invlogit")))
         .then(|| std::iter::once(id).chain(path).collect())
 }
 

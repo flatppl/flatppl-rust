@@ -46,6 +46,30 @@ fn constant_weight_cancels_only_under_a_valid_mass_guard() {
 }
 
 #[test]
+fn logit_weights_use_the_link_only_when_the_probability_is_derived() {
+    let source = |inputs: &str| {
+        format!(
+            "x = elementof(reals)\np = invlogit(x)\nq = invlogit(-x)\ninputs = {inputs}\n\
+         m = normalize(superpose(weighted(p, Bernoulli(0.5)), weighted(q, Dirac(0))))\n\
+         outputs = logdensityof(m, 1)"
+        )
+    };
+    let linked = flatppl_syntax::print(&lower(&source("x")));
+    assert!(linked.contains("softplus"), "{linked}");
+    let supplied = flatppl_syntax::print(&lower(&source("(p, q)")));
+    assert!(!supplied.contains("softplus"), "{supplied}");
+    assert!(supplied.contains("log(p)"), "{supplied}");
+    // Counting measures can also be evaluated at real-valued points.
+    for s in [
+        source("x").replace("m, 1", "m, 0.0"),
+        source("x").replace("Dirac(0)", "Dirac(0.5)"),
+    ] {
+        let mut model = lower(&s);
+        assert!(flatppl_infer::infer(&mut model).is_empty());
+    }
+}
+
+#[test]
 fn positive_constant_weight_preserves_sample_and_successor_state() {
     let prefix = "state = rnginit(19)\n";
     for base in ["Normal(2, 3)", "Poisson(2)"] {

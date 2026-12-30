@@ -204,6 +204,8 @@ outputs = aggregate(sum, [], lanes[.i, .j] * w[.i, .j])
 #[test]
 fn logit_pullbacks_skip_rounded_probabilities() {
     for source in [
+        "eta = elementof(reals)\ninputs = eta\noutputs = log(invlogit(eta))",
+        "eta = elementof(cartpow(reals, 4))\ninputs = eta\noutputs = sum(log.(invlogit.(eta)))",
         "
 eta = elementof(reals)
 p = invlogit(eta)

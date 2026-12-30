@@ -1679,6 +1679,7 @@ impl<'a> Plan<'a> {
             (BuiltinId::Real, BuiltinId::Floor | BuiltinId::Ceil) => "real floor or ceil",
             (BuiltinId::Real, BuiltinId::Round) => "real round",
             (BuiltinId::Log, BuiltinId::Exp) => "identity",
+            (BuiltinId::Log, BuiltinId::Invlogit) => "log invlogit",
             _ => return Ok(None),
         };
         let Some(shape) = tensor::real_shape(self.module, arg) else {
