@@ -206,7 +206,7 @@ pub struct Emitter<'m> {
     dtype: Dtype,
     restrict_enzyme_compatible: bool,
     /// See [`crate::EmitOptions::source_derivative`].
-    source_derivative: bool,
+    pub(crate) source_derivative: bool,
     check_parameters: bool,
     pub(crate) sufficient_statistics: bool,
     /// A tentative fixed-design reduction can materialize small integer histories.

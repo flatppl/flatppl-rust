@@ -312,7 +312,7 @@ pub struct EmitOptions {
     pub restrict_enzyme_compatible: bool,
     /// The module is a source derivative, which no Enzyme pass differentiates.
     /// Refusals that exist only for Enzyme's sake are lifted where the restricted
-    /// lowering handles the case; every lowering choice stays as restricted.
+    /// lowering handles the case. The score can share work with its pullback.
     pub source_derivative: bool,
     /// Opt in to adaptive numerical integration. `None` requires exact lowering.
     pub integration: Option<IntegrationOptions>,
