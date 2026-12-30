@@ -1,6 +1,6 @@
 //! Reuse primitive predictor evaluations for repeated fixed pointwise rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     Expr, Factor, Reducer, call, map, materialize, op, per_cell, resolve, resolve_record_field,
@@ -66,6 +66,7 @@ fn pointwise(name: &str) -> Option<&'static str> {
         "neg" => "neg",
         "exp" => "exp",
         "invlogit" => "invlogit",
+        "tanh" => "tanh",
         "log" => "log",
         "log1p" => "log1p",
         "sqrt" => "sqrt",
@@ -77,27 +78,43 @@ fn pointwise(name: &str) -> Option<&'static str> {
 
 impl Predictor {
     fn partition(&self, count: usize, max_groups: usize) -> Option<(Vec<usize>, Vec<i64>)> {
-        let mut lookup = HashMap::new();
-        let mut rows = Vec::new();
         let mut indices = Vec::with_capacity(count);
-        let mut key = Vec::with_capacity(self.columns.len());
-        for i in 0..count {
-            key.clear();
-            key.extend(self.columns.iter().map(|c| c.keys[i]));
-            let at = if let Some(&at) = lookup.get(&key) {
-                at
-            } else {
-                let at = rows.len();
-                lookup.insert(key.clone(), at);
-                rows.push(i);
-                at
-            };
-            if rows.len() > max_groups {
-                return None;
-            }
-            indices.push(at as i64 + 1);
-        }
+        let rows = self.group(count, max_groups, |at| indices.push(at as i64 + 1))?;
         Some((rows, indices))
+    }
+
+    fn group(
+        &self,
+        count: usize,
+        max_groups: usize,
+        mut observe: impl FnMut(usize),
+    ) -> Option<Vec<usize>> {
+        let mut single = HashMap::new();
+        let mut tuples = HashMap::new();
+        let mut rows = Vec::new();
+        let mut key = Vec::new();
+        for i in 0..count {
+            let at = if let [column] = self.columns.as_slice() {
+                *single.entry(column.keys[i]).or_insert(rows.len())
+            } else {
+                key.clear();
+                key.extend(self.columns.iter().map(|c| c.keys[i]));
+                if let Some(&at) = tuples.get(&key) {
+                    at
+                } else {
+                    tuples.insert(key.clone(), rows.len());
+                    rows.len()
+                }
+            };
+            if at == rows.len() {
+                if at == max_groups {
+                    return None;
+                }
+                rows.push(i);
+            }
+            observe(at);
+        }
+        Some(rows)
     }
 
     fn visit(
@@ -163,6 +180,9 @@ impl Predictor {
             Plan::Gather(if origin == 0 { "get0" } else { "get" }, array, selector)
         } else {
             let c = call(m, id, "broadcast")?;
+            if !c.named.is_empty() || c.inputs.is_some() {
+                return None;
+            }
             let (head, args) = c.args.split_first()?;
             let Node::Const(head) = m.node(*head) else {
                 return None;
@@ -222,6 +242,129 @@ impl Predictor {
         cache[at] = Some(value);
         value
     }
+}
+
+// Only change sums that feed the result additively. A comparison or an
+// integer conversion could observe the different floating point order.
+pub(super) fn score(r: &Reducer, m: &mut Module, root: NodeId) -> Option<NodeId> {
+    let mut changes = HashMap::new();
+    let result = additive(r, m, root, &mut changes)?;
+
+    // Leave shared sums alone. Rewriting just one use in s - abs(s)
+    // would evaluate the same sum in two different orders.
+    if changes.len() == 1 {
+        return Some(result);
+    }
+    let inputs: HashSet<_> = changes
+        .iter()
+        .filter_map(|(&id, change)| {
+            change.as_ref()?;
+            let sum = call(m, id, "sum")?;
+            Some(resolve(m, sum.args[0], &r.boundary))
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let id = resolve(m, node, &r.boundary);
+        if let Node::Call(call) = m.node(id) {
+            if seen.insert(id) {
+                pending.extend(call.args.iter().copied());
+                pending.extend(call.named.iter().map(|arg| arg.value));
+            } else if inputs.contains(&id) || changes.get(&id).is_some_and(Option::is_some) {
+                return None;
+            }
+        }
+    }
+    Some(result)
+}
+
+fn additive(
+    r: &Reducer,
+    m: &mut Module,
+    node: NodeId,
+    changes: &mut HashMap<NodeId, Option<NodeId>>,
+) -> Option<NodeId> {
+    let id = resolve(m, node, &r.boundary);
+    if let Some(&result) = changes.get(&id) {
+        return result;
+    }
+    let Node::Call(c) = m.node(id) else {
+        return None;
+    };
+    if c.inputs.is_some() || !c.named.is_empty() {
+        return None;
+    }
+    let (name, args) = super::operation(m, id)?;
+    let result = if matches!((name, args), ("add" | "sub", [_, _]) | ("neg", [_]))
+        && call(m, id, "broadcast").is_none()
+    {
+        let args = args.to_vec();
+        let terms = args
+            .iter()
+            .map(|&x| additive(r, m, x, changes).unwrap_or(x))
+            .collect::<Vec<_>>();
+        (terms != args).then(|| flatppl_core::graph::rebuild_with_children(m, id, &terms))
+    } else if let Some(sum) = call(m, id, "sum")
+        && let [values] = *sum.args
+    {
+        reduce_sum(r, m, values)
+    } else {
+        return None;
+    };
+    changes.insert(id, result);
+    result
+}
+
+fn reduce_sum(r: &Reducer, m: &mut Module, values: NodeId) -> Option<NodeId> {
+    let values = resolve(m, values, &r.boundary);
+    let Type::Array { shape, elem } = m.type_of(values)? else {
+        return None;
+    };
+    let [Dim::Static(n)] = **shape else {
+        return None;
+    };
+    if n < 4 || **elem != Type::Scalar(ScalarType::Real) {
+        return None;
+    }
+    // Sum nonnegative terms to avoid amplifying cancellation between groups.
+    let (head, args) = super::operation(m, values)?;
+    let square = matches!((head, args), ("pow", [_, exponent])
+        if matches!(m.node(*exponent), Node::Lit(Scalar::Int(2) | Scalar::Real(2.0))));
+    if !matches!(head, "exp" | "invlogit" | "abs" | "sqrt") && !square {
+        return None;
+    }
+    let mut predictor = Predictor::default();
+    let plan = predictor.visit(m, r, values, n, 0)?;
+    if predictor.columns.is_empty() || !predictor.has_gather_or_nonlinearity {
+        return None;
+    }
+    let mut counts = Vec::new();
+    let rows = predictor.group(n as usize, (n as usize / 4).min(4096), |at| {
+        if at == counts.len() {
+            counts.push(0u32);
+        }
+        counts[at] += 1;
+    })?;
+    // A frequency also multiplies the derivative of each distinct term.
+    // Avoid overflowing a fixed covariate before opposite signs can cancel.
+    for (&i, &count) in rows.iter().zip(&counts) {
+        if predictor.columns.iter().any(|column| {
+            matches!(column.keys[i], Atom::Real(x)
+                if !(f64::from_bits(x) as f32 * count as f32).is_finite())
+        }) {
+            return None;
+        }
+    }
+    let compact = predictor.rebuild(m, plan, &rows, &mut vec![None; predictor.plans.len()]);
+    let weights = op(
+        "vector",
+        counts.into_iter().map(|n| Expr::Number(f64::from(n))),
+    );
+    Some(materialize(
+        m,
+        op("sum", [map("mul", [weights, Expr::Node(compact)])]),
+    ))
 }
 
 // Pool counts for repeated predictor rows before differentiating the link.

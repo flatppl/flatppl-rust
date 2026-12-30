@@ -145,6 +145,54 @@ fn family_reductions_are_portable_and_the_switch_preserves_the_query_abi() {
 }
 
 #[test]
+fn repeated_pointwise_scores_count_whole_rows() {
+    let rows = "x=[0.0,1.0,1.0,0.0,1.0,0.0,1.0,1.0,0.0,0.0,0.0,0.0]\n\
+                y=[3.0,2.0,2.0,3.0,2.0,3.0,2.0,2.0,2.0,2.0,2.0,2.0]\n\
+                a=elementof(reals)\ninputs=a";
+    for (expr, counts) in [
+        ("exp.((-exp(a)) .* x)", "[7.0, 5.0]"),
+        ("abs.(tanh.(a .* x .- y)) .^ 2", "[3.0, 5.0, 4.0]"),
+    ] {
+        let source = format!("{rows}\nv={expr}\ns=sum(v)\noutputs=1.0 - s");
+        let mut m = lower(&source, false);
+        assert_eq!(
+            flatppl_determinizer::sufficient_statistics(&mut m),
+            1,
+            "{source}"
+        );
+        let text = flatppl_syntax::print(&m);
+        assert!(text.contains(counts), "{text}");
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut m), 0);
+    }
+}
+
+#[test]
+fn repeated_scores_respect_other_readers_and_live_columns() {
+    let source = "x=[0.0,1.0,1.0,0.0,1.0,0.0,1.0,1.0]\n\
+                  a=elementof(reals)\nv=exp.(a .* x)\ns=sum(v)";
+    for (inputs, outputs) in [
+        ("(a,x)", "s"),
+        ("a", "(v,s)"),
+        ("a", "s + v[1]"),
+        ("a", "s > 1.0"),
+        ("a", "s - abs(s)"),
+        ("a", "sum(tanh.(a .* x))"),
+        (
+            "a",
+            "sum(exp.(a .* [1e38,-1e38,1e38,-1e38,1e38,-1e38,1e38,-1e38]))",
+        ),
+    ] {
+        let query = format!("{source}\ninputs={inputs}\noutputs={outputs}");
+        let mut m = lower(&query, false);
+        assert_eq!(
+            flatppl_determinizer::sufficient_statistics(&mut m),
+            0,
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn promoted_group_indices_and_circular_points_never_become_static_guards() {
     for source in [
         "mu=elementof(cartpow(reals,2))\ng=[1,2,1,2]\ny=[1.0,2.0,3.0,4.0]\ninputs=(mu,g)\noutputs=logdensityof(Normal.(mu[g],1.0),y)",
