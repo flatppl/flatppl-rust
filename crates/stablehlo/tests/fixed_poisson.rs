@@ -66,6 +66,23 @@ fn grouped_poisson_preserves_a_lazy_native_fallback() {
 }
 
 #[test]
+fn a_late_large_count_restores_earlier_rows_at_the_same_site() {
+    for (native_rows, grouped) in [(3, true), (4, false)] {
+        // Thirteen summaries leave room for three native rows out of 64.
+        let mut sites = (0..64).map(|i| i % 13 + 1).collect::<Vec<_>>();
+        sites[64 - native_rows..].fill(14);
+        let mut obs = vec![1; 64];
+        obs[63] = 64;
+        let source = format!(
+            "eta = external(cartpow(reals, 14))\nsites = {sites:?}\ninputs = eta\n\
+             outputs = sum(builtin_logdensityof.(Poisson, broadcast(record, rate = exp.(eta[sites])), {obs:?}))\n"
+        );
+        let ir = lower(&source, &EmitOptions::default());
+        assert_eq!(ir.contains("stablehlo.case"), grouped);
+    }
+}
+
+#[test]
 fn grouped_poisson_checks_only_used_sites_of_a_wide_source() {
     let source = query("", "", 64).replace("cartpow(reals, 3)", "cartpow(reals, 32768)");
     let mlir = lower(&source, &EmitOptions::default());
