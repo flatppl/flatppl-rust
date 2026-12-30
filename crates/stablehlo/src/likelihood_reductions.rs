@@ -370,6 +370,13 @@ impl Emitter<'_> {
                 return Ok(None);
             };
             match base.as_str() {
+                // A finite f32 location can overflow x - mu before division.
+                "Normal"
+                    if matches!(self.dtype, Dtype::F32)
+                        && !(f32::MAX + x.abs() as f32).is_finite() =>
+                {
+                    return Ok(None);
+                }
                 "Gamma" if x <= 0.0 => return Ok(None),
                 "Beta" if !(0.0 < x && x < 1.0) => return Ok(None),
                 "Exponential" if x < 0.0 => return Ok(None),
@@ -429,7 +436,9 @@ impl Emitter<'_> {
                 for x in values() {
                     let residual = real(x).unwrap() - center;
                     let square = residual * residual;
-                    if residual != 0.0 && square == 0.0 {
+                    // A subnormal square has already lost precision that a
+                    // subsequent division by a small scale can magnify.
+                    if residual != 0.0 && !square.is_normal() {
                         return Ok(None);
                     }
                     residuals.add(residual);
@@ -445,17 +454,17 @@ impl Emitter<'_> {
                 let difference = self.sub(&center, &params[0]);
                 let z = self.div(&difference, &params[1]);
                 let z2 = self.mul(&z, &z);
-                let mean_quad = self.mul(&n, &z2);
+                let half_count = self.scalar(-0.5 * count as f64);
+                let mean_quad = self.mul(&half_count, &z2);
                 let residual_sum = self.div(&residual_sum, &params[1]);
                 let cross = self.mul(&z, &residual_sum);
-                let two = self.scalar(2.0);
-                let cross = self.mul(&two, &cross);
                 let spread = self.div(&spread, &params[1]);
-                let variance_quad = self.mul(&spread, &spread);
-                let quad = self.add(&mean_quad, &cross);
-                let quad = self.add(&quad, &variance_quad);
+                // The half sum can fit even when the sum of squares overflows.
                 let half = self.scalar(-0.5);
-                let quad = self.mul(&half, &quad);
+                let half_spread = self.mul(&half, &spread);
+                let variance_quad = self.mul(&half_spread, &spread);
+                let quad = self.sub(&mean_quad, &cross);
+                let quad = self.add(&quad, &variance_quad);
                 let log_scale = self.log(&params[1]);
                 let constant = self.scalar(0.5 * (2.0 * std::f64::consts::PI).ln());
                 let normalizer = self.add(&log_scale, &constant);

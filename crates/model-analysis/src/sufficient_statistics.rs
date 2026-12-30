@@ -1028,9 +1028,26 @@ impl Reducer {
             "Normal" | "LogNormal" if real => {
                 let mu = mu?;
                 let sigma = sigma?;
-                if fixed
-                    .as_ref()
-                    .is_some_and(|v| v.iter().any(|x| !x.is_finite()))
+                // Centering must not hide overflow in x - mu before division.
+                let overflow = |x: f64| !(f32::MAX + x.abs() as f32).is_finite();
+                if let Some(values) = &fixed {
+                    if values
+                        .iter()
+                        .any(|&x| !x.is_finite() || name == "Normal" && overflow(x))
+                    {
+                        return None;
+                    }
+                } else if name == "Normal"
+                    // Negative literals can be calls to neg.
+                    && let Some(data) = call(
+                        m,
+                        resolve_record_field(m, observed, &self.boundary),
+                        "vector",
+                    )
+                    && data.args.iter().any(|&id| {
+                        matches!(histogram::fixed_scalar(m, id, self), Some(Scalar::Real(x))
+                            if overflow(x))
+                    })
                 {
                     return None;
                 }
@@ -1144,7 +1161,7 @@ impl Reducer {
                 let cross = op(
                     "mul",
                     [
-                        op("mul", [num(2.0), n.clone()]),
+                        n.clone(),
                         op(
                             "mul",
                             [z, op("divide", [residual_sum.clone(), sigma.clone()])],
@@ -1153,13 +1170,9 @@ impl Reducer {
                 );
                 let cross = op("ifelse", [op("iszero", [residual_sum]), num(0.0), cross]);
                 let spread = op("mul", [op("divide", [scale, sigma]), spread]);
-                let correction = op(
-                    "mul",
-                    [
-                        num(0.5),
-                        op("add", [cross, op("mul", [spread.clone(), spread])]),
-                    ],
-                );
+                // The half sum can fit even when the sum of squares overflows.
+                let half_spread = op("mul", [num(0.5), spread.clone()]);
+                let correction = op("add", [cross, op("mul", [half_spread, spread])]);
                 let score = if name == "Normal" {
                     op(
                         "sub",
