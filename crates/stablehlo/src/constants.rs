@@ -122,6 +122,15 @@ impl Emitter<'_> {
         }
     }
 
+    /// Check the emitted values, including rounded literals and sliced views.
+    pub(crate) fn fixed_nondecreasing(&self, value: &Value) -> bool {
+        self.fixed_operand(value).is_some_and(|cells| {
+            cells
+                .windows(2)
+                .all(|pair| compare_scalars("LE", &pair[0], &pair[1]) == Some(Scalar::Bool(true)))
+        })
+    }
+
     /// Read a fixed element without expanding its views. Also follow fixed
     /// conditions, comparisons, conversions, and sign operations.
     pub(crate) fn fixed_scalar_at(&self, value: &Value, index: usize) -> Option<Scalar> {

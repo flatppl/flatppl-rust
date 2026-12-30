@@ -256,6 +256,61 @@ fn unsupported_advanced_selectors_refuse() {
 }
 
 #[test]
+fn aggregate_counts_ordered_thresholds_without_a_comparison_matrix() {
+    let source = "e = linspace(-2.0, 3.0, 81)[indicesof(zeros(80))]\n\
+                  f(x) = aggregate(sum, [.i], e[.j] <= x[.i])\n\
+                  x = external(cartpow(cartpow(reals, 128), 2))\ninputs = x\noutputs = f.(x)";
+    let ir = emit(source).unwrap();
+    assert!(
+        ir.contains("tensor<2x128xi32>") && !ir.contains("128x80x"),
+        "{ir}"
+    );
+    let single = source
+        .replace("cartpow(cartpow(reals, 128), 2)", "cartpow(reals, 128)")
+        .replace("f.(x)", "f(x)");
+    let ir = emit(&single).unwrap();
+    assert!(
+        ir.contains("stablehlo.while") && !ir.contains("128x80x"),
+        "{ir}"
+    );
+    for fallback in [
+        source.replace("inputs = x", "inputs = (e, x)"),
+        source.replace("linspace(-2.0, 3.0, 81)", "cat(ones(40), zeros(41))"),
+    ] {
+        assert!(emit(&fallback).unwrap().contains("128x80x"));
+    }
+}
+
+#[test]
+fn threshold_counts_keep_ties_at_the_comparison_precision() {
+    for (predicate, ints, reals) in [
+        (
+            "e[.j] <= x[.i]",
+            "[0, 512, 1025, 1025]",
+            "[0, 1025, 1025, 1025]",
+        ),
+        ("x[.i] > e[.j]", "[0, 0, 512, 1025]", "[0, 0, 0, 1025]"),
+        (
+            "x[.i] <= e[.j]",
+            "[1025, 1025, 513, 0]",
+            "[1025, 1025, 1025, 0]",
+        ),
+        ("e[.j] > x[.i]", "[1025, 513, 0, 0]", "[1025, 0, 0, 0]"),
+    ] {
+        let query = format!(
+            "e = cat(fill(16777216,512),fill(16777217,513))\n\
+            x = [16777215,16777216,16777217,16777218]\n\
+            outputs = aggregate(sum, [.i], {predicate})"
+        );
+        let ir = emit(&query).unwrap();
+        assert!(ir.contains(ints), "{ir}");
+        // The two consecutive integer thresholds round to one f32 value.
+        let ir = emit(&query.replace("x = [", "x = 1.0 .* [")).unwrap();
+        assert!(ir.contains(reals), "{ir}");
+    }
+}
+
+#[test]
 fn aggregate_of_position_matched_update_rows_lowers_to_scatter() {
     let source = "x = external(cartpow(reals, [4, 2]))\n\
                   row = external(cartpow(integers, 3))\n\
