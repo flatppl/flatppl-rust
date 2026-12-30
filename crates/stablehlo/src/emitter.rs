@@ -1343,28 +1343,32 @@ impl<'m> Emitter<'m> {
         self.select(&near, &near_v, &far_v)
     }
 
-    /// softplus(x) = max(x, 0) + log1p(exp(−|x|)). For downstream AD
-    /// select both signs with the same predicate to give derivative ½ at zero.
+    /// softplus(x) = max(x, 0) + log1p(exp(−|x|)).
+    /// Opposite logits share the tail and its choice of side at zero.
+    /// Select the complete branches so AD cannot break a separate max tie.
     pub(crate) fn softplus(&mut self, a: &Value) -> Value {
         let a = self.convert(a, ElemKind::Real);
-        let zero = self.constant_like(0.0, &a);
-        let positive = self.compare("GT", &a, &zero);
+        let (x, reversed) = match self.pointwise.get(&a.ssa).map(|p| &p.op) {
+            Some(Pointwise::Unary(op, x)) if op == "stablehlo.negate" => (x.clone(), true),
+            _ => (a.clone(), false),
+        };
+        let zero = self.constant_like(0.0, &x);
+        let nonnegative = self.compare("GE", &x, &zero);
         let exponent = if self.restrict_enzyme_compatible {
-            let negative = self.neg(&a);
-            self.select(&positive, &negative, &a)
+            let negative = self.neg(&x);
+            self.select(&nonnegative, &negative, &x)
         } else {
-            // Opposite logits have the same tail.
-            let operand = match self.pointwise.get(&a.ssa).map(|p| &p.op) {
-                Some(Pointwise::Unary(op, x)) if op == "stablehlo.negate" => x.clone(),
-                _ => a.clone(),
-            };
-            let magnitude = self.abs(&operand);
+            let magnitude = self.abs(&x);
             self.neg(&magnitude)
         };
         let decay = self.exp(&exponent);
         let tail = self.log1p(&decay);
-        let shift = self.select(&positive, &a, &zero);
-        self.add(&shift, &tail)
+        let shifted = self.add(&a, &tail);
+        if reversed {
+            self.select(&nonnegative, &tail, &shifted)
+        } else {
+            self.select(&nonnegative, &shifted, &tail)
+        }
     }
 
     /// `logaddexp(a, b) = ln(eᵃ + eᵇ)` (spec §07): the larger argument plus
