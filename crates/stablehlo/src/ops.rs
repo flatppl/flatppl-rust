@@ -2872,7 +2872,8 @@ fn lower_logsumexp(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value
         let saturated = if e.target() == crate::Target::Cpu {
             let valid = e.compare("EQ", &v, &v);
             let valid = e.reduce_all(&valid);
-            e.and(&saturated, &valid)
+            // Keep the guard pure so adjacent normalizers can pack together.
+            e.binary("stablehlo.and", &saturated, &valid)
         } else {
             saturated
         };
