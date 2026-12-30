@@ -9,7 +9,7 @@
 
 use flatppl_core::graph::build_call;
 use flatppl_core::{
-    BuiltinId, Call, CallHead, Idx, Module, NamedArg, NamedKind, Node, NodeId, RefNs,
+    BuiltinId, Call, CallHead, Idx, Module, NamedArg, NamedKind, Node, NodeId, RefNs, Scalar,
 };
 
 use crate::RulePolicy;
@@ -35,7 +35,7 @@ const RULESETS: &[(&str, &[&str])] = &[(
 fn guard_op(op: &str, arity: usize) -> bool {
     matches!(
         (op, arity),
-        ("log" | "iszero", 1) | ("le" | "land" | "lor", 2) | ("ifelse", 3)
+        ("log" | "iszero", 1) | ("le" | "land" | "lor" | "sub", 2) | ("ifelse", 3)
     )
 }
 
@@ -262,6 +262,12 @@ fn link_term(terms: &[crate::engine::Term], mut id: usize) -> Option<&'static st
                 id = v;
             }
             ("get" | "get0", &[x, _]) => id = x,
+            ("sub", &[one, p])
+                if matches!(terms[one], Term::Integer(1))
+                    || matches!(terms[one], Term::Real(bits) if bits == 1.0f64.to_bits() as i64) =>
+            {
+                id = p;
+            }
             _ => return None,
         }
     }
@@ -334,6 +340,11 @@ fn link_path(m: &Module, mut id: NodeId) -> Option<(Vec<NodeId>, &'static str)> 
                     ("ifelse", &[_, k, v]) if matches!(m.node(k), Node::Lit(_)) => id = v,
                     // A gather of a link's cells: the link rules move the link outside.
                     ("get" | "get0", &[x, _]) => id = x,
+                    ("sub", &[one, p])
+                        if matches!(m.node(one), Node::Lit(Scalar::Int(1) | Scalar::Real(1.0))) =>
+                    {
+                        id = p
+                    }
                     _ => return None,
                 }
             }
