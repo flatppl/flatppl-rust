@@ -38,12 +38,15 @@ fn sum(parts: impl Iterator<Item = String>) -> String {
     }
 }
 
-// Inspection metadata flattens nested Cartesian powers. Do not rebuild those
-// as matrices: their broadcast semantics differ even when the ABI agrees.
+// Arrays of arrays share the scalar tensor ABI. Preserve their cell boundaries
+// with Domain::of_value so the chart broadcasts over the correct axes.
 pub fn supported_container(ty: &Type) -> bool {
     match ty {
         Type::Scalar(_) => true,
-        Type::Array { elem, .. } => matches!(elem.as_ref(), Type::Scalar(_)),
+        Type::Array { elem, .. } => {
+            matches!(elem.as_ref(), Type::Scalar(_) | Type::Array { .. })
+                && supported_container(elem)
+        }
         Type::Record(fields)
         | Type::Table {
             columns: fields, ..
@@ -389,41 +392,22 @@ impl Domain {
                         scalar: false,
                     });
                 }
-                let cell = of.chart("coordinate")?;
-                if !cell.scalar {
-                    let lift = |expression: &str| {
-                        format!("broadcast(coordinate -> {expression}, {point})")
-                    };
-                    return Ok(Chart {
-                        domain: format!("cartpow({}, [{dims}])", cell.domain),
-                        free: format!("cartpow({}, [{dims}])", cell.free),
-                        constrain: lift(&cell.constrain),
-                        unconstrain: lift(&cell.unconstrain),
-                        valid_image: format!("lall({})", lift(&cell.valid_image)),
-                        log_det: if cell.log_det == "0.0" {
-                            "0.0".into()
-                        } else {
-                            format!("sum({})", lift(&cell.log_det))
-                        },
-                        size: size
-                            .checked_mul(cell.size)
-                            .ok_or("coordinate size overflows")?,
-                        free_size: size
-                            .checked_mul(cell.free_size)
-                            .ok_or("coordinate size overflows")?,
-                        scalar: false,
-                    });
+                // Nested broadcasts need distinct bindings for each cell.
+                let mut name = String::from("coordinate");
+                while point.contains(&name) {
+                    name.push('_');
                 }
+                let cell = of.chart(&name)?;
                 let lift = |expression: &str| {
-                    if expression == "coordinate" {
+                    if expression == name {
                         point.into()
                     } else {
-                        format!("broadcast(coordinate -> {expression}, {point})")
+                        format!("broadcast({name} -> {expression}, {point})")
                     }
                 };
                 Ok(Chart {
                     domain: format!("cartpow({}, [{dims}])", cell.domain),
-                    free: format!("cartpow(reals, [{dims}])"),
+                    free: format!("cartpow({}, [{dims}])", cell.free),
                     constrain: lift(&cell.constrain),
                     unconstrain: lift(&cell.unconstrain),
                     valid_image: format!("lall({})", lift(&cell.valid_image)),
@@ -432,8 +416,12 @@ impl Domain {
                     } else {
                         format!("sum({})", lift(&cell.log_det))
                     },
-                    size,
-                    free_size: size,
+                    size: size
+                        .checked_mul(cell.size)
+                        .ok_or("coordinate size overflows")?,
+                    free_size: size
+                        .checked_mul(cell.free_size)
+                        .ok_or("coordinate size overflows")?,
                     scalar: false,
                 })
             }
@@ -542,7 +530,9 @@ impl Domain {
                 let mut parts = Vec::new();
                 let complex = of.iter().any(Self::has_complex_elements);
                 for domain in of {
-                    if matches!(domain, Self::CartPow { shape, .. } if shape.len() != 1) {
+                    if let Self::CartPow { of, shape } = domain
+                        && (shape.len() != 1 || !of.chart(point)?.scalar)
+                    {
                         return Err("coordinate products currently require scalar or flat-vector components".into());
                     }
                     let base = domain.chart(point)?;
