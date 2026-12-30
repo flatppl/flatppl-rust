@@ -2564,6 +2564,16 @@ fn binary_logit_terms(e: &mut Emitter, z: &Value) -> (Value, Value) {
     (e.log1p(&minus_small), log_odds)
 }
 
+/// A select would expand shared logits to the observation shape before
+/// the nonlinear terms. Keep it when any lane might be outside support.
+fn supported_logit(e: &mut Emitter, logit: &Value, supported: &Value) -> Value {
+    if e.always_true(supported) {
+        return logit.clone();
+    }
+    let zero = e.scalar(0.0);
+    e.select(supported, logit, &zero)
+}
+
 /// The Bernoulli log mass at logit `logit` of a supported observation.
 pub(crate) fn bernoulli_logit_score(
     e: &mut Emitter,
@@ -2572,7 +2582,7 @@ pub(crate) fn bernoulli_logit_score(
     supported: &Value,
 ) -> Value {
     let zero = e.scalar(0.0);
-    let z = e.select(supported, logit, &zero);
+    let z = supported_logit(e, logit, supported);
     let (common, log_odds) = binary_logit_terms(e, &z);
     let nonnegative = e.compare("GE", &z, &zero);
     let likely = e.compare("EQ", success, &nonnegative);
@@ -2707,9 +2717,9 @@ pub(crate) fn binomial_logit_score(
     e.add(&linear, &common)
 }
 
-/// Guard each unused logarithm before differentiation. For one probability
+/// Guard each unused logarithm before differentiation. For probabilities
 /// shared by many cells, guard the two endpoints once and mask the cells
-/// that need the singular term. This keeps both logs scalar.
+/// that need the singular term. Keep both logs at the parameter shape.
 pub(crate) fn binomial_probability_score(
     e: &mut Emitter,
     p: &Value,
@@ -2720,7 +2730,8 @@ pub(crate) fn binomial_probability_score(
 ) -> Value {
     let shared = failures.ty != MlirTy::Scalar
         && (p.ty == MlirTy::Scalar
-            || matches!(&p.ty, MlirTy::Ranked(dims) if dims.iter().all(|d| *d == Some(1))));
+            || matches!(&p.ty, MlirTy::Ranked(dims) if dims.iter().all(|d| *d == Some(1)))
+            || e.repeats_over(p, failures) && support.is_none_or(|s| e.always_true(s)));
     let zero = e.scalar(0.0);
     let one = e.scalar(1.0);
     let (p, skip_success, skip_failure) = if shared {
@@ -2824,13 +2835,7 @@ fn binomial_mass(
     };
     let prob = match success_parameter {
         Success::Logit(logit) => {
-            // A select would expand shared logits to the observation shape
-            // before computing the two nonlinear terms.
-            let safe = if e.always_true(&supported) {
-                logit
-            } else {
-                e.select(&supported, &logit, &zero)
-            };
+            let safe = supported_logit(e, &logit, &supported);
             let term = binomial_logit_score(e, &safe, &v, &n_minus_k);
             let score = e.add(&log_choose_nk, &term);
             return Ok(outside_count_support(e, &supported, &score));

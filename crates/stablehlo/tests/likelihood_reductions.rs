@@ -275,6 +275,27 @@ fn binomial_cells_share_singleton_probability_logs() {
 }
 
 #[test]
+fn binary_scores_share_vector_logs_only_across_supported_rows() {
+    for (domain, law) in [
+        ("unitinterval", "Binomial.(2,p)"),
+        ("reals", "Bernoulli.(invlogit.(p))"),
+    ] {
+        for (k, expanded) in [(0, false), (3, true)] {
+            let source = format!(
+                "p=elementof(cartpow({domain},3))\nf(k,p)=logdensityof({law},k)\n\
+                 inputs=p\noutputs=f.([[{k},1,1],[1,1,0],[1,1,1],[1,0,1]], [p])"
+            );
+            let ir = emit(&source, Dtype::F64);
+            let log = ir
+                .lines()
+                .find(|line| line.contains("stablehlo.log "))
+                .unwrap();
+            assert_eq!(log.contains("4x3xf64"), expanded, "{log}");
+        }
+    }
+}
+
+#[test]
 fn fixed_iid_scores_keep_the_full_normalizing_constants() {
     let log_two_pi = (2.0 * std::f64::consts::PI).ln();
     assert_fixed(
