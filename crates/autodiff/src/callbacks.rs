@@ -1482,14 +1482,56 @@ impl Scope<'_> {
         self.expression(value)
     }
 
+    // Lift a broadcast over vector components before stacking its result.
+    // Sample scalars vary down columns, fixed vectors across a row.
+    fn event_matrix(&mut self, node: NodeId, matrices: &mut HashMap<NodeId, Cell>) -> Option<Cell> {
+        let node = self.resolve_structure(node);
+        if let Some(cell) = matrices.get(&node) {
+            return Some(cell.clone());
+        }
+        if let Some((EventLayout::Vector, width)) = self.module.type_of(node).and_then(event_layout)
+            && !self.depends(node, 0)?
+        {
+            let zero = tensor::int(self.module, 0);
+            let one = tensor::int(self.module, 1);
+            return Some(Cell {
+                value: graph::call(self.module, BuiltinId::Addaxes, &[node, one, zero]),
+                shape: vec![Dim::Static(1), Dim::Static(width)],
+            });
+        }
+        let operand = self.operand(node)?;
+        if let Operand::Vector(event) = &operand
+            && event.rows.is_none()
+            && let Some((op, args, true)) = crate::pointwise_call(self.module, node)
+            && pointwise(op)
+        {
+            let args = args.to_vec();
+            let cells = args
+                .into_iter()
+                .map(|arg| self.event_matrix(arg, matrices))
+                .collect::<Option<_>>()?;
+            let cell = self.pointwise_call(op, cells)?;
+            matrices.insert(node, cell.clone());
+            return Some(cell);
+        }
+        self.matrix_operand(operand)
+    }
+
     fn logsumexp(&mut self, args: &[NodeId]) -> Option<Cell> {
         let [values] = *args else {
             return None;
         };
         let terms = self.vector(values)?.into_vector()?;
         // Use the same packing threshold as sum_callback.
-        if terms.len() >= 16 && matches!(joined_shape(&terms)?.as_slice(), [Dim::Static(_)]) {
-            return self.row_logsumexp(terms);
+        if terms.len() >= 16
+            && let [Dim::Static(rows)] = *joined_shape(&terms)?.as_slice()
+        {
+            let cols = terms.len() as u32;
+            let matrix = match self.event_matrix(values, &mut HashMap::new()) {
+                Some(cell) if cell.shape == [Dim::Static(rows), Dim::Static(cols)] => cell.value,
+                _ => self.column_matrix(terms)?.0,
+            };
+            return Some(self.row_logsumexp(matrix, rows));
         }
         let (first, rest) = terms.split_first()?;
         let mut result = first.clone();
@@ -1544,8 +1586,7 @@ impl Scope<'_> {
 
     // A single shift for each row keeps all the relative weights available to
     // AD. Put the independent observations on the inner axis for elementwise work.
-    fn row_logsumexp(&mut self, terms: Vec<Cell>) -> Option<Cell> {
-        let (matrix, rows, _) = self.column_matrix(terms)?;
+    fn row_logsumexp(&mut self, matrix: NodeId, rows: u32) -> Cell {
         let m = &mut *self.module;
         let rows_matrix = tensor::broadcast(m, BuiltinId::Real, &[matrix]);
         let high = tensor::reduce_rows(m, BuiltinId::Maximum, rows_matrix);
@@ -1576,10 +1617,10 @@ impl Scope<'_> {
         let value = tensor::broadcast(m, BuiltinId::Add, &[high, correction]);
         self.shared
             .extend([rows_matrix, matrix, high, row, maxima, flags]);
-        Some(Cell {
+        Cell {
             value,
             shape: vec![Dim::Static(rows)],
-        })
+        }
     }
 
     fn sum(&mut self, args: &[NodeId]) -> Option<Cell> {

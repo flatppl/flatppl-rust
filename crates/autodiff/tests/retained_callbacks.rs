@@ -169,6 +169,22 @@ outputs = sum(mixture.(points, [means]))
     }
 }
 
+#[test]
+fn wide_logsumexp_broadcasts_a_shared_vector_over_observations() {
+    let source = "
+means = elementof(cartpow(reals, 24))
+points = elementof(cartpow(reals, 4))
+score(y, m) = logsumexp(-0.5 .* (y .- m) .^ 2)
+inputs = (points, means)
+outputs = sum(score.(points, [means]))
+";
+    let inputs = &["points", "means"];
+    check_transforms(source, inputs);
+    let text = flatppl_syntax::print(&gradient(&lower(source), inputs).unwrap());
+    assert!(text.contains("aggregate(maximum,"), "{text}");
+    assert!(!text.contains("colstack("), "{text}");
+}
+
 const PROBABILITY_SCAN: &str = "
 q = elementof(unitinterval)
 high = elementof(unitinterval)
