@@ -1691,7 +1691,17 @@ fn reduce(
         // within this transaction, including all occupied grouped buckets.
         reducer.data_proofs.get_mut().clear();
         reducer.fixed_proofs.get_mut().clear();
-        let rhs = reducer.walk(m, rhs, &mut mapped);
+        let mut rhs = reducer.walk(m, rhs, &mut mapped);
+        if reducer.binding == "outputs"
+            && matches!(
+                policy,
+                ReductionPolicy::Portable | ReductionPolicy::SharedNormalScale
+            )
+            && let Some(score) = repeated::score(&reducer, m, rhs)
+        {
+            rhs = score;
+            reducer.count += 1;
+        }
         m.set_binding_rhs(bid, rhs);
     }
     if reducer.count > 0 || folded {
