@@ -144,9 +144,9 @@ fn at_infinity(
     // term with itself. No dynamically indexed lookup is needed.
     let finite = shared(m, map("isfinite", [beta.clone()]));
     let k = shared(m, op("sum", [map("real", [map("lnot", [finite.clone()])])]));
-    let v = shared(m, map("ifelse", [finite.clone(), num(0.), signs(beta)]));
-    let matching = dot(v.clone(), op("mul", [pairs, v]));
-    let valid = op("ge", [matching, op("mul", [k.clone(), k])]);
+    let v = map("ifelse", [finite, num(0.), signs(beta)]);
+    let matching = op("sum", [map("mul", [pairs, op("self_outer", [v])])]);
+    let valid = op("ge", [matching, op("mul", [k.clone(), k.clone()])]);
     let limit = op(
         "ifelse",
         [
@@ -155,7 +155,7 @@ fn at_infinity(
             op("divide", [num(0.), num(0.)]),
         ],
     );
-    op("ifelse", [op("lall", [finite]), total, limit])
+    op("ifelse", [op("iszero", [k]), total, limit])
 }
 
 // Keep the mean as a shift from one observation. Rounding the mean back to
