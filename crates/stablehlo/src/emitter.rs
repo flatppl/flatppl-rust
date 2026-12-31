@@ -641,9 +641,16 @@ impl<'m> Emitter<'m> {
             Dtype::F32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
             Dtype::F64 => (i64::MIN, i64::MAX),
         };
-        let bounds = |v| self.known_range(v).unwrap_or(full);
+        // On CPU the guard on a batched gather shares the index tensor
+        // across readers. Removing it can duplicate the whole index map.
+        let infer_partial = self.target != crate::Target::Cpu || out.ty == MlirTy::Scalar;
+        let bounds = |v| {
+            self.known_range(v)
+                .or_else(|| infer_partial.then_some(full))
+        };
         if out.elem == ElemKind::Int
-            && let Some(range) = combine(bounds(a), bounds(b))
+            && let (Some(a), Some(b)) = (bounds(a), bounds(b))
+            && let Some(range) = combine(a, b)
             && range != full
             && self.int_fits(range.0)
             && self.int_fits(range.1)
