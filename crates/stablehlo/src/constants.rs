@@ -1130,6 +1130,8 @@ fn real_unary(op: &str, x: f64, dtype: Dtype) -> Option<f64> {
                 "stablehlo.ceil" => x.ceil(),
                 "stablehlo.log" => $log(x),
                 "stablehlo.exponential" => $exp(x),
+                // The sigmoid at the origin is exact in either dtype.
+                "stablehlo.logistic" if x == 0.0 => 0.5,
                 "stablehlo.sqrt" => $sqrt(x),
                 "stablehlo.log_plus_one" => $log1p(x),
                 "stablehlo.exponential_minus_one" => $expm1(x),
