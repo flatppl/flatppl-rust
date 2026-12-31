@@ -2796,7 +2796,13 @@ pub(crate) fn binomial_probability_score(
 fn binomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let n = p.get(e, "n")?;
     let prob = p.get(e, "p")?;
-    binomial_mass(e, n, Success::Probability(prob), v, None)
+    let parameter = binomial_probability(e, prob);
+    binomial_mass(e, n, &parameter, v)
+}
+
+fn binomial_probability(e: &mut Emitter, prob: Value) -> Success {
+    e.invlogit_operand(&prob)
+        .map_or(Success::Probability(prob), Success::Logit)
 }
 
 /// `Binomial(n, invlogit(eta))`: the less likely outcome keeps its log odds.
@@ -2805,7 +2811,7 @@ fn binomial_logit_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value
     check_parameters(e, "Binomial", p)?;
     let n = p.get(e, "n")?;
     let eta = p.get(e, "eta")?;
-    binomial_mass(e, n, Success::Logit(eta), v, None)
+    binomial_mass(e, n, &Success::Logit(eta), v)
 }
 
 /// §08: log C(n,k) is finite on the integer support. Drop it only from
@@ -2861,20 +2867,11 @@ pub(crate) fn relative_binomial(
     if sum != other {
         return Ok(None);
     }
-    let mut inputs = |params: &Params, name| -> Result<_, EmitError> {
-        check_parameters(e, "Binomial", params)?;
-        let k = e.lower_node(params.variate_id()?)?;
-        let n = params.get(e, "n")?;
-        let parameter = params.get(e, name)?;
-        let success = if name == "p" {
-            Success::Probability(parameter)
-        } else {
-            Success::Logit(parameter)
-        };
-        Ok((n, k, success))
-    };
-    let (n, k, left) = inputs(&left, p)?;
-    let (m, j, right) = inputs(&right, q)?;
+    // Let fixed-design grouping see the predictor before it is memoized.
+    let n = left.get(e, "n")?;
+    let k = e.lower_node(left.variate_id()?)?;
+    let m = right.get(e, "n")?;
+    let j = e.lower_node(right.variate_id()?)?;
     if n != m || k != j || n.elem != ElemKind::Int || k.elem != ElemKind::Int {
         return Ok(None);
     }
@@ -2882,14 +2879,38 @@ pub(crate) fn relative_binomial(
     if e.fixed_scalar_at(&k, 0).is_some() && e.fixed_scalar_at(&n, 0).is_some() {
         return Ok(None);
     }
+    let mut parameter = |params: &Params, name| -> Result<_, EmitError> {
+        check_parameters(e, "Binomial", params)?;
+        let value = params.get(e, name)?;
+        Ok(if name == "p" {
+            binomial_probability(e, value)
+        } else {
+            Success::Logit(value)
+        })
+    };
+    let left = parameter(&left, p)?;
+    let right = parameter(&right, q)?;
     let zero = e.scalar(0.0);
-    let lhs = binomial_mass(e, n, left, &k, Some(zero.clone()))?;
-    let rhs = binomial_mass(e, m, right, &j, Some(zero))?;
+    let (supported, successes) = count_support(e, &k, Some(&n));
+    let failures = e.sub(&n, &successes);
+    let lhs = binomial_score(e, &left, &supported, &successes, &failures, &zero);
+    let rhs = binomial_score(e, &right, &supported, &successes, &failures, &zero);
     if lhs.ty != rhs.ty || e.axes_of(&lhs) != e.axes_of(&rhs) {
         return Ok(None);
     }
     // Subtract before reduction so a small difference isn't lost between two large totals.
-    let difference = e.sub(&lhs, &rhs);
+    let direct = e.sub(&lhs, &rhs);
+    let (near, success, failure, pair) = close_binomial_terms(e, &left, &right);
+    let pairs = e.min(&successes, &failures);
+    let common = e.mul(&pairs, &pair);
+    let extra = e.sub(&successes, &failures);
+    let positive = e.compare("GT", &extra, &zero);
+    let term = e.select(&positive, &success, &failure);
+    let count = e.abs(&extra);
+    let rest = e.mul(&count, &term);
+    let score = e.add(&common, &rest);
+    let use_ratio = e.and(&near, &supported);
+    let difference = e.select(&use_ratio, &score, &direct);
     Ok(Some(if sum {
         e.reduce_sum(&difference)
     } else {
@@ -2897,14 +2918,86 @@ pub(crate) fn relative_binomial(
     }))
 }
 
+// For t=(p-q)/(q(1-q)), the two probability ratios are 1+t(1-q)
+// and 1-tq. Their product is 1+t(1-p-q): pair opposite outcomes
+// before weighting so a balanced count retains the quadratic term.
+fn close_binomial_terms(
+    e: &mut Emitter,
+    left: &Success,
+    right: &Success,
+) -> (Value, Value, Value, Value) {
+    let one = e.scalar(1.0);
+    let half = e.scalar(0.5);
+    let zero = e.scalar(0.0);
+    let (near, t, q, tail, balance) = match (left, right) {
+        (Success::Probability(p), Success::Probability(q)) => {
+            let tail = e.sub(&one, q);
+            let limit = e.min(q, &tail);
+            let limit = e.mul(&half, &limit);
+            let d = e.sub(p, q);
+            let gap = e.abs(&d);
+            let near = e.compare("LT", &gap, &limit);
+            let d = e.select(&near, &d, &zero);
+            let q = e.select(&near, q, &half);
+            let tail = e.sub(&one, &q);
+            let variance = e.mul(&q, &tail);
+            let t = e.div(&d, &variance);
+            let centered = e.sub(&tail, &q);
+            let balance = e.sub(&centered, &d);
+            (near, t, q, tail, balance)
+        }
+        _ => {
+            // In a mixed pair, logit(p)=2 atanh(2p-1) around the centre.
+            let mut logit = |parameter: &Success| match parameter {
+                Success::Logit(z) => e.convert(z, ElemKind::Real),
+                Success::Probability(p) => {
+                    let offset = e.sub(p, &half);
+                    let centered = e.add(&offset, &offset);
+                    let magnitude = e.abs(&centered);
+                    let central = e.compare("LT", &magnitude, &half);
+                    let safe = e.select(&central, &centered, &zero);
+                    let half_logit = e.atanh(&safe);
+                    let z = e.add(&half_logit, &half_logit);
+                    let outside = e.inf_like(&z);
+                    e.select(&central, &z, &outside)
+                }
+            };
+            let x = logit(left);
+            let y = logit(right);
+            // Write the shift in odds as expm1(x-y) without rounding either tail.
+            let d = e.sub(&x, &y);
+            let gap = e.abs(&d);
+            let near = e.compare("LT", &gap, &half);
+            let d = e.select(&near, &d, &zero);
+            let shift = e.expm1(&d);
+            let q = e.invlogit(&y);
+            let opposite = e.neg(&y);
+            let tail = e.invlogit(&opposite);
+            let change = e.mul(&q, &shift);
+            let denominator = e.add(&one, &change);
+            let t = e.div(&shift, &denominator);
+            let variance = e.mul(&q, &tail);
+            let d = e.mul(&variance, &t);
+            let centered = e.mul(&opposite, &half);
+            let centered = e.tanh(&centered);
+            let balance = e.sub(&centered, &d);
+            (near, t, q, tail, balance)
+        }
+    };
+    let first = e.mul(&t, &tail);
+    let second = e.mul(&t, &q);
+    let second = e.neg(&second);
+    let pair = e.mul(&t, &balance);
+    (near, e.log1p(&first), e.log1p(&second), e.log1p(&pair))
+}
+
 fn binomial_mass(
     e: &mut Emitter,
     n: Value,
-    success_parameter: Success,
+    success_parameter: &Success,
     v: &Value,
-    coefficient: Option<Value>,
 ) -> Result<Value, EmitError> {
-    let fixed_log_choose = coefficient.or_else(|| e.fold_log_choose(&n, v));
+    let fixed_log_choose = e.fold_log_choose(&n, v);
     let zero = e.scalar(0.0);
     let (supported, v) = count_support(e, v, Some(&n));
     let one = e.scalar(1.0);
@@ -2925,25 +3018,35 @@ fn binomial_mass(
         e.select(&endpoint, &zero, &coefficient)
     });
 
-    let success_parameter = match success_parameter {
-        Success::Probability(prob) => match e.invlogit_operand(&prob) {
-            Some(logit) => Success::Logit(logit),
-            None => Success::Probability(prob),
-        },
-        logit => logit,
-    };
-    let prob = match success_parameter {
+    Ok(binomial_score(
+        e,
+        success_parameter,
+        &supported,
+        &v,
+        &n_minus_k,
+        &log_choose_nk,
+    ))
+}
+
+fn binomial_score(
+    e: &mut Emitter,
+    parameter: &Success,
+    supported: &Value,
+    k: &Value,
+    failures: &Value,
+    coefficient: &Value,
+) -> Value {
+    let score = match parameter {
         Success::Logit(logit) => {
-            let safe = supported_logit(e, &logit, &supported);
-            let term = binomial_logit_score(e, &safe, &v, &n_minus_k);
-            let score = e.add(&log_choose_nk, &term);
-            return Ok(outside_count_support(e, &supported, &score));
+            let safe = supported_logit(e, logit, supported);
+            let term = binomial_logit_score(e, &safe, k, failures);
+            e.add(coefficient, &term)
         }
-        Success::Probability(prob) => prob,
+        Success::Probability(p) => {
+            binomial_probability_score(e, p, k, failures, coefficient, Some(supported))
+        }
     };
-    let score =
-        binomial_probability_score(e, &prob, &v, &n_minus_k, &log_choose_nk, Some(&supported));
-    Ok(outside_count_support(e, &supported, &score))
+    outside_count_support(e, supported, &score)
 }
 
 /// §09 `RelativisticBreitWigner(mean, width)` on `x > 0`:

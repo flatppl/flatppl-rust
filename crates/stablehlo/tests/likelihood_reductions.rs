@@ -208,6 +208,11 @@ fn fixed_integer_scans_feed_counts_only_when_the_proof_succeeds() {
     let overflow = base.replace(",7,x", ",2147483646,x");
     assert!(emit(&overflow, Dtype::F32).contains("stablehlo.while"));
     assert!(!emit(&overflow, Dtype::F64).contains("stablehlo.while"));
+    let (setup, score) = base.split_once("outputs=").unwrap();
+    let score = score.replace("Bernoulli.(", "Binomial.(fill(3,12),");
+    let other = score.replace("b .*", "(-b) .*");
+    let ratio = format!("{setup}outputs={score} - {other}");
+    assert!(!emit(&ratio, Dtype::F32).contains("stablehlo.while"));
 }
 
 fn returned_constant(ir: &str, dtype: Dtype) -> f64 {
@@ -232,7 +237,10 @@ fn returned_constant(ir: &str, dtype: Dtype) -> f64 {
         .lines()
         .find_map(|line| line.trim().strip_prefix(&prefix))
         .unwrap_or_else(|| panic!("fixed reduced density must fold to a returned scalar:\n{ir}"));
-    let literal = literal.split('>').next().unwrap();
+    constant_value(literal.split('>').next().unwrap(), dtype)
+}
+
+fn constant_value(literal: &str, dtype: Dtype) -> f64 {
     if let Some(hex) = literal
         .strip_prefix("\"0x")
         .and_then(|x| x.strip_suffix('"'))
@@ -732,6 +740,28 @@ fn binomial_score_difference_cancels_only_the_same_trial_and_success_counts() {
     assert!(coefficient(&source.replace("(n,p)", "(n+1,p)")));
     assert!(coefficient(&source.replace("p),k", "p),k+1")));
     assert!(coefficient(&source.replace(" - ", " + ")));
+}
+
+#[test]
+fn binomial_score_difference_keeps_a_close_balanced_pair() {
+    let source = "n=elementof(posintegers)\nk=elementof(integers)\ninputs=(n,k)\n\
+        outputs=logdensityof(Binomial(n,0.5),k) - logdensityof(Binomial(n,0.5001053810119629),k)";
+    let ir = emit(source, Dtype::F32);
+    // At k=n/2 the exact score per pair is -log(4q(1-q)).
+    // Both unpaired scores round to the same f32 at n=10000.
+    let q = 0.5001053810119629_f64;
+    let expected = -(4.0 * q * (1.0 - q)).ln();
+    assert!(
+        ir.lines().any(|line| {
+            let Some((_, literal)) = line.split_once("stablehlo.constant dense<") else {
+                return false;
+            };
+            line.ends_with("tensor<f32>")
+                && (constant_value(literal.split('>').next().unwrap(), Dtype::F32) - expected).abs()
+                    <= expected * 2.0 * f64::from(f32::EPSILON)
+        }),
+        "{ir}"
+    );
 }
 
 #[test]
