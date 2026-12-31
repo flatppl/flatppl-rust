@@ -796,3 +796,92 @@ fn qr_design_can_be_reused_across_responses() -> Result<(), Box<dyn std::error::
     assert!(!score.stablehlo.contains("tensor<6x"));
     Ok(())
 }
+
+#[test]
+fn signed_products_and_contractions_keep_only_the_coefficients_live()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    for (expr, data) in [
+        ("sum(x .* a .- y .* b .+ a)", &["x", "y"][..]),
+        ("sum((x .* a) .^ 3 ./ y)", &["x", "y"]),
+        ("sum(X .* b .- X .* a)", &["X"]),
+        ("sum(y .* log.(y .* b))", &["y"]),
+        ("sum(log.(y ./ b))", &["y"]),
+        ("sum(x .* t)", &["x"]),
+        ("sum(X*h)", &["X"]),
+        ("sum(x .- t)", &["x"]),
+        ("sum(x .+ t)", &["x"]),
+        ("sum(X*u)", &["X"]),
+        ("sum(x .* (X*u) .- a)", &["X", "x"]),
+        ("sum((X*u) .* (Z*v))", &["X", "Z"]),
+        ("sum(x .* (X*u) .* (Z*v))", &["x", "X", "Z"]),
+    ] {
+        let query = context.parse(
+            &format!(
+                "x=external(cartpow(interval(-2,3),128))
+             y=external(cartpow(interval(1,4),128))
+             X=external(cartpow(interval(-2,3),[128,3]))
+             Z=external(cartpow(interval(-2,3),[128,2]))
+             a=elementof(interval(-2,2))
+             b=elementof(interval(0.1,3))
+             u=elementof(cartpow(interval(-2,2),3))
+             v=elementof(cartpow(interval(-2,2),2))
+             t=elementof(reals)
+             h=elementof(cartpow(reals,3))
+             inputs=(x,y,X,Z,a,b,u,v,t,h)
+             outputs={expr}"
+            ),
+            None,
+            None,
+        )?;
+        let data = data.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let parts = context.prepare_likelihood(&query, &data)?;
+        let options = EmitOptions::default();
+        let prep = parts.preparation.compile(&options)?;
+        let score = parts.score.compile(&options)?;
+        check_summary_schemas(&prep, &score, &parts.summaries)?;
+        if matches!(expr, "sum(x .- t)" | "sum(x .+ t)") {
+            // Both signs need the reference cell and the shifted sum.
+            assert!(matches!(&prep.output, Schema::Tensor { shape, .. } if shape == &[2]));
+        }
+        assert!(
+            score.inputs.iter().all(|arg| !data.contains(&arg.name)),
+            "{expr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_summaries_do_not_expand_ill_conditioned_or_undefined_terms() {
+    let mut context = Context::default();
+    for expr in [
+        "(x .- a) .^ 4",
+        "log.(x .* a)",
+        "x ./ a",
+        "(X*u) .^ 2",
+        "(x .* s) .* x",
+    ] {
+        let q = context
+            .parse(
+                &format!(
+                    "x=external(cartpow(interval(-1,1),128))
+             X=external(cartpow(interval(-1,1),[128,3]))
+             a=elementof(interval(-1,1))
+             u=elementof(cartpow(interval(-1,1),3))
+             s=elementof(interval(-1e32,1e32))
+             inputs=(x,X,a,u,s)
+             outputs=sum({expr})"
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            context
+                .prepare_likelihood(&q, &["x".into(), "X".into()])
+                .is_err(),
+            "{expr}"
+        );
+    }
+}
