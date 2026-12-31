@@ -23,6 +23,7 @@ pub use categorical::repeated_pairs;
 mod circular;
 mod correlation;
 mod events;
+mod finite_sums;
 mod fixed_qr;
 mod grouped;
 mod grouped_counts;
@@ -883,6 +884,11 @@ impl Reducer {
             };
             self.count += 1;
             return Some(materialize(m, score));
+        }
+        if let Some(result) = finite_sums::reduce(self, m, id) {
+            self.rule = Some(("finite sum", None));
+            self.count += 1;
+            return Some(materialize(m, result));
         }
         if let Some(result) = sorted::reduce(self, m, id) {
             self.rule = Some(("sorted Laplace distances", None));

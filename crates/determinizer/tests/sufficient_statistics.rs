@@ -1324,3 +1324,112 @@ fn explicit_squares_only_fold_proven_positive_fixed_weights() {
     let unsafe_weights = source.replace("interval(0.1,10)", "interval(0,10)");
     assert!(prepare_likelihood(&lower(&unsafe_weights, true), &data).is_err());
 }
+
+#[test]
+fn independent_axes_factor_but_a_shared_axis_still_pairs_cells() {
+    let source = "x=elementof(cartpow(interval(1,2),16))\ny=external(cartpow(interval(1,2),16))\ninputs=(x,y)\noutputs=";
+    for expr in [
+        "aggregate(sum,[],x[.i]*y[.j])",
+        "sum(aggregate(sum,[.i],x[.i]*y[.j]))",
+        "sum(addaxes(x,0,1) .* addaxes(y,1,0))",
+        "sum(x * transpose(y))",
+        "sum(broadcast(v -> sum(v .* y),x))",
+        "sum(broadcast((v,w) -> sum(w .* v),x,[y]))",
+    ] {
+        let reduced = lower(&format!("{source}{expr}"), true);
+        let text = flatppl_syntax::print(&reduced);
+        assert!(text.contains("sum(x) * sum(y)"), "{text}");
+    }
+    for expr in [
+        "aggregate(sum,[],x[.i]*y[.i])",
+        "sum(x .* y)",
+        "sum(broadcast(v -> sum(v .* [v,v]),x))",
+    ] {
+        let mut query = lower(&format!("{source}{expr}"), false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut query), 0);
+    }
+    for domain in ["interval(1e-25,1e-24)", "interval(1e19,1e20)", "reals"] {
+        let inputs = source.replace("interval(1,2)", domain);
+        let mut query = lower(&format!("{inputs}sum(x * transpose(y))"), false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut query), 0);
+    }
+}
+
+#[test]
+fn repeated_scalar_sums_keep_the_result_type_and_the_live_value() {
+    for (domain, expr, expected) in [
+        ("integers", "sum([x])", "x"),
+        ("reals", "sum(fill(x,512))", "512.0 * x"),
+        ("integers", "sum(fill(x,512))", "512 * x"),
+    ] {
+        let query = lower(
+            &format!("x=elementof({domain})\ninputs=x\noutputs={expr}"),
+            true,
+        );
+        assert!(flatppl_syntax::print(&query).ends_with(&format!("outputs = {expected}")));
+    }
+}
+
+#[test]
+fn interchange_sums_only_the_prepared_matrix_axis() {
+    let source = "a=external(cartpow(interval(1,3),[64,8]))\n\
+        b=elementof(cartpow(interval(-1,1),8))\ninputs=(a,b)\noutputs=";
+    for expr in [
+        "sum(aggregate(sum,[.i],a[.i,.j]*b[.j]))",
+        "aggregate(sum,[],b[.j]*a[.i,.j])",
+        "sum(a .* addaxes(b,1,0))",
+    ] {
+        let query = lower(&format!("{source}{expr}"), false);
+        let parts = prepare_unpacked(&query, &["a".into()]);
+        let signature = inputs(&parts.score);
+        assert_eq!(signature[0], "b");
+        assert_eq!(signature.len(), 2);
+        let text = flatppl_syntax::print(&parts.preparation);
+        assert!(
+            text.contains("aggregate(sum, [") || text.contains("] :="),
+            "{text}"
+        );
+        assert!(prepare_likelihood(&query, &["b".into()]).is_err());
+    }
+}
+
+#[test]
+fn a_unit_index_indicator_selects_at_most_one_cell() {
+    for expr in [
+        "sum(ifelse.(indicesof(x) .== j,x,0.0))",
+        "sum(ifelse.(j .== indicesof0(x),x,0.0))",
+        "sum(indicesof(x) .== j)",
+    ] {
+        let source = format!(
+            "x=elementof(cartpow(reals,16))\nj=elementof(integers)\ninputs=(x,j)\noutputs={expr}"
+        );
+        let reduced = lower(&source, true);
+        let text = flatppl_syntax::print(&reduced);
+        assert!(!text.contains("sum(") && text.contains("ifelse("), "{text}");
+        assert_eq!(inputs(&reduced), ["x", "j"]);
+    }
+}
+
+#[test]
+fn adjacent_differences_cancel_only_with_finite_interior_values() {
+    let source = "x=elementof(cartpow(interval(-1,1),8))\ni=indicesof(zeros(7))\n\
+        inputs=x\noutputs=sum(x[i .+ 1] .- x[i])";
+    for form in [
+        source.to_owned(),
+        source.replace("x[i .+ 1] .- x[i]", "x[[2,3,4]] - x[[1,2,3]]"),
+    ] {
+        let reduced = flatppl_syntax::print(&lower(&form, true));
+        assert!(
+            !reduced.contains("sum(") && reduced.contains(" - x[1]"),
+            "{reduced}"
+        );
+    }
+    for unsafe_case in [
+        source.replace("interval(-1,1)", "reals"),
+        source.replace("inputs=x", "inputs=(x,i)"),
+        source.replace("i .+ 1", "i .+ 2"),
+    ] {
+        let mut query = lower(&unsafe_case, false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut query), 0);
+    }
+}

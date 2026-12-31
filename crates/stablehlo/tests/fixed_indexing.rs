@@ -33,6 +33,36 @@ fn assert_fixed_values(ir: &str, values: &[f64], dtype: Dtype) {
 }
 
 #[test]
+fn a_missing_indicator_index_scores_zero_without_an_index_error() {
+    let source = "x=elementof(cartpow(reals,16))\nj=elementof(integers)\n\
+                  inputs=(x,j)\noutputs=sum(ifelse.(indicesof(x) .== j,x,0.0))";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let ir = emit(source, dtype);
+        assert!(
+            ir.contains("stablehlo.gather") && !ir.contains("runtime_status"),
+            "{ir}"
+        );
+        let outside = emit(
+            "x=[1.0,2.0]\noutputs=sum(ifelse.(indicesof(x) .== 3,x,0.0))",
+            dtype,
+        );
+        assert!(!outside.contains("runtime_status"), "{outside}");
+        assert!(
+            outside.contains("dense<0.0>") && !outside.contains("stablehlo.gather"),
+            "{outside}"
+        );
+    }
+}
+
+#[test]
+fn clipping_before_an_overflow_does_not_prove_a_gather_in_bounds() {
+    // At j = i32::MAX, adding one wraps before the upper clip.
+    let source = "x=elementof(cartpow(reals,16))\nj=elementof(integers)\n\
+                  inputs=(x,j)\noutputs=x[min(max(j,0)+1,16)]";
+    assert!(emit(source, Dtype::F32).contains("runtime_status"));
+}
+
+#[test]
 fn builtin_broadcast_indexes_each_held_vector_cell() {
     for (head, indices) in [("get", "[1,2,1,2,3,1]"), ("get0", "[0,1,0,1,2,0]")] {
         for dtype in [Dtype::F32, Dtype::F64] {

@@ -635,9 +635,18 @@ impl<'m> Emitter<'m> {
         b: &Value,
         combine: impl Fn((i64, i64), (i64, i64)) -> Option<(i64, i64)>,
     ) {
+        // Even an unknown integer acquires one bound from min or max.
+        // A later sum or difference may wrap at the target width.
+        let full = match self.dtype {
+            Dtype::F32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Dtype::F64 => (i64::MIN, i64::MAX),
+        };
+        let bounds = |v| self.known_range(v).unwrap_or(full);
         if out.elem == ElemKind::Int
-            && let (Some(ra), Some(rb)) = (self.known_range(a), self.known_range(b))
-            && let Some(range) = combine(ra, rb)
+            && let Some(range) = combine(bounds(a), bounds(b))
+            && range != full
+            && self.int_fits(range.0)
+            && self.int_fits(range.1)
         {
             self.set_range(out, range);
         }
