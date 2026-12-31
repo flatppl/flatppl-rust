@@ -3225,7 +3225,7 @@ impl<'m> Emitter<'m> {
     /// applies {combine_op} across dimensions = [axis] : (in_ty, init_ty) ->
     /// out_ty` — no region block needed (unlike the generic form).
     ///
-    /// Private: used by [`Emitter::reduce_full`] (repeatedly, to reach a
+    /// Used by [`Emitter::reduce_full`] (repeatedly, to reach a
     /// scalar) and by [`Emitter::diag`]'s row-sum. The public reduction API
     /// (`reduce_sum`/`reduce_max`) always fully reduces to a scalar; a
     /// partial per-axis reduction is not yet part of the typed op-helper API.
@@ -3257,7 +3257,7 @@ impl<'m> Emitter<'m> {
     /// `infer::ops::reduced_scalar` types `sum(bool_array)` as — so the emitted
     /// ABI return type and the inferred type stay the same type. Before this,
     /// `sum([true, true, false])` IREE-executed to `false`.
-    fn reduce_axis(
+    pub(super) fn reduce_axis(
         &mut self,
         combine_op: &str,
         identity_lit: &str,

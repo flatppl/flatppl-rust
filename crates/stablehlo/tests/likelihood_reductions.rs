@@ -865,3 +865,48 @@ fn close_poisson_rates_keep_the_quadratic_term_at_the_mode() {
         "{ir}"
     );
 }
+
+#[test]
+fn log1p_keeps_sub_ulp_increments_when_forming_a_block() {
+    for dt in [Dtype::F32, Dtype::F64] {
+        let ir = emit("outputs=sum(log1p.([1.0e-20,2.0e-20,1.0,-0.5]))", dt);
+        assert!(!ir.contains("stablehlo.reduce"), "{ir}");
+        let got = returned_constant(&ir, dt);
+        assert!((got / 3.0e-20 - 1.0).abs() < 1e-7, "{got}");
+    }
+}
+
+#[test]
+fn only_well_scaled_bounded_live_log_sums_take_products() {
+    let lower = |name, domain, target| {
+        let source =
+            format!("x=elementof(cartpow({domain},65543))\ninputs=x\noutputs=sum({name}.(x))");
+        flatppl_stablehlo::emit(
+            &model(&source),
+            Mode::LogDensity,
+            &EmitOptions {
+                dtype: Dtype::F64,
+                target,
+                restrict_enzyme_compatible: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    use flatppl_stablehlo::Target::{Cpu, Gpu};
+    for (name, domain) in [("log", "interval(0.35,0.8)"), ("log1p", "interval(1,2)")] {
+        let ir = lower(name, domain, Cpu);
+        assert!(ir.contains("applies stablehlo.multiply"), "{ir}");
+        assert!(ir.contains("tensor<7xf64>"), "{ir}");
+        assert!(!lower(name, domain, Gpu).contains("applies stablehlo.multiply"));
+    }
+    for domain in [
+        "interval(1e-100,0.2)",
+        "interval(-1,0)",
+        "posreals",
+        "interval(0.5,2)",
+    ] {
+        assert!(!lower("log", domain, Cpu).contains("applies stablehlo.multiply"));
+    }
+    assert!(!lower("log1p", "interval(0,0.01)", Cpu).contains("applies stablehlo.multiply"));
+}
