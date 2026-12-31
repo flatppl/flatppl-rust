@@ -711,7 +711,10 @@ fn compress(
     count: usize,
     rows: Rows,
 ) -> Option<(Expr, Option<Expr>, Option<Expr>)> {
+    // A frozen fit already folds to one small triangular product. Use
+    // the covariance plan when the inputs to preparation can change.
     if matches!(rows, Rows::Gaussian(None) | Rows::Squares(None))
+        && (!reducer.fixed(m, observed) || design.columns.iter().any(|&x| !reducer.fixed(m, x)))
         && let Some(residual) = covariance::project(reducer, m, &design, observed, count)
     {
         return Some((residual, None, None));
