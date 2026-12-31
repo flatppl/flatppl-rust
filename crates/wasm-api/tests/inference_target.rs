@@ -541,6 +541,21 @@ fn positive_target_includes_the_forward_chart_volume() {
 }
 
 #[test]
+fn flat_vector_coordinates_need_no_gather_or_scatter() {
+    let target = prepare("posterior=iid(Normal(0,1),3)", "posterior");
+    let source = target["source"].as_str().unwrap();
+    assert!(
+        !source.contains("scatter(") && !source.contains("q["),
+        "{source}"
+    );
+    assert_true(
+        &target,
+        "[1.0,-2.0,3.0]",
+        "abs(m.outputs.grad[2]-2.0)<1e-12",
+    );
+}
+
+#[test]
 fn coupled_record_charts_flatten_and_roundtrip_in_domain_order() {
     let target = prepare(
         "posterior=Lebesgue(cartprod(cuts=ordered(2),effects=zerosum(3),weights=stdsimplex(3),scale=posreals))",

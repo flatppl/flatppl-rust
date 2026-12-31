@@ -131,6 +131,8 @@ impl WeightedSum {
     pub(super) fn prepare<'a>(&'a self, emitter: &mut Emitter) -> Shifted<'a> {
         // Shift the weighted terms together, retaining relative precision
         // even when a large common offset would round away the log total.
+        let mut inverse_sum = None;
+        let mut pair = None;
         let (shift, total) = if let Layout::Rows(columns) = &self.layout {
             let columns: Vec<_> = columns.iter().map(|&id| emitter.primal(id)).collect();
             let shift = columns
@@ -150,13 +152,21 @@ impl WeightedSum {
                 let gap = tensor::broadcast(m, BuiltinId::Abs, &[gap]);
                 let gap = tensor::broadcast(m, BuiltinId::Neg, &[gap]);
                 let relative = tensor::broadcast(m, BuiltinId::Exp, &[gap]);
+                let one = real(m, 1.);
+                let sum = tensor::broadcast(m, BuiltinId::Add, &[one, relative]);
+                inverse_sum = Some(tensor::broadcast(m, BuiltinId::Divide, &[one, sum]));
+                pair = Some(relative);
                 tensor::broadcast(m, BuiltinId::Log1p, &[relative])
             } else {
-                let shifted: Vec<_> = columns
-                    .into_iter()
-                    .map(|x| tensor::broadcast(m, BuiltinId::Sub, &[x, shift]))
-                    .collect();
-                callbacks::map_vector(m, &shifted, Some(BuiltinId::Logsumexp))
+                let zero = real(m, 0.);
+                let sum = columns.into_iter().fold(zero, |acc, x| {
+                    let gap = tensor::broadcast(m, BuiltinId::Sub, &[x, shift]);
+                    let x = tensor::broadcast(m, BuiltinId::Exp, &[gap]);
+                    tensor::broadcast(m, BuiltinId::Add, &[acc, x])
+                });
+                let one = real(m, 1.);
+                inverse_sum = Some(tensor::broadcast(m, BuiltinId::Divide, &[one, sum]));
+                tensor::broadcast(m, BuiltinId::Log, &[sum])
             };
             (shift, total)
         } else {
@@ -168,16 +178,75 @@ impl WeightedSum {
             (shift, total)
         };
         let total = emitter.name_adjoint("_ad_log_total", total);
+        let inverse_sum = inverse_sum.map(|d| emitter.name_adjoint("_ad_inverse_sum", d));
+        let pair_slopes = match (&self.layout, inverse_sum) {
+            (Layout::Rows(columns), Some(inverse)) if columns.len() == 2 => {
+                self.pair_slopes(emitter, columns, shift, total, inverse)
+            }
+            _ => None,
+        };
         Shifted {
+            inverse_sum,
+            pair_slopes,
+            pair,
             sum: self,
             shift,
             total,
         }
     }
+
+    // Only the smaller term can have zero weight when the total is
+    // finite. Compute its derivative from the log density. For the larger
+    // term the normalised mass is already available, even at a tie.
+    fn pair_slopes(
+        &self,
+        emitter: &mut Emitter,
+        columns: &[NodeId],
+        shift: NodeId,
+        total: NodeId,
+        inverse: NodeId,
+    ) -> Option<[(NodeId, NodeId); 2]> {
+        let term = |i| {
+            let mut entries = self
+                .partials
+                .iter()
+                .filter(|p| p.weighted.is_some_and(|(c, _)| c == columns[i]));
+            let p = entries.next()?;
+            if entries.next().is_some() || p.gate.is_some() {
+                return None;
+            }
+            Some((p.argument, p.numerator?, p.weighted?.1))
+        };
+        let (wa, la, _) = term(0)?;
+        let (wb, lb, log_wb) = term(1)?;
+        let [a, b, wa, wb, la, lb, log_wb] =
+            [columns[0], columns[1], wa, wb, la, lb, log_wb].map(|id| emitter.primal(id));
+        let m = &mut emitter.module;
+        let call = tensor::broadcast;
+        let first = call(m, BuiltinId::Ge, &[a, b]);
+        let weight = call(m, BuiltinId::Ifelse, &[first, wa, wb]);
+        let peak = call(m, BuiltinId::Divide, &[inverse, weight]);
+        let other = call(m, BuiltinId::Ifelse, &[first, lb, la]);
+        let gap = call(m, BuiltinId::Sub, &[other, shift]);
+        // At a tie recover the second residual exactly even when
+        // the common log density dwarfs the log weight.
+        let difference = call(m, BuiltinId::Sub, &[a, b]);
+        let tied = call(m, BuiltinId::Iszero, &[difference]);
+        let residual = call(m, BuiltinId::Neg, &[log_wb]);
+        let gap = call(m, BuiltinId::Ifelse, &[tied, residual, gap]);
+        let ratio = call(m, BuiltinId::Sub, &[gap, total]);
+        let tail = call(m, BuiltinId::Exp, &[ratio]);
+        let s1 = call(m, BuiltinId::Ifelse, &[first, peak, tail]);
+        let s2 = call(m, BuiltinId::Ifelse, &[first, tail, peak]);
+        Some([(columns[0], s1), (columns[1], s2)])
+    }
 }
 
 pub(super) struct Shifted<'a> {
+    pair_slopes: Option<[(NodeId, NodeId); 2]>,
     sum: &'a WeightedSum,
+    inverse_sum: Option<NodeId>,
+    pair: Option<NodeId>,
     shift: NodeId,
     total: NodeId,
 }
@@ -191,6 +260,14 @@ impl Shifted<'_> {
         forward: bool,
     ) -> Result<NodeId, Error> {
         let p = &self.sum.partials[slot];
+        if let (Some((cell, _)), Some([(a, da), (_, db)])) = (p.weighted, self.pair_slopes) {
+            let slope = if cell == a { da } else { db };
+            return Ok(tensor::broadcast(
+                &mut emitter.module,
+                BuiltinId::Mul,
+                &[slope, seed],
+            ));
+        }
         let call = if !matches!(self.sum.layout, Layout::Scalars) {
             tensor::broadcast
         } else {
@@ -213,8 +290,25 @@ impl Shifted<'_> {
             let residual = call(m, BuiltinId::Neg, &[weight]);
             shifted = call(m, BuiltinId::Ifelse, &[largest, residual, shifted]);
         }
-        let ratio = call(m, BuiltinId::Sub, &[shifted, self.total]);
-        let mut slope = call(m, BuiltinId::Exp, &[ratio]);
+        // A log-density partial uses the shifted exponential already
+        // present in the forward row. A weight partial instead needs
+        // the unweighted numerator, including when its weight is zero.
+        let mut slope = if let Some(inverse) = self.inverse_sum
+            && weighted.is_none()
+            && p.numerator.is_some()
+        {
+            let exp = if let Some(relative) = self.pair {
+                let one = real(m, 1.);
+                let largest = call(m, BuiltinId::Iszero, &[shifted]);
+                call(m, BuiltinId::Ifelse, &[largest, one, relative])
+            } else {
+                call(m, BuiltinId::Exp, &[shifted])
+            };
+            call(m, BuiltinId::Mul, &[exp, inverse])
+        } else {
+            let ratio = call(m, BuiltinId::Sub, &[shifted, self.total]);
+            call(m, BuiltinId::Exp, &[ratio])
+        };
         if let Some(cond) = p.gate {
             let zero = real(m, 0.);
             slope = call(m, BuiltinId::Ifelse, &[cond, slope, zero]);

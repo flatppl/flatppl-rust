@@ -789,6 +789,21 @@ impl<'m> Emitter<'m> {
         if let Some(value) = self.fold_binary(op, a, b) {
             return value;
         }
+        // As for unary maps, the primal and its pullback may see the
+        // same columns through different logical axes. Both operands
+        // already have their final physical shape after broadcast_pair.
+        if self.source_derivative
+            && self.target == crate::Target::Cpu
+            && let Some(Pointwise::Reshape(x)) = self.pointwise.get(&a.ssa).map(|p| &p.op)
+            && let Some(Pointwise::Reshape(y)) = self.pointwise.get(&b.ssa).map(|p| &p.op)
+            && x.ty == a.ty
+            && y.ty == b.ty
+            && self.axes_of(x) == self.axes_of(y)
+        {
+            let (x, y) = (x.clone(), y.clone());
+            let out = self.emit_binary(op, &x, &y);
+            return self.axes_view(&out, self.axes_of(a));
+        }
         // A loop step often reads these components again before storing the
         // vector. Keeping them scalar avoids one GPU kernel per intermediate
         // vector. Slicing a computed tensor can instead duplicate its producer.

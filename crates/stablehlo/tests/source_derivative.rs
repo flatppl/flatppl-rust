@@ -112,3 +112,16 @@ fn logsumexp_shares_its_weights_with_the_source_pullback() {
     assert_eq!(ir.matches("applies stablehlo.add").count(), 1);
     assert!(emit(source, false).unwrap().contains("stablehlo.floor"));
 }
+
+#[test]
+fn batched_logsumexp_reuses_column_exponentials() {
+    let source = "x = elementof(cartpow(reals, 16))\n\
+                  y = elementof(cartpow(reals, 16))\n\
+                  z = elementof(cartpow(reals, 16))\n\
+                  h = max.(max.(x,y),z)\n\
+                  inputs = (x,y,z)\n\
+                  outputs = (broadcast((a,b,c) -> logsumexp([a,b,c]), x,y,z),\n\
+                             exp.(x .- h), exp.(y .- h), exp.(z .- h))\n";
+    let ir = emit(source, true).unwrap();
+    assert_eq!(ir.matches("stablehlo.exponential ").count(), 3, "{ir}");
+}

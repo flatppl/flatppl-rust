@@ -248,7 +248,7 @@ outputs = sum(v .* v)
     let printed = flatppl_syntax::print(&result);
     assert!(printed.contains("_ad_value = [2, 2, 4]"), "{printed}");
     assert!(
-        printed.contains("d_x = scatter(_ad_bar_1, 4, _ad_value)"),
+        printed.contains("d_x = scatter(_ad_bar, 4, _ad_value)"),
         "{printed}"
     );
     let mut reparsed = flatppl_syntax::parse(&printed).unwrap();
@@ -466,6 +466,8 @@ outputs = lp
 fn weighted_logsumexp_cancels_the_weight_before_division() {
     use flatppl_core::{BuiltinId, ConstRef, Idx, Node, NodeId, graph};
     for model in [
+        "p=elementof(unitinterval)\noutputs=logdensityof(normalize(superpose(weighted(p,Poisson(2.0)),weighted(1.0-p,Dirac(0)))),0)",
+        "p=elementof(unitinterval)\nm=normalize(superpose(weighted(1.0-p,Dirac(0)),weighted(p,Binomial(3,0.4))))\noutputs=logdensityof(iid(m,3),[0,0,0])",
         "p=elementof(nonnegreals)\noutputs=logdensityof(normalize(superpose(weighted(p,Normal(0.0,1.0)),weighted(1.0,Normal(1.0,1.0)))),0.0)",
         "p=elementof(cartpow(nonnegreals,2))\noutputs=logdensityof(normalize(ksuperpose(Normal,p,[0.0,1.0],sigma=1.0)),0.0)",
         "p=elementof(nonnegreals)\nm=normalize(superpose(weighted(p,Normal(0.0,1.0)),Normal(1.0,1.0)))\noutputs=logdensityof(iid(m,3),[0.0,0.5,1.0])",

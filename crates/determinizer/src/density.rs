@@ -5032,7 +5032,10 @@ fn lower_superpose(
         let event = lower_measure_density(m, base, v)?;
         return Ok(match weights {
             BinaryWeights::Probability(input) => {
-                let log_w = component_logmass(m, main)?;
+                // Away from the atom this is a single component, not a
+                // logsumexp. Guard its log even when the hit arm wins:
+                // a zero cotangent through log(0) would still divide by zero.
+                let log_w = linked_log_weight(m, w).unwrap_or_else(|| log_nonnegative_mass(m, w));
                 let single = graph::call(m, BuiltinId::Add, &[log_w, event]);
                 let together = complementary_atom_mass(m, w, q, event);
                 let score = graph::call(m, BuiltinId::Ifelse, &[hit, together, single]);

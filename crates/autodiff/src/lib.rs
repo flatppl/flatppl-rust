@@ -2743,7 +2743,7 @@ impl Emitter {
         if let Some(&name) = self.names.get(&id) {
             return self.reference(name);
         }
-        if self.inline {
+        if self.inline || tensor::singleton_number(&self.module, id).is_some() {
             return id;
         }
         let id_ref = self.define("_ad_value", id);
@@ -2776,7 +2776,10 @@ impl Emitter {
     }
 
     fn name_adjoint(&mut self, name: &str, value: NodeId) -> NodeId {
-        if !self.inline && matches!(self.module.node(value), Node::Call(_)) {
+        if !self.inline
+            && matches!(self.module.node(value), Node::Call(_))
+            && !tensor::unit_vector(&self.module, value)
+        {
             self.define(name, value)
         } else {
             value
