@@ -10,6 +10,16 @@
 (ruleset selector-facts)
 (ruleset sharing)
 
+; The host proves the entire map folds at target precision. Keep the
+; original selector and its index check in the live query.
+(relation baked-lookup (Expr Expr Expr String String))
+(rule ((baked-lookup score table index head op)
+       (real-vector table n))
+      ((let mapped (U op table))
+       (real-vector mapped n)
+       (union score (B head mapped index)))
+  :ruleset sharing :name "sharing.map-before-lookup")
+
 (rule ((= gather (B head x selector))
        (real-vector x n)
        (fixed-selector head selector k lo hi id unique identity)

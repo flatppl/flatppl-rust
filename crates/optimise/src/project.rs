@@ -531,6 +531,92 @@ impl<'a> Project<'a> {
             .collect()
     }
 
+    // Keep the index live. A promoted binding can replace the whole vector,
+    // an individual entry or even the magnitude under a negation.
+    fn table_map(&self, c: &Call) -> Option<(&'static str, NodeId)> {
+        let m = self.m;
+        let Profile::StableHlo { dtype, .. } = self.profile else {
+            return None;
+        };
+        let (op, read) = match (builtin(m, c)?, c.args.as_ref()) {
+            (op, &[read]) => (op, read),
+            ("broadcast", &[op, read]) if let Node::Const(s) = m.node(op) => (m.resolve(*s), read),
+            _ => return None,
+        };
+        let (min, max) = match dtype {
+            Dtype::F32 => (f32::MIN_POSITIVE as f64, f32::MAX as f64),
+            Dtype::F64 => (f64::MIN_POSITIVE, f64::MAX),
+        };
+        // Stay inside the normal exponential range. For large positive
+        // arguments log Gamma(x) is bounded above by x log(x).
+        let (map, lo, hi) = match op {
+            "log" => ("broadcast.log", min, max),
+            "log1p" => ("broadcast.log1p", -1.0, max),
+            "exp" => ("broadcast.exp", min.ln().ceil(), max.ln().floor()),
+            "expm1" => ("broadcast.expm1", -max, max.ln().floor()),
+            "sqrt" => ("broadcast.sqrt", 0.0, max),
+            "loggamma" => ("broadcast.loggamma", min, max / max.ln().ceil()),
+            _ => return None,
+        };
+        let Node::Call(access) = m.node(self.cuts.resolve(m, read)?) else {
+            return None;
+        };
+        let [table, index] = *access.args else {
+            return None;
+        };
+        if !matches!(builtin(m, access), Some("get" | "get0")) || !self.cuts.abi_input(m, index) {
+            return None;
+        }
+        match m.type_of(index)? {
+            Type::Scalar(ScalarType::Integer) => {}
+            Type::Array { shape, elem }
+                if matches!(shape.as_ref(), [Dim::Static(n)] if *n > 0)
+                    && **elem == Type::Scalar(ScalarType::Integer) => {}
+            _ => return None,
+        }
+        let fixed = |id| {
+            let id = self.cuts.resolve(m, id)?;
+            (!m.is_sample_result(id) && m.sample_origin(id).is_none()).then(|| m.node(id))
+        };
+        let Node::Call(values) = fixed(table)? else {
+            return None;
+        };
+        if builtin(m, values) != Some("vector")
+            || !values.named.is_empty()
+            || values.inputs.is_some()
+            || values.args.is_empty()
+        {
+            return None;
+        }
+        for &id in &values.args {
+            let x = match fixed(id)? {
+                Node::Lit(Scalar::Real(x)) => *x,
+                Node::Call(neg)
+                    if builtin(m, neg) == Some("neg")
+                        && neg.inputs.is_none()
+                        && neg.named.is_empty()
+                        && let [arg] = *neg.args
+                        && let Node::Lit(Scalar::Real(x)) = fixed(arg)? =>
+                {
+                    -*x
+                }
+                _ => return None,
+            };
+            if x != 0.0 && x.abs() < min {
+                return None;
+            }
+            let x = if dtype == Dtype::F32 {
+                (x as f32) as f64
+            } else {
+                x
+            };
+            if !(lo..=hi).contains(&x) || (op == "log1p" && x == -1.0) {
+                return None;
+            }
+        }
+        Some((map, read))
+    }
+
     fn call_name(&self, c: &Call) -> Option<String> {
         if !c.named.is_empty() || c.inputs.is_some() {
             return None;
@@ -891,6 +977,7 @@ impl<'a> Project<'a> {
         // A measure guard also reports a failed predicate to the caller.
         // Rewriting it as an ordinary ifelse can discard that check.
         let allowed = !boundary && !m.is_measure_guard(id) && (!stochastic || stan_matrix || glm);
+        let mut lookup = None;
         let term = match m.node(id) {
             Node::Lit(Scalar::Bool(b)) if allowed => Term::Boolean(*b),
             Node::Lit(Scalar::Real(x)) if allowed => Term::Real(x.to_bits() as i64),
@@ -922,6 +1009,27 @@ impl<'a> Project<'a> {
                     .map(|&a| self.project(a, depth + 1))
                     .collect::<Option<_>>()?;
                 Term::Call(head, args)
+            }
+            Node::Call(c)
+                if allowed
+                    && c.inputs.is_none()
+                    && c.named.is_empty()
+                    && let Some((map, read)) = self.table_map(c) =>
+            {
+                let read = self.project(read, depth + 1)?;
+                if let Term::Call(op, args) = &self.terms[read]
+                    && let [table, index] = args.as_slice()
+                    && matches!(op.as_str(), "get" | "get0")
+                {
+                    let head = if op == "get" { "get" } else { "get0" };
+                    lookup = Some((*table, *index, head, map));
+                }
+                let name = if c.args.len() == 1 {
+                    map.strip_prefix("broadcast.")?
+                } else {
+                    map
+                };
+                Term::Call(name.to_owned(), vec![read])
             }
             Node::Call(c) if allowed && let Some(head) = self.call_name(c) => {
                 let named_operation = usize::from(head.starts_with("broadcast."));
@@ -969,6 +1077,16 @@ impl<'a> Project<'a> {
             self.facts.push(fact("data-boundary", i, []));
         }
         let term = &self.terms[i];
+        if let Some((table, index, head, map)) = lookup
+            && matches!(term, Term::Call(..))
+        {
+            use FactArg::{Expr, Str};
+            self.facts.push(fact(
+                "baked-lookup",
+                i,
+                [Expr(table), Expr(index), Str(head), Str(map)],
+            ));
+        }
         let input = self.cuts.abi_input(m, id);
         let stored_integer = input
             || matches!(term, Term::Integer(_))

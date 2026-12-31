@@ -420,7 +420,7 @@ fn optimise_query(
     if !saturated? {
         return Ok(None);
     }
-    let choices = graph.read(|state| ExecutionDag::read(&state, terms, config))?;
+    let choices = graph.read(|state| ExecutionDag::read(&state, terms, facts, config))?;
     Ok(choices.and_then(|dag| dag.improve(terms, roots, MAX_TRIAL_VISITS)))
 }
 
@@ -470,6 +470,7 @@ fn has_non_glm_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> b
                 return true;
             }
             ("exclusive-gather-source" | "composed-selector", _) if hlo => return true,
+            ("baked-lookup", _) if hlo => return true,
             ("commutable-negation", _) if cpu => return true,
             ("fixed-poisson-partition", _) if cpu => return true,
             ("fixed-tails", _) if hlo => return true,
@@ -675,11 +676,19 @@ fn decode_term<'a, 'db: 'a>(
     Some(term)
 }
 
+/// A foldable map and the table representative that makes it foldable.
+struct Setup {
+    class: usize,
+    choice: usize,
+    witness: Vec<(usize, usize)>,
+}
+
 /// Each e-class owns its alternatives. For projected originals, `original`
 /// records the exact alternative for each term, including shared structure.
 struct ExecutionDag {
     choices: Vec<Vec<Term>>,
     costs: Vec<Vec<u64>>,
+    setup: Vec<Setup>,
     original: Vec<(usize, usize)>,
 }
 
@@ -687,6 +696,7 @@ impl ExecutionDag {
     fn read<'a, 'db: 'a>(
         state: &impl Read<'a, 'db>,
         terms: &[Term],
+        facts: &[Fact],
         config: Catalogue,
     ) -> Result<Option<Self>, Error> {
         let mut original_values = Vec::with_capacity(terms.len());
@@ -764,10 +774,26 @@ impl ExecutionDag {
             original.push((class, choice));
         }
         let costs = CostModel::read(state, &classes, config)?;
+        // Keep the witness tied to the exact table the host certified.
+        let mut tables = HashMap::new();
+        let mut lookups = HashSet::new();
+        if matches!(config.profile, Profile::StableHlo { .. }) {
+            for fact in facts {
+                use FactArg::{Expr, Str};
+                if let ("baked-lookup", [Expr(read), Expr(table), _, _, Str(map)]) =
+                    (fact.name, fact.args.as_slice())
+                {
+                    tables.insert((original[*table].0, *map), *table);
+                    lookups.insert(original[*read]);
+                }
+            }
+        }
         let mut written = vec![Vec::new(); choices.len()];
         for &(class, choice) in &original {
             written[class].push(choice);
         }
+        let mut setup = Vec::new();
+        let evaluations = if lookups.is_empty() { 1 } else { 2 };
         let costs = choices
             .iter()
             .enumerate()
@@ -786,7 +812,33 @@ impl ExecutionDag {
                                 && matches!(term, Term::Call(head, _)
                                     if crate::lowered::unstable_head(head)),
                         });
-                        costs.cost(class, term).saturating_add(extra)
+                        // Charge setup once against the minimum reuse of two
+                        // evaluations. Count map work per lane on both sides.
+                        let (work, times) = match term {
+                            Term::Call(op, args)
+                                if !tables.is_empty()
+                                    && args.len() == 1
+                                    && let Some(&table) = tables.get(&(args[0], op.as_str())) =>
+                            {
+                                let mut witness = Vec::new();
+                                let mut pending = vec![table];
+                                while let Some(id) = pending.pop() {
+                                    witness.push(original[id]);
+                                    pending.extend(children(&terms[id]));
+                                }
+                                setup.push(Setup {
+                                    class,
+                                    choice,
+                                    witness,
+                                });
+                                (costs.elements[class], 1)
+                            }
+                            _ if lookups.contains(&(class, choice)) => {
+                                (costs.elements[class], evaluations)
+                            }
+                            _ => (costs.cost(class, term), evaluations),
+                        };
+                        work.saturating_add(extra).saturating_mul(times)
                     })
                     .collect()
             })
@@ -794,6 +846,7 @@ impl ExecutionDag {
         Ok(Some(Self {
             choices,
             costs,
+            setup,
             original,
         }))
     }
@@ -934,6 +987,11 @@ impl ExecutionDag {
         let mut parents = vec![Vec::new(); self.choices.len()];
         let mut remaining = vec![Vec::new(); self.choices.len()];
         let mut costs = self.costs.clone();
+        // Explore sharing even when no single read pays for setup. The DAG
+        // comparison charges the full setup once for every live choice.
+        for item in &self.setup {
+            costs[item.class][item.choice] = 0;
+        }
         let mut ready = BinaryHeap::new();
         for (class, row) in self.choices.iter().enumerate() {
             for (choice, term) in row.iter().enumerate() {
@@ -990,6 +1048,19 @@ impl ExecutionDag {
             cost = cost.saturating_add(self.costs[class][row]);
             stack.push((class, true));
             stack.extend(children(term).iter().rev().map(|&arg| (arg, false)));
+        }
+        // Only a live, acyclic choice can claim setup, and it must select
+        // the certified table and all its actual operands.
+        for item in &self.setup {
+            if seen[item.class] == 2
+                && selected[item.class] == item.choice
+                && item
+                    .witness
+                    .iter()
+                    .any(|&(class, choice)| selected[class] != choice)
+            {
+                return None;
+            }
         }
         Some((cost, order))
     }
@@ -1291,6 +1362,7 @@ mod tests {
         let dag = ExecutionDag {
             choices: vec![vec![Term::Leaf(0), Term::Integer(0)]],
             costs: vec![vec![0, 0]],
+            setup: vec![],
             original: vec![(0, 0)],
         };
         assert!(dag.improve(&mut terms, &[0], MAX_TRIAL_VISITS).is_none());
@@ -1306,6 +1378,7 @@ mod tests {
         let dag = ExecutionDag {
             choices: vec![vec![x], vec![a, z]],
             costs: vec![vec![0], vec![1, 1]],
+            setup: vec![],
             original: vec![(0, 0), (1, 1), (1, 0)],
         };
         let result = dag.improve(&mut terms, &[1, 2], MAX_TRIAL_VISITS).unwrap();
@@ -1322,6 +1395,7 @@ mod tests {
         let mut dag = ExecutionDag {
             choices: vec![vec![input], vec![full], vec![late, early.clone()]],
             costs: vec![vec![0], vec![10], vec![2, 5]],
+            setup: vec![],
             original: vec![(0, 0), (1, 0), (2, 0)],
         };
         let mut single = original.clone();
@@ -1369,6 +1443,7 @@ mod tests {
         let mut dag = ExecutionDag {
             choices: vec![vec![input], vec![costly, cycle], vec![back]],
             costs: vec![vec![0], vec![2, 0], vec![0]],
+            setup: vec![],
             original: vec![(0, 0), (1, 0)],
         };
         let mut terms = original.clone();

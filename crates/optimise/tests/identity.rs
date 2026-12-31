@@ -30,6 +30,80 @@ fn optimise_output(source: &str) -> Option<Module> {
 }
 
 #[test]
+fn log_lookup_pays_for_a_baked_table_once_and_keeps_the_live_index() {
+    let model = |width, inputs, output| {
+        format!(
+            "p = 0.125\nt = [p, 0.25, 0.5, 1.0]\ni = external(cartpow(integers, {width}))\ninputs = {inputs}\na = get0(t, i)\noutputs = {output}\n"
+        )
+    };
+    let lookup = "log.(a)";
+    let out = optimise_output(&model(3, "i", lookup)).expect("three reads amortise four logs");
+    let text = flatppl_flatpir::write(&out);
+    let output = text.split_once("(%bind outputs ").unwrap().1;
+    assert!(
+        output.contains("(get0 ")
+            && output.contains("(broadcast log ")
+            && output.contains("(%ref self i)"),
+        "{text}"
+    );
+
+    // At two reads the setup ties. A second root reusing the gather makes
+    // another gather more expensive than leaving the logs in place.
+    assert!(optimise_output(&model(2, "i", lookup)).is_none());
+    assert!(optimise_output(&model(3, "i", "(log.(a), a)")).is_none());
+    // Double reversal merges a cyclic spelling into the table class.
+    let cyclic = optimise_output(&model(3, "i", "(log.(a), reverse(reverse(t)))")).unwrap();
+    assert!(
+        flatppl_flatpir::write(&cyclic)
+            .split_once("(%bind outputs ")
+            .unwrap()
+            .1
+            .contains("(get0 ")
+    );
+    for inputs in ["(i, p)", "(i, t)"] {
+        assert!(optimise_output(&model(8, inputs, lookup)).is_none());
+    }
+    let small = "i = external(integers)\ninputs = i\noutputs = log([0.25][i])\n";
+    assert!(optimise_output(small).is_some());
+    for unsupported in ["0.0", "1.0e-50", "1.0e50", "0.25, 0.5, 1.0"] {
+        assert!(optimise_output(&small.replace("0.25", unsupported)).is_none());
+    }
+}
+
+#[test]
+fn two_sparse_reads_pay_for_one_table_together() {
+    let source = "t = [0.125, 0.25, 0.5]\ni = external(integers)\nj = external(integers)\ninputs = (i, j)\noutputs = (log(t[i]), log(get0(t, j)))\n";
+    let out = optimise_output(source).expect("two calls of both reads save one log");
+    let text = flatppl_flatpir::write(&out);
+    assert!(!text.contains("(log "), "{text}");
+}
+
+#[test]
+fn unary_lookup_checks_every_literal_at_target_precision() {
+    let model = |op, x| {
+        format!(
+            "i = external(cartpow(integers, 8))\ninputs = i\noutputs = {op}.([{x}, 0.125, 1.0][i])\n"
+        )
+    };
+    for (op, x, rejected) in [
+        ("exp", "-0.5", "90.0"),
+        ("expm1", "-0.5", "90.0"),
+        ("log1p", "-0.5", "-0.999999999"),
+        ("loggamma", "3.0", "1.0e38"),
+        ("sqrt", "0.0", "-1.0"),
+    ] {
+        assert!(optimise_output(&model(op, x)).is_some(), "{op}");
+        assert!(optimise_output(&model(op, rejected)).is_none(), "{op}");
+    }
+    let active = "p = 0.25\ni = external(cartpow(integers, 8))\ninputs = (i, p)\noutputs = exp.([-p, 1.0][i])\n";
+    assert!(optimise_output(active).is_none());
+    // One certified map cannot grant a different operation the same proof.
+    let mixed = "t = [0.0, 0.25]\ni = external(cartpow(integers, 8))\ninputs = i\na = t[i]\noutputs = (log1p.(a), log.(a))\n";
+    let text = flatppl_flatpir::write(&optimise_output(mixed).unwrap());
+    assert!(text.contains("(broadcast log (%ref self a))"), "{text}");
+}
+
+#[test]
 fn opaque_consumer_of_a_promoted_alias_keeps_full_negation() {
     let model = |expr| format!("{HOIST_ALIAS}outputs = {expr}\n");
     assert!(optimise_output(&model("sum(picked)")).is_some());
