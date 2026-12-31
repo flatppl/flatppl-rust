@@ -1255,25 +1255,34 @@ impl Reducer {
                     score
                 }
             }
-            "Gamma" if real && positive => {
+            "Gamma" if real => {
                 let shape = shape_parameter?;
                 let rate = rate?;
-                let first = op("get", [x.clone(), Expr::Integer(1)]);
-                let center = self.summary(
-                    m,
-                    observed,
-                    "positive_center",
-                    op(
-                        "add",
+                // Guard before taking logs. The scalar Gamma below still
+                // checks both live parameters on unsupported observations.
+                let (x, valid) = if positive {
+                    (x, None)
+                } else {
+                    let ok = map(
+                        "land",
                         [
-                            first.clone(),
-                            op(
-                                "sum",
-                                [map("divide", [map("sub", [x.clone(), first]), n.clone()])],
-                            ),
+                            map("isfinite", [x.clone()]),
+                            map("gt", [x.clone(), num(0.)]),
                         ],
-                    ),
-                );
+                    );
+                    let all =
+                        self.summary(m, observed, "all_positive_finite", op("lall", [ok.clone()]));
+                    let safe = multivariate::shared(m, map("ifelse", [ok, x, num(1.)]));
+                    (safe, Some(all))
+                };
+                // The mean of ratios is at most one. Scaling by the largest
+                // observation avoids both overflow and cancellation against
+                // a large first observation.
+                let scale = multivariate::shared(m, op("maximum", [x.clone()]));
+                let ratios = map("divide", [x.clone(), scale.clone()]);
+                let fraction = op("divide", [op("sum", [ratios]), n.clone()]);
+                let center =
+                    self.summary(m, observed, "positive_center", op("mul", [scale, fraction]));
                 let residual = self.summary(
                     m,
                     observed,
@@ -1286,19 +1295,19 @@ impl Reducer {
                     "positive_relative_log_sum",
                     op("sum", [relative_log(x, center.clone())]),
                 );
-                op(
+                let anchor = self.anchor(m, f, &parameters, center);
+                let linear = op("mul", [op("sub", [shape, num(1.)]), logs]);
+                let value = op(
                     "sub",
                     [
-                        op(
-                            "add",
-                            [
-                                op("mul", [n, self.anchor(m, f, &parameters, center)]),
-                                op("mul", [op("sub", [shape, num(1.0)]), logs]),
-                            ],
-                        ),
+                        op("add", [op("mul", [n, anchor]), linear]),
                         op("mul", [rate, residual]),
                     ],
-                )
+                );
+                match valid {
+                    Some(valid) => op("ifelse", [valid, value, op("neg", [Expr::Constant("inf")])]),
+                    None => value,
+                }
             }
             "Beta" if real && interior => {
                 let alpha = alpha?;

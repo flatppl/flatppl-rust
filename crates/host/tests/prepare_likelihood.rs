@@ -985,3 +985,20 @@ fn scalar_affine_fits_use_centred_covariances() -> Result<(), Box<dyn std::error
     }
     Ok(())
 }
+
+#[test]
+fn gamma_moves_observation_support_checks_to_preparation() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut context = Context::default();
+    for data in ["reals", "posreals", "interval(0,100)"] {
+        let q = context.parse(&format!("a=elementof(posreals)\nb=elementof(posreals)\ny=external(cartpow({data},600))\ninputs=(a,b,y)\noutputs=logdensityof(iid(Gamma(a,b),600),y)"),None,None)?;
+        let fit = context.prepare_likelihood(&q, &["y".into()])?;
+        let prep = fit.preparation.compile(&EmitOptions::default())?;
+        let score = fit.score.compile(&EmitOptions::default())?;
+        check_summary_schemas(&prep, &score, &fit.summaries)?;
+        assert!(!score.stablehlo.contains("tensor<600x"));
+        assert!(prep.stablehlo.contains("stablehlo.and"));
+        assert!(score.stablehlo.contains("chlo.lgamma"));
+    }
+    Ok(())
+}
