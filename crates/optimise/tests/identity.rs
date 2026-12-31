@@ -31,6 +31,39 @@ fn optimise_output(source: &str) -> Option<Module> {
 }
 
 #[test]
+fn stable_logs_use_real_operands_and_literal_units_only() {
+    let m = |expr, inputs| {
+        format!("x = external(reals)\np = 1.0\nu = exp(x)\ninputs = {inputs}\noutputs = {expr}\n")
+    };
+    for (expr, stable) in [
+        ("log(1.0 + x)", "log1p"),
+        ("log(x + 1)", "log1p"),
+        ("log(1 + u)", "softplus"),
+        ("log(u + p)", "softplus"),
+        ("log1p(exp(x))", "softplus"),
+        ("log(1 - exp(x))", "log1mexp"),
+        ("log1p(-exp(x))", "log1mexp"),
+        ("log(exp(x) + exp(-x))", "logaddexp"),
+    ] {
+        let out = optimise_output(&m(expr, "x")).expect(expr);
+        assert!(
+            flatppl_flatpir::write(&out).contains(&format!("({stable} ")),
+            "{expr}"
+        );
+    }
+    for expr in ["log(x + p)", "log(u + p)", "log(1.0001 + x)"] {
+        assert!(optimise_output(&m(expr, "(x, p)")).is_none(), "{expr}");
+    }
+    let mut module = flatppl_syntax::parse(&m("log(1.0 + exp(x))", "x")).unwrap();
+    flatppl_infer::infer(&mut module);
+    let disabled = RulePolicy::new(&[], &["stable-logs"]).unwrap();
+    assert!(flatppl_optimise::optimise_lowered(&module, None, &disabled).is_none());
+    assert!(flatppl_optimise::optimise_lowered(&module, None, &RulePolicy::default()).is_some());
+    let integer = "x = external(integers)\ninputs = x\noutputs = log(1 + x)\n";
+    assert!(optimise_output(integer).is_none());
+}
+
+#[test]
 fn log_lookup_pays_for_a_baked_table_once_and_keeps_the_live_index() {
     let model = |width, inputs, output| {
         format!(

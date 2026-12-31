@@ -54,6 +54,11 @@ fn trigger(m: &Module, profile: Profile) -> bool {
         let Node::Call(c) = m.node(NodeId::from_usize(i)) else {
             return false;
         };
+        if matches!(profile, Profile::StableHlo { .. })
+            && crate::lowered::has_stable_log(m, NodeId::from_usize(i))
+        {
+            return true;
+        }
         match builtin(m, c) {
             Some(
                 "identity"
@@ -379,6 +384,7 @@ struct Project<'a> {
     facts: Vec<Fact>,
     selectors: Selectors,
     tables: tabulate::Tables,
+    logs: HashMap<NodeId, Option<crate::lowered::StableLog>>,
     concats: Vec<(usize, concat::Witness, Vec<usize>)>,
     poisson: Vec<(usize, usize, Partition)>,
     fixed_poisson: bool,
@@ -392,7 +398,13 @@ struct Project<'a> {
 }
 
 impl<'a> Project<'a> {
-    fn new(m: &'a Module, profile: Profile, stage: Stage, sufficient_statistics: bool) -> Self {
+    fn new(
+        m: &'a Module,
+        profile: Profile,
+        stage: Stage,
+        sufficient_statistics: bool,
+        stable_logs: bool,
+    ) -> Self {
         let cpu = matches!(
             profile,
             Profile::StableHlo {
@@ -401,9 +413,27 @@ impl<'a> Project<'a> {
             }
         );
         let cuts = Cuts::new(m, profile);
+        let mut glm_operands = HashSet::new();
+        let mut logs = HashMap::new();
+        // Calls follow their operands in the arena. Only open an opaque
+        // wrapper if one of its children contains a stable log candidate.
+        for id in (0..m.node_count()).map(NodeId::from_usize) {
+            if glm_node(m, id, profile) {
+                glm_operands.extend(m.node(id).children());
+            }
+            if stable_logs && let Node::Call(c) = m.node(id) {
+                let stable = crate::lowered::stable_log(m, id, |x| cuts.resolve(m, x));
+                if stable.is_some()
+                    || (!logs.is_empty() && c.args.iter().any(|a| logs.contains_key(a)))
+                {
+                    logs.insert(id, stable);
+                }
+            }
+        }
         Self {
             m,
             tables: tabulate::Tables::new(m, &cuts, profile),
+            logs,
             cuts,
             profile,
             stage,
@@ -428,11 +458,7 @@ impl<'a> Project<'a> {
             } else {
                 HashSet::new()
             },
-            glm_operands: (0..m.node_count())
-                .map(NodeId::from_usize)
-                .filter(|&id| glm_node(m, id, profile))
-                .flat_map(|id| m.node(id).children())
-                .collect(),
+            glm_operands,
             fixed_poisson: sufficient_statistics && cpu,
             portable_links: false,
         }
@@ -943,6 +969,23 @@ impl<'a> Project<'a> {
                     .collect::<Option<_>>()?;
                 Term::Call(head, args)
             }
+            // Preserve an opaque outer call verbatim, but allow a stable
+            // inner log to reach differentiation through it.
+            Node::Call(c)
+                if allowed
+                    && self.logs.contains_key(&id)
+                    && c.inputs.is_none()
+                    && c.named.is_empty()
+                    && matches!(c.head, CallHead::Builtin(_))
+                    && (1..=4).contains(&c.args.len()) =>
+            {
+                let args = c
+                    .args
+                    .iter()
+                    .map(|&a| self.project(a, depth + 1))
+                    .collect::<Option<_>>()?;
+                Term::Call(format!("enclosing.{}", id.index()), args)
+            }
             _ => Term::Leaf(id.index()),
         };
         // Distinct physical numeric operations may accumulate adjoints in different orders.
@@ -979,6 +1022,17 @@ impl<'a> Project<'a> {
         }
         if self.reads_data_boundary(id) {
             self.facts.push(fact("data-boundary", i, []));
+        }
+        if allowed && let Some(&Some((op, mapped, x, y))) = self.logs.get(&id) {
+            use FactArg::{Bool, Expr, Str};
+            let x = self.project(x, depth + 1)?;
+            let candidate = if let Some(y) = y {
+                let y = self.project(y, depth + 1)?;
+                fact("log-exp-sum", i, [Bool(mapped), Expr(x), Expr(y)])
+            } else {
+                fact("log-offset", i, [Str(op), Bool(mapped), Expr(x)])
+            };
+            self.facts.push(candidate);
         }
         let term = &self.terms[i];
         if lookup && matches!(term, Term::Call(..)) {
@@ -1201,6 +1255,10 @@ impl<'a> Project<'a> {
                         continue;
                     }
                     match head.as_str() {
+                        head if head.starts_with("enclosing.") => {
+                            let source = self.origins[*extraction.sources.get(&i)?];
+                            flatppl_core::graph::rebuild_with_children(m, source, &args)
+                        }
                         head if let Some(family) = head.strip_prefix("tails.") => {
                             let args: [NodeId; 4] = args.try_into().ok()?;
                             fixed_counts::tails::score(
@@ -1319,8 +1377,9 @@ fn prepare<'a>(
     stage: Stage,
     sufficient_statistics: bool,
     portable_links: bool,
+    logs: bool,
 ) -> Option<Prepared<'a>> {
-    let mut project = Project::new(m, profile, stage, sufficient_statistics);
+    let mut project = Project::new(m, profile, stage, sufficient_statistics, logs);
     project.portable_links = portable_links;
     let mut selected: HashSet<_> = names.into_iter().flatten().copied().collect();
     if names.is_some() && !project.hlo() {
@@ -1377,7 +1436,15 @@ pub(super) fn roundtrip(m: &Module, names: Option<&[Symbol]>) -> Option<(Module,
         outputs,
         roots,
         ..
-    } = prepare(m, names, Profile::Portable, Stage::Lowered, false, false)?;
+    } = prepare(
+        m,
+        names,
+        Profile::Portable,
+        Stage::Lowered,
+        false,
+        false,
+        false,
+    )?;
     let mut out = m.clone();
     let mut created: HashMap<usize, NodeId> = HashMap::new();
     let mut rebuilt = 0;
@@ -1449,13 +1516,17 @@ pub(super) fn optimise(
         stage,
         sufficient_statistics,
         lowered && !rules.disables_ruleset("links"),
+        (lowered || matches!(profile, Profile::StableHlo { .. }))
+            && rules.enables_ruleset("stable-logs"),
     )?;
     if lowered
         && rules.disables_ruleset("links")
-        && !project
-            .facts
-            .iter()
-            .any(|f| matches!(f.name, "fixed-trials" | "fixed-tails"))
+        && !project.facts.iter().any(|f| {
+            matches!(
+                f.name,
+                "fixed-trials" | "fixed-tails" | "log-offset" | "log-exp-sum"
+            )
+        })
     {
         return None;
     }

@@ -17,6 +17,29 @@ fn assert_inferred(module: &mut Module) {
 }
 
 #[test]
+fn differentiate_stable_log_sums_before_exp_can_overflow() {
+    for (domain, expr) in [
+        ("reals", "log(1 + exp(x))"),
+        ("reals", "log(exp(x) + 1.0)"),
+        ("reals", "log1p(exp(x))"),
+        ("reals", "sin(log(1+exp(x)))"),
+        ("reals", "log.(1 .+ exp(x))"),
+        ("cartpow(reals, 3)", "sum(log.(1.0 .+ exp.(x)))"),
+        ("cartpow(reals, 3)", "sum(log.(exp.(x) .+ 1))"),
+    ] {
+        let m = lower(&format!(
+            "x = elementof({domain})\ninputs = x\noutputs = {expr}\n"
+        ));
+        let g = gradient(&m, &["x"]).unwrap();
+        let text = flatppl_syntax::print(&g);
+        assert!(
+            text.contains("softplus") && text.contains("invlogit"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn spherical_volume_cancels_the_radial_and_angular_factors_before_ad() {
     // At (y,0,1/2), 0<y<1/2, the density is 4 atan(2y)/y.
     // Its log derivative is -8y/3 + O(y^3). Forming the two poles

@@ -43,7 +43,9 @@ pub(super) struct Extraction {
 
 const CONSTRUCTORS: [&str; 8] = ["Leaf", "Boolean", "Integer", "Real", "U", "B", "T", "Q"];
 /// Facts declared by the portable lowered catalogue.
-const LOWERED_FACTS: [&str; 11] = [
+const LOWERED_FACTS: [&str; 13] = [
+    "log-offset",
+    "log-exp-sum",
     "discrete-counts",
     "fixed-trials",
     "fixed-tails",
@@ -78,12 +80,14 @@ impl Catalogue {
         let lowered = profile == Profile::Portable && stage == Stage::Lowered;
         let mut glm_only = false;
         if lowered {
-            if !facts
+            if !facts.iter().any(|f| {
+                matches!(
+                    f.name,
+                    "fixed-trials" | "fixed-tails" | "log-offset" | "log-exp-sum"
+                )
+            }) && !terms
                 .iter()
-                .any(|f| matches!(f.name, "fixed-trials" | "fixed-tails"))
-                && !terms
-                    .iter()
-                    .any(|t| crate::lowered::link_candidate(terms, t))
+                .any(|t| crate::lowered::link_candidate(terms, t))
             {
                 return None;
             }
@@ -214,10 +218,11 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
         // The lowered stage reads lowered heads only. Source-stage rules
         // would match them too, so they stay out of its catalogue.
         load("links", include_str!("rules/links.egg"));
+        load("stable_logs", include_str!("rules/stable_logs.egg"));
         load("fixed_counts", include_str!("rules/fixed_counts.egg"));
         load(
             "lowered-schedule",
-            "(unstable-combined-ruleset query-portable-lowered analysis links fixed-counts)",
+            "(unstable-combined-ruleset query-portable-lowered analysis links stable-logs fixed-counts)",
         );
         return graph;
     }
@@ -252,8 +257,9 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
             load("sharing", include_str!("rules/sharing.egg"));
             load("hoisting", include_str!("rules/hoisting.egg"));
             load("stablehlo_links", include_str!("rules/stablehlo_links.egg"));
+            load("stable_logs", include_str!("rules/stable_logs.egg"));
             let mut schedule = String::from(
-                "(unstable-combined-ruleset query-gpu query-portable mathematical selector-facts sharing stablehlo-links",
+                "(unstable-combined-ruleset query-gpu query-portable mathematical selector-facts sharing stablehlo-links stable-logs",
             );
             if config.predicates_and_reductions {
                 load("statistical", include_str!("rules/statistical.egg"));
@@ -471,7 +477,7 @@ fn has_non_glm_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> b
                 return true;
             }
             ("exclusive-gather-source" | "composed-selector", _) if hlo => return true,
-            ("baked-lookup", _) if hlo => return true,
+            ("baked-lookup" | "log-offset" | "log-exp-sum", _) if hlo => return true,
             ("commutable-negation", _) if cpu => return true,
             ("fixed-poisson-partition", _) if cpu => return true,
             ("fixed-tails", _) if hlo => return true,
@@ -801,6 +807,13 @@ impl ExecutionDag {
             original.push((class, choice));
         }
         let costs = CostModel::read(state, &classes, config)?;
+        let unstable: HashSet<_> = facts
+            .iter()
+            .filter_map(|fact| match (fact.name, fact.args.as_slice()) {
+                ("log-offset" | "log-exp-sum", [FactArg::Expr(id), ..]) => Some(original[*id]),
+                _ => None,
+            })
+            .collect();
         let mut lookups = HashSet::new();
         let mut literals = HashMap::new();
         if matches!(config.profile, Profile::StableHlo { .. }) {
@@ -839,8 +852,9 @@ impl ExecutionDag {
                             data_boundary: costs.data_boundary[class],
                             written: written[class].contains(&choice),
                             linked_law: costs.linked[class]
-                                && matches!(term, Term::Call(head, _)
-                                    if crate::lowered::unstable_head(head)),
+                                && (unstable.contains(&(class, choice))
+                                    || matches!(term, Term::Call(head, _)
+                                    if crate::lowered::unstable_head(head))),
                         });
                         let work = if !lookups.is_empty()
                             && (lookups.contains(&(class, choice))

@@ -47,6 +47,7 @@ const PROGRAMS: &[(&str, &str)] = &[
         "stablehlo_links.egg",
         include_str!("rules/stablehlo_links.egg"),
     ),
+    ("stable_logs.egg", include_str!("rules/stable_logs.egg")),
     ("stan.egg", include_str!("rules/stan.egg")),
     ("statistical.egg", include_str!("rules/statistical.egg")),
 ];

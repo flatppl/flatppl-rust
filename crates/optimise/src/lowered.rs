@@ -512,8 +512,12 @@ pub(super) fn trigger(m: &Module, rules: &RulePolicy, sufficient_statistics: boo
         .filter(|(ruleset, _)| rules.enables_ruleset(ruleset))
         .flat_map(|(_, families)| families.iter().copied())
         .collect();
-    (counts || !families.is_empty())
+    let logs = rules.enables_ruleset("stable-logs");
+    (counts || logs || !families.is_empty())
         && (0..m.node_count()).any(|i| {
+            if logs && has_stable_log(m, NodeId::from_usize(i)) {
+                return true;
+            }
             if !families.is_empty() && reduced_log_rate(m, NodeId::from_usize(i)) {
                 return true;
             }
@@ -538,4 +542,71 @@ pub(super) fn trigger(m: &Module, rules: &RulePolicy, sufficient_statistics: boo
                 _ => false,
             }
         })
+}
+
+pub(super) fn has_stable_log(m: &Module, id: NodeId) -> bool {
+    stable_log(m, id, |x| Some(flatppl_core::graph::resolve_ref(m, x).0)).is_some()
+}
+
+pub(super) type StableLog = (&'static str, bool, NodeId, Option<NodeId>);
+
+/// A log whose inner exponential would overflow or whose increment
+/// would round away. Only cross plain calls with the same lane semantics.
+pub(super) fn stable_log(
+    m: &Module,
+    id: NodeId,
+    resolve: impl Fn(NodeId) -> Option<NodeId>,
+) -> Option<StableLog> {
+    let call = |node| {
+        let Node::Call(c) = m.node(node) else {
+            return None;
+        };
+        if c.inputs.is_some() || !c.named.is_empty() || m.is_measure_guard(node) {
+            return None;
+        }
+        match (builtin(m, c)?, c.args.as_ref()) {
+            ("broadcast", [op, args @ ..]) => Some((constant(m, *op)?, args, true)),
+            (op, args) => Some((op, args, false)),
+        }
+    };
+    let (outer @ ("log" | "log1p"), &[inner], mapped) = call(id)? else {
+        return None;
+    };
+    let (op, args, inner_map) = call(resolve(inner)?)?;
+    let scalar = |x| matches!(m.type_of(x), Some(flatppl_core::Type::Scalar(_)));
+    if (mapped != inner_map && !scalar(inner) && op != "neg")
+        || !m.type_of(id)?.has_real_components()
+    {
+        return None;
+    }
+    let exp = |node| match call(resolve(node)?)? {
+        ("exp", &[x], map) if map == mapped || scalar(x) => Some(x),
+        _ => None,
+    };
+    let one = |node| {
+        resolve(node)
+            .is_some_and(|x| matches!(m.node(x), Node::Lit(Scalar::Int(1) | Scalar::Real(1.0))))
+    };
+    match (outer, op, args) {
+        ("log1p", "exp", &[x]) => Some(("exp", mapped, x, None)),
+        ("log1p", "neg", &[x]) => Some(("minus-exp", mapped, exp(x)?, None)),
+        ("log", "sub", &[a, b]) if one(a) => Some(("minus-exp", mapped, exp(b)?, None)),
+        ("log", "add", &[a, b]) => {
+            let x = if one(a) {
+                b
+            } else if one(b) {
+                a
+            } else {
+                return Some(("exp-sum", mapped, exp(a)?, Some(exp(b)?)));
+            };
+            if let Some(u) = exp(x) {
+                return Some(("exp", mapped, u, None));
+            }
+            // Integer addition may overflow before conversion to real.
+            m.type_of(x)?
+                .has_real_components()
+                .then_some(("add", mapped, x, None))
+        }
+        _ => None,
+    }
 }
