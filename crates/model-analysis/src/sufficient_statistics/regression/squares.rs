@@ -63,6 +63,16 @@ pub(super) fn reduce(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Optio
         }
     }
 
+    if weights.is_none() && name == "sub" {
+        for (y, mu) in [(a, b), (b, a)] {
+            if let Some(score) =
+                super::super::grouped_moments::squares(reducer, m, y, mu, count as u32)
+            {
+                return Some(score);
+            }
+        }
+    }
+
     // Charge both additive terms and projected matrix columns before expanding them.
     let mut design = Design {
         remaining: Some(64),

@@ -480,14 +480,6 @@ fn runtime_gaussian_grouping_retains_unproved_or_overflowing_ranges() {
             "interval(-10,10)",
             "interval(0.5,4)",
             "interval(-20,20)",
-            64,
-            131072,
-            "g",
-        ),
-        (
-            "interval(-10,10)",
-            "interval(0.5,4)",
-            "interval(-20,20)",
             3,
             8,
             "h",
@@ -502,6 +494,46 @@ fn runtime_gaussian_grouping_retains_unproved_or_overflowing_ranges() {
             flatppl_flatpir::write(&ordinary),
             flatppl_flatpir::write(&lower(&source, true))
         );
+    }
+}
+
+#[test]
+fn large_partitions_scatter_moments_without_a_group_by_row_mask() {
+    let source = "mu=elementof(cartpow(interval(-10,10),64))
+        sigma=elementof(cartpow(interval(.5,4),64))
+        g=external(cartpow(integers,131072))
+        y=external(cartpow(interval(-20,20),131072))
+        inputs=(mu,sigma,g,y)
+        outputs=logdensityof(Normal.(mu[g],sigma[g]),y)";
+    let q = prepare_unpacked(&lower(source, false), &["g".into(), "y".into()]);
+    assert!(flatppl_syntax::print(&q.preparation).contains("scatter("));
+    assert!(inputs(&q.score).iter().all(|s| s != "g" && s != "y"));
+}
+
+#[test]
+fn grouped_squares_reuse_fixed_rows_but_retain_live_indices() {
+    for location in ["mu[g]", "get0(mu,g)"] {
+        let query = lower(
+            &format!(
+                "mu=elementof(cartpow(reals,80))\ng=external(cartpow(integers,1024))\n\
+             y=external(cartpow(interval(-20,20),1024))\ninputs=(mu,g,y)\n\
+             outputs=sum((y .- {location}) .^ 2)"
+            ),
+            false,
+        );
+        let q = prepare_unpacked(&query, &["g".into(), "y".into()]);
+        assert!(inputs(&q.score).iter().all(|s| s != "g" && s != "y"));
+        assert!(prepare_likelihood(&query, &["y".into()]).is_err());
+        for module in [q.preparation, q.score] {
+            let mut printed = flatppl_syntax::parse(&flatppl_syntax::print(&module)).unwrap();
+            let errors = flatppl_infer::infer(&mut printed);
+            assert!(
+                errors
+                    .iter()
+                    .all(|d| d.severity != flatppl_infer::Severity::Error),
+                "{errors:?}"
+            );
+        }
     }
 }
 

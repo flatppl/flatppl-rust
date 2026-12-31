@@ -354,10 +354,7 @@ fn materialize(m: &mut Module, expr: Expr) -> NodeId {
             }));
             let data = materialize(m, *data);
             let mut operands = vec![function, data];
-            for value in held {
-                let value = materialize(m, value);
-                operands.push(build_call(m, "vector", &[value]));
-            }
+            operands.extend(held.into_iter().map(|value| materialize(m, value)));
             build_call(m, "broadcast", &operands)
         }
     }

@@ -273,13 +273,13 @@ fn runtime_bernoulli(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
     let successes = op("get", [Expr::Held(1), index]);
     let no = super::weighted_bernoulli(m, name, p.clone(), failures, false);
     let yes = super::weighted_bernoulli(m, name, p, successes, true);
-    let terms = Expr::Cells(
-        Box::new(op("add", [no, yes])),
-        Box::new(op(
+    let terms = super::multivariate::held_cells(
+        op("add", [no, yes]),
+        op(
             "indicesof",
             [op("fill", [Expr::Integer(0), Expr::Node(size)])],
-        )),
-        vec![Expr::Node(array), counts],
+        ),
+        [Expr::Node(array), counts],
     );
     r.count += 1;
     r.rule = Some(("runtime grouped Bernoulli counts", None));

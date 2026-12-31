@@ -1,18 +1,123 @@
-//! Runtime partitions with bounded Gaussian moments and portable masked setup.
+//! Centred summaries for grouped squared residuals and Gaussian likelihoods.
 
 use super::grouped::{factor, fixed_indices, gather_parts};
-use super::multivariate::{entry, held_cells, shared, vector};
+use super::multivariate::{entry, shared, vector};
+use super::runtime_partition::size as vector_size;
 use super::{Expr, Factor, Reducer, map, materialize, num, op, resolve};
-use flatppl_core::{Dim, Module, NodeId, ScalarType, Type};
+use flatppl_core::{Module, NodeId, ScalarType};
 
-fn vector_size(m: &Module, id: NodeId, kind: ScalarType) -> Option<u32> {
-    match m.type_of(id)? {
-        Type::Array { shape, elem } if **elem == Type::Scalar(kind) => match **shape {
-            [Dim::Static(size)] => Some(size),
-            _ => None,
-        },
-        _ => None,
+/// Sum over the original labels. Scatter has the same index origin and
+/// bounds checks as the gather in the score, including repeated labels.
+struct Groups {
+    groups: u32,
+    indices: NodeId,
+    origin: i64,
+}
+
+impl Groups {
+    fn sum(&self, x: Expr) -> Expr {
+        op(
+            if self.origin == 0 {
+                "scatter0"
+            } else {
+                "scatter"
+            },
+            [
+                x,
+                Expr::Integer(self.groups.into()),
+                Expr::Node(self.indices),
+            ],
+        )
     }
+
+    fn rows(&self, x: Expr) -> Expr {
+        op(
+            if self.origin == 0 { "get0" } else { "get" },
+            [x, Expr::Node(self.indices)],
+        )
+    }
+
+    fn key(&self, m: &mut Module) -> [NodeId; 3] {
+        [
+            self.indices,
+            materialize(m, Expr::Integer(self.groups.into())),
+            materialize(m, Expr::Integer(self.origin)),
+        ]
+    }
+
+    fn counts(&self, m: &mut Module, r: &mut Reducer, n: u32) -> Expr {
+        let key = self.key(m);
+        r.summary_for(
+            m,
+            &key,
+            "runtime_group_counts",
+            self.sum(op("fill", [Expr::Integer(1), Expr::Integer(n.into())])),
+        )
+    }
+
+    /// Keep a residual mean relative to a representable centre. Computing
+    /// the second moment from raw squared data loses small within-group spreads.
+    /// Only occupied groups enter the division, even with holes in the labels.
+    fn center(&self, m: &mut Module, data: Expr, counts: Expr) -> (Expr, Expr, Expr) {
+        let n = shared(m, self.rows(counts));
+        let average = |x| self.sum(map("divide", [x, n.clone()]));
+        let shift = |center| map("sub", [data.clone(), self.rows(center)]);
+        let first = shared(m, average(data.clone()));
+        let center = shared(m, op("add", [first.clone(), average(shift(first))]));
+        let residual = shared(m, shift(center.clone()));
+        let offset = shared(m, average(residual.clone()));
+        (center, offset, residual)
+    }
+}
+
+pub(super) fn squares(
+    r: &mut Reducer,
+    m: &mut Module,
+    observed: NodeId,
+    location: NodeId,
+    count: u32,
+) -> Option<Expr> {
+    let (mu, indices, origin) = gather_parts(m, location, r)?;
+    let groups = vector_size(m, mu, ScalarType::Real)?;
+    if groups == 0
+        || 3 * u64::from(groups) >= u64::from(count)
+        || vector_size(m, indices, ScalarType::Integer)? != count
+        || vector_size(m, observed, ScalarType::Real)? != count
+        || !r.data_only(m, indices)
+        || !r.data_only(m, observed)
+        || r.data_only(m, mu)
+    {
+        return None;
+    }
+    let (lo, hi) = parameter_range(m, observed, r)?;
+    if lo.abs().max(hi.abs()).powi(2) * f64::from(count) > f64::from(f32::MAX) / 16.0 {
+        return None;
+    }
+    let partition = Groups {
+        groups,
+        indices,
+        origin,
+    };
+    let n = partition.counts(m, r, count);
+    let (center, offset, residual) = partition.center(m, Expr::Node(observed), n.clone());
+    let [index, size, base] = partition.key(m);
+    let key = [observed, index, size, base];
+    let centered = shared(m, map("sub", [residual, partition.rows(offset.clone())]));
+    let spread = r.summary_for(
+        m,
+        &key,
+        "within_group_squares",
+        super::multivariate::dot(centered.clone(), centered),
+    );
+    let center = r.summary_for(m, &key, "group_center", center);
+    let offset = r.summary_for(m, &key, "group_offset", offset);
+    let delta = map("sub", [map("sub", [Expr::Node(mu), center]), offset]);
+    let delta = shared(
+        m,
+        map("ifelse", [map("iszero", [n.clone()]), num(0.), delta]),
+    );
+    let between = op("sum", [map("mul", [n, map("mul", [delta.clone(), delta])])]);
+    Some(op("add", [spread, between]))
 }
 
 fn parameter_range(m: &Module, id: NodeId, r: &Reducer) -> Option<(f64, f64)> {
@@ -48,7 +153,7 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
     let mut parameters = Vec::new();
     for &(name, value) in &f.parameters {
         if let Some(scalar) = r.scalar(m, value) {
-            parameters.push((name, scalar, false));
+            parameters.push((name, scalar));
             continue;
         }
         let (array, indices, origin) = gather_parts(m, value, r)?;
@@ -65,15 +170,10 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
             return None;
         }
         partition = Some(key);
-        parameters.push((name, array, true));
+        parameters.push((name, array));
     }
     let (indices, origin, groups) = partition?;
-    // This setup uses G masked reductions over N observations. Bound its
-    // workspace, and keep counts and first-position probes exact in f32.
-    if !(1..=64).contains(&groups)
-        || groups >= count
-        || u64::from(groups) * u64::from(count) > 1 << 22
-    {
+    if groups == 0 || groups >= count || count > 1 << 24 {
         return None;
     }
     let mu = parameters
@@ -113,37 +213,13 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
     {
         return None;
     }
-    let size = materialize(m, Expr::Integer(i64::from(groups)));
-    let base = materialize(m, Expr::Integer(origin));
-    let axes = op(
-        "indicesof",
-        [op("fill", [Expr::Integer(0), Expr::Node(size)])],
-    );
-    let labels = op(
-        if origin == 0 {
-            "indicesof0"
-        } else {
-            "indicesof"
-        },
-        [op("fill", [Expr::Integer(0), Expr::Node(size)])],
-    );
-    let checked = op(
-        if origin == 0 { "get0" } else { "get" },
-        [labels, Expr::Node(indices)],
-    );
-    let checked = shared(m, map("add", [checked, Expr::Integer(1 - origin)]));
-    let counts = r.summary_for(
-        m,
-        &[indices, size, base],
-        "runtime_group_counts",
-        op(
-            "bincounts",
-            [
-                op("vector", (0..=groups).map(|i| num(f64::from(i) + 0.5))),
-                checked.clone(),
-            ],
-        ),
-    );
+    let partition = Groups {
+        groups,
+        indices,
+        origin,
+    };
+    let [_, size, base] = partition.key(m);
+    let counts = partition.counts(m, r, count);
     let x = Expr::Node(f.observed);
     let valid = if logarithmic {
         map(
@@ -178,90 +254,14 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
     } else {
         safe
     };
-    let mask = shared(m, map("equal", [Expr::Held(1), Expr::Local]));
-    let n = op("get", [Expr::Held(2), Expr::Local]);
-    let empty = op("iszero", [n.clone()]);
-    let safe_n = op("max", [n.clone(), Expr::Integer(1)]);
-    // N<=2^22 makes these real position probes exact. N is a valid fallback
-    // position for an empty group, so no sentinel creates a new bounds error.
-    let positions = map("real", [op("indicesof", [Expr::Held(0)])]);
-    let first_index = op(
-        "integer",
-        [op(
-            "round",
-            [op(
-                "minimum",
-                [map(
-                    "ifelse",
-                    [mask.clone(), positions, num(f64::from(count))],
-                )],
-            )],
-        )],
-    );
-    let first = op("get", [Expr::Held(0), first_index]);
-    let values = map("ifelse", [mask.clone(), Expr::Held(0), num(0.0)]);
-    let mixed = op(
-        "land",
-        [
-            op("lt", [op("minimum", [values.clone()]), num(0.0)]),
-            op("gt", [op("maximum", [values]), num(0.0)]),
-        ],
-    );
-    let first = shared(
-        m,
-        op(
-            "ifelse",
-            [op("lor", [empty.clone(), mixed]), num(0.0), first],
-        ),
-    );
-    let shifted = map(
-        "sub",
-        [
-            map("ifelse", [mask.clone(), Expr::Held(0), first.clone()]),
-            first.clone(),
-        ],
-    );
-    let center = op(
-        "add",
-        [first, op("sum", [map("divide", [shifted, safe_n.clone()])])],
-    );
-    let centers = shared(
-        m,
-        held_cells(
-            center,
-            axes.clone(),
-            [y.clone(), checked.clone(), counts.clone()],
-        ),
-    );
-    let center = op("get", [Expr::Held(3), Expr::Local]);
-    let residuals = shared(
-        m,
-        map(
-            "sub",
-            [
-                map("ifelse", [mask, Expr::Held(0), center.clone()]),
-                center.clone(),
-            ],
-        ),
-    );
-    let residual_mean = op("sum", [map("divide", [residuals.clone(), safe_n])]);
-    let scale = shared(m, op("maximum", [map("abs", [residuals.clone()])]));
-    let scaled = shared(
-        m,
-        map(
-            "divide",
-            [
-                residuals,
-                op(
-                    "ifelse",
-                    [op("iszero", [scale.clone()]), num(1.0), scale.clone()],
-                ),
-            ],
-        ),
-    );
-    let spread = op("sqrt", [op("sum", [map("mul", [scaled.clone(), scaled])])]);
+    let (center, offset, residual) = partition.center(m, y.clone(), counts.clone());
+    // The bound depends only on the observations, so different live scale
+    // parameters may share the same summary. Scale before squaring.
+    let scale = magnitude.max(f64::from(f32::MIN_POSITIVE));
+    let scaled = shared(m, map("divide", [residual, num(scale)]));
+    let spread = partition.sum(map("mul", [scaled.clone(), scaled]));
     let extra = if logarithmic {
-        op("sum", [y.clone()])
+        op("sum", [y])
     } else {
         op("minimum", [x])
     };
@@ -274,92 +274,68 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
             "runtime_normal_moments"
         },
         op(
-            "rowstack",
-            [held_cells(
-                vector([center, residual_mean, scale, spread, Expr::Held(4)]),
-                axes.clone(),
-                [y, checked, counts.clone(), centers, extra],
-            )],
+            "colstack",
+            [vector([
+                center,
+                offset,
+                spread,
+                op("fill", [extra, Expr::Node(size)]),
+            ])],
         ),
     );
-    let n = op("get", [Expr::Held(2), Expr::Local]);
-    let empty = op("iszero", [n.clone()]);
-    let parameter = |i: usize| {
-        let value = if parameters[i].2 {
-            op("get", [Expr::Held(i), Expr::Local])
-        } else {
-            Expr::Held(i)
-        };
+    // Zip scalar components directly. Holding the matrix in a singleton
+    // array would require differentiating an array of matrices.
+    let column = |j| {
         op(
-            "ifelse",
-            [
-                empty.clone(),
-                num(if i == sigma { 1.0 } else { 0.0 }),
-                value,
-            ],
+            "get",
+            [moments.clone(), Expr::Constant("all"), Expr::Integer(j)],
         )
     };
-    let center = op("get", [Expr::Held(3), Expr::Local, Expr::Integer(1)]);
-    let residual_mean = op("get", [Expr::Held(3), Expr::Local, Expr::Integer(2)]);
-    let scale = op("get", [Expr::Held(3), Expr::Local, Expr::Integer(3)]);
-    let spread = op("get", [Expr::Held(3), Expr::Local, Expr::Integer(4)]);
-    let safe_mu = shared(m, parameter(mu));
-    let safe_sigma = shared(m, parameter(sigma));
+    let empty = shared(m, map("iszero", [counts.clone()]));
+    let select = |i: usize, fallback| {
+        map(
+            "ifelse",
+            [empty.clone(), num(fallback), Expr::Node(parameters[i].1)],
+        )
+    };
+    let safe_mu = shared(m, select(mu, 0.0));
+    let safe_sigma = shared(m, select(sigma, 1.0));
+    let center = shared(m, column(1));
+    let offset = shared(m, column(2));
     let normal = Factor {
         constructor: m.intern("Normal"),
         parameters: vec![],
         observed: f.observed,
     };
-    let selected = parameters
-        .iter()
-        .enumerate()
-        .map(|(i, (name, ..))| {
-            (
-                *name,
-                materialize(
-                    m,
-                    if i == mu {
-                        safe_mu.clone()
-                    } else {
-                        safe_sigma.clone()
-                    },
-                ),
-            )
-        })
-        .collect::<Vec<_>>();
-    let anchor = r.anchor(m, &normal, &selected, center.clone());
-    let z = op("divide", [op("sub", [center, safe_mu]), safe_sigma.clone()]);
-    let cross = op(
-        "mul",
-        [
-            op("mul", [num(2.0), n.clone()]),
-            op(
-                "mul",
-                [z, op("divide", [residual_mean.clone(), safe_sigma.clone()])],
-            ),
-        ],
+    let selected = [
+        (parameters[mu].0, materialize(m, Expr::Held(0))),
+        (parameters[sigma].0, materialize(m, Expr::Held(1))),
+    ];
+    let anchor = Expr::Cells(
+        Box::new(r.anchor(m, &normal, &selected, Expr::Local)),
+        Box::new(center.clone()),
+        vec![safe_mu.clone(), safe_sigma.clone()],
     );
-    let cross = op("ifelse", [op("iszero", [residual_mean]), num(0.0), cross]);
-    let spread = op("mul", [op("divide", [scale, safe_sigma]), spread]);
-    let correction = op(
-        "mul",
-        [
-            num(0.5),
-            op("add", [cross, op("mul", [spread.clone(), spread])]),
-        ],
+    let z = map(
+        "divide",
+        [map("sub", [center, safe_mu]), safe_sigma.clone()],
     );
-    let terms = held_cells(
-        op("sub", [op("mul", [n, anchor]), correction]),
-        axes,
+    let delta = map("divide", [offset.clone(), safe_sigma.clone()]);
+    let cross = map(
+        "ifelse",
+        [map("iszero", [offset]), num(0.), map("mul", [z, delta])],
+    );
+    let ratio = shared(m, map("divide", [num(scale), safe_sigma]));
+    let spread = map("mul", [map("mul", [ratio.clone(), ratio]), column(3)]);
+    let terms = map(
+        "sub",
         [
-            Expr::Node(parameters[0].1),
-            Expr::Node(parameters[1].1),
-            counts,
-            moments.clone(),
+            map("mul", [counts, map("sub", [anchor, cross])]),
+            map("mul", [num(0.5), spread]),
         ],
     );
     let result = op("sum", [terms]);
-    let extra = entry(moments, 0, 4);
+    let extra = entry(moments, 0, 3);
     let result = if logarithmic {
         op("sub", [result, extra.clone()])
     } else {
