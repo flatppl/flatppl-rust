@@ -300,6 +300,10 @@ fn collect(
             )
         }
         ("neg", [x]) => collect(reducer, m, *x, count, -sign, design),
+        ("aggregate", _) => {
+            let (x, beta) = super::finite_sums::matrix_vector(m, id)?;
+            design_columns(reducer, m, x, beta, count, sign, design)
+        }
         ("mul", [a, b]) => {
             let a = resolve(m, *a, &reducer.boundary);
             let b = resolve(m, *b, &reducer.boundary);

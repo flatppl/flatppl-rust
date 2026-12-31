@@ -202,13 +202,13 @@ fn nested(m: &Module, r: &Reducer, id: NodeId) -> Option<Product> {
     Some(Product::Independent(*x, y))
 }
 
-fn indexed(m: &Module, id: NodeId, full_sum: bool) -> Option<Product> {
+type Indexed = (NodeId, Vec<flatppl_core::Symbol>);
+
+fn indexed_terms(m: &Module, id: NodeId) -> Option<(NodeId, Indexed, Indexed)> {
     let [sum, axes, body] = *call(m, id, "aggregate")?.args else {
         return None;
     };
-    if m.const_ref(sum) != Some(ConstRef::Builtin(BuiltinId::Sum))
-        || (!full_sum && !call(m, axes, "vector")?.args.is_empty())
-    {
+    if m.const_ref(sum) != Some(ConstRef::Builtin(BuiltinId::Sum)) {
         return None;
     }
     let [a, b] = *call(m, body, "mul")?.args else {
@@ -232,8 +232,35 @@ fn indexed(m: &Module, id: NodeId, full_sum: bool) -> Option<Product> {
         }
         (names.len() == real_shape(m.type_of(x)?)?.len()).then_some((x, names))
     };
-    let (a, i) = term(a)?;
-    let (b, j) = term(b)?;
+    Some((axes, term(a)?, term(b)?))
+}
+
+/// sum over j of X[i,j] * beta[j]. Check the free axis as well as the
+/// contracted one. The two dimensions can have the same size.
+pub(super) fn matrix_vector(m: &Module, id: NodeId) -> Option<(NodeId, NodeId)> {
+    let (axes, a, b) = indexed_terms(m, id)?;
+    let [row] = *call(m, axes, "vector")?.args else {
+        return None;
+    };
+    let Node::Axis(Axis {
+        name,
+        variance: None,
+    }) = m.node(row)
+    else {
+        return None;
+    };
+    let ((x, rows), (beta, cols)) = if a.1.len() == 2 { (a, b) } else { (b, a) };
+    match (rows.as_slice(), cols.as_slice()) {
+        ([i, j], [k]) if i == name && j == k => Some((x, beta)),
+        _ => None,
+    }
+}
+
+fn indexed(m: &Module, id: NodeId, full_sum: bool) -> Option<Product> {
+    let (axes, (a, i), (b, j)) = indexed_terms(m, id)?;
+    if !full_sum && !call(m, axes, "vector")?.args.is_empty() {
+        return None;
+    }
     if !i.iter().any(|axis| j.contains(axis)) {
         return Some(Product::Independent(a, b));
     }

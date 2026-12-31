@@ -648,6 +648,29 @@ fn regression_preparation_keeps_matrix_and_affine_designs_outside_scoring()
 }
 
 #[test]
+fn indexed_regression_contracts_the_coefficient_axis() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    for product in ["X[.i,.j]*b[.j]", "b[.j]*X[.i,.j]"] {
+        let query = context.parse(&format!(
+            "X=external(cartpow(interval(-10,10),[64,3]))\ny=external(cartpow(interval(-10,10),64))\n\
+             b=elementof(cartpow(reals,3))\na=elementof(reals)\ns=elementof(posreals)\n\
+             inputs=(X,y,b,a,s)\nmu=a .+ aggregate(sum,[.i],{product})\noutputs=logdensityof(Normal.(mu,s),y)"
+        ), None, None)?;
+        let parts = context.prepare_likelihood(&query, &["X".into(), "y".into()])?;
+        let prep = parts.preparation.compile(&EmitOptions::default())?;
+        let score = parts.score.compile(&EmitOptions::default())?;
+        check_summary_schemas(&prep, &score, &parts.summaries)?;
+        assert!(
+            !score
+                .inputs
+                .iter()
+                .any(|f| matches!(f.name.as_str(), "X" | "y"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn weighted_regression_prepares_row_scales_and_keeps_live_scales()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();
