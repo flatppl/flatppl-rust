@@ -1268,7 +1268,7 @@ impl Reducer {
                     score
                 }
             }
-            "Gamma" if real => {
+            "Gamma" if real && (positive || (self.preparing && fixed.is_none())) => {
                 let shape = shape_parameter?;
                 let rate = rate?;
                 // Guard before taking logs. The scalar Gamma below still
