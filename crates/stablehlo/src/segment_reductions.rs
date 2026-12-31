@@ -353,7 +353,7 @@ pub(super) fn finish(
     }
     let mut groups: Vec<Vec<Segment>> = Vec::new();
     let mut by_source = HashMap::new();
-    let mut sums = vec![];
+    let mut reductions = vec![];
     for (i, line) in lines.iter().enumerate() {
         let (ssa, rhs) = line.split_once(" = ").unwrap();
         let Some(producer) = out.pointwise.get(ssa) else {
@@ -361,9 +361,9 @@ pub(super) fn finish(
         };
         if !out.restrict_enzyme_compatible
             && rhs.starts_with("stablehlo.reduce(")
-            && let Some(n) = parallel_sums::size(out, producer)
+            && let Some(reduction) = parallel_sums::candidate(out, producer)
         {
-            sums.push((i, n));
+            reductions.push((i, reduction));
         }
         let Some(segment) = segment(out, producer, &definitions, &uses) else {
             continue;
@@ -450,7 +450,7 @@ pub(super) fn finish(
         next = scratch.next;
     }
     if edits.is_empty() {
-        return parallel_sums::combine(&lines, &definitions, &sums, out)
+        return parallel_sums::combine(&lines, &definitions, &reductions, out)
             .unwrap_or_else(|| lines.join("\n"));
     }
     let mut body = String::new();

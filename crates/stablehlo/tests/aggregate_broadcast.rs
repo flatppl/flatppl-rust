@@ -220,6 +220,53 @@ outputs = (a, c, b)
 }
 
 #[test]
+fn mixed_reductions_keep_their_operators_and_support_predicate() {
+    let ir = emit(
+        "x = elementof(cartpow(reals, 128))\nv = x .* x\ninputs = x\n\
+         outputs = (sum(v), minimum(v), maximum(v), lall(x .>= 0.0))",
+    );
+    assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
+    assert!(!ir.contains("stablehlo.reduce("), "{ir}");
+    for (j, op) in ["add", "minimum", "maximum", "and"].iter().enumerate() {
+        let ty = if j == 3 { "i1" } else { "f32" };
+        assert!(
+            ir.contains(&format!("stablehlo.{op} %a{j}, %b{j} : tensor<{ty}>")),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn large_reduction_groups_split_only_for_mixed_operators() {
+    for (last, separate) in [("sum(exp.(x))", 0), ("minimum(x)", 1)] {
+        let ir = emit(&format!(
+            "x = elementof(cartpow(reals, 128))\ninputs = x\n\
+             outputs = (sum(x), sum(x .* x), sum(sin.(x)), sum(cos.(x)), {last})"
+        ));
+        assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
+        assert_eq!(ir.matches("stablehlo.reduce(").count(), separate, "{ir}");
+    }
+}
+
+#[test]
+fn support_reduction_pairs_respect_target_and_dependency_limits() {
+    use flatppl_stablehlo::{Dtype, Target};
+    let fused = |target, n, terms| {
+        let source = format!(
+            "x = elementof(cartpow(reals, {n}))\nok = lany(x .> 0.0)\ninputs = x\n\
+             outputs = ifelse(ok, sum({terms}), -1.0)"
+        );
+        emit_for(&source, target, Dtype::F64).contains("\"stablehlo.reduce\"")
+    };
+    assert!(fused(Target::Cpu, 128, "x .* x"));
+    assert!(!fused(Target::Cpu, 2049, "x .* x"));
+    assert!(!fused(Target::Gpu, 128, "x .* x"));
+    assert!(!fused(Target::Gpu, 256, "x .* x"));
+    assert!(!fused(Target::Gpu, 256, "x"));
+    assert!(!fused(Target::Cpu, 128, "log.(ifelse.(ok, x, 1.0))"));
+}
+
+#[test]
 fn independent_sums_preserve_distinct_widths_and_operators() {
     let ir = emit(
         r#"

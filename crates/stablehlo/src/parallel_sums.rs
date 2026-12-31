@@ -1,20 +1,45 @@
-//! Independent, equal-length sums can share one variadic StableHLO reduction.
+//! Independent, equal-length reductions can share one variadic StableHLO reduction.
 //! Keep each result scalar so no stack, transpose or gather enters the graph.
 
 use super::*;
 
-pub(super) fn size(out: &Emitter<'_>, producer: &pointwise::Producer) -> Option<u64> {
+pub(super) struct Reduction<'a> {
+    width: u64,
+    input: &'a Value,
+    op: &'a str,
+}
+
+pub(super) fn candidate<'a>(
+    out: &Emitter<'_>,
+    producer: &'a pointwise::Producer,
+) -> Option<Reduction<'a>> {
     let Pointwise::Reduce(v, 0, op, _) = &producer.op else {
         return None;
     };
     let [Some(n)] = shape(&v.ty) else {
         return None;
     };
-    if *n < 32 || op != "stablehlo.add" || v.elem != ElemKind::Real {
+    // Let GPU codegen fuse mixed reductions itself. A variadic reduction
+    // there can require an extra pass over partial results.
+    let supported = matches!(
+        (out.target, v.elem, op.as_str()),
+        (_, ElemKind::Real, "stablehlo.add")
+            | (
+                crate::Target::Cpu,
+                ElemKind::Real,
+                "stablehlo.minimum" | "stablehlo.maximum"
+            )
+            | (
+                crate::Target::Cpu,
+                ElemKind::Bool,
+                "stablehlo.and" | "stablehlo.or"
+            )
+    );
+    if *n < 32 || !supported {
         return None;
     }
     // Large CPU reductions benefit from independent parallel loops. Combining
-    // the outer sums of nested reductions can also serialize the inner work.
+    // the outer stage of nested reductions can also serialize the inner work.
     if out.target == crate::Target::Cpu && *n > 2048 {
         return None;
     }
@@ -24,22 +49,26 @@ pub(super) fn size(out: &Emitter<'_>, producer: &pointwise::Producer) -> Option<
         // A GPU reduction should be free to fuse a strided or opaque
         // producer separately from a pointwise one.
         (crate::Target::Gpu, None) => None,
-        _ => Some(*n),
+        _ => Some(Reduction {
+            width: *n,
+            input: v,
+            op,
+        }),
     }
 }
 
-/// Each sum ends a stage. All its consumers must run in later stages, which
-/// makes sums of the same size within a stage independent of one another.
+/// Each candidate ends a stage. Its consumers run in later stages, so
+/// reductions within a stage are independent of one another.
 pub(super) fn combine(
     lines: &[&str],
     definitions: &HashMap<&str, usize>,
-    sizes: &[(usize, u64)],
+    reductions: &[(usize, Reduction<'_>)],
     emitter: &Emitter<'_>,
 ) -> Option<String> {
-    if sizes.len() < 2 {
+    if reductions.len() < 2 {
         return None;
     }
-    let mut sizes = sizes.iter().copied().peekable();
+    let mut reductions = reductions.iter().peekable();
     let mut levels = Vec::with_capacity(lines.len());
     let mut schedule = Vec::with_capacity(lines.len());
     for (i, &line) in lines.iter().enumerate() {
@@ -49,42 +78,50 @@ pub(super) fn combine(
             .map(|&producer| levels[producer])
             .max()
             .unwrap_or(0);
-        let width = sizes
-            .next_if(|&(index, _)| index == i)
-            .map_or(0, |(_, n)| n);
-        levels.push(level + usize::from(width > 0));
-        schedule.push((level, width, i));
+        let reduction = reductions.next_if(|(index, _)| *index == i).map(|(_, r)| r);
+        levels.push(level + usize::from(reduction.is_some()));
+        schedule.push((level, reduction.map_or(0, |r| r.width), i, reduction));
     }
-    schedule.sort_unstable();
+    schedule.sort_unstable_by_key(|&(level, width, i, _)| (level, width, i));
     let mut body = String::with_capacity(emitter.body.len());
     let mut combined = false;
     for group in schedule.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
         let width = group[0].1;
         // A short pair fits in the GPU's existing small-reduction fusion.
         // Tying them together can instead force another temporary.
-        let min_sums = if emitter.target == crate::Target::Gpu && width < 256 {
+        let min_lanes = if emitter.target == crate::Target::Gpu && width < 256 {
             3
         } else {
             2
         };
-        if width != 0 && group.len() >= min_sums {
-            emit_group(&mut body, group, lines, emitter.dtype)?;
-            combined = true;
-        } else {
-            for &(_, _, i) in group {
-                body.push_str(lines[i]);
-                body.push('\n');
+        // Bound the live accumulators in mixed reducers. Keep existing
+        // all-sum groups intact, even when they have more than four results.
+        let mixed = width != 0
+            && group.len() > 4
+            && group
+                .iter()
+                .any(|lane| lane.3.is_some_and(|r| r.op != "stablehlo.add"));
+        let limit = if mixed { 4 } else { group.len() };
+        for lanes in group.chunks(limit) {
+            if width != 0 && lanes.len() >= min_lanes {
+                emit_group(&mut body, lanes, lines, emitter.dtype)?;
+                combined = true;
+            } else {
+                for &(_, _, i, _) in lanes {
+                    body.push_str(lines[i]);
+                    body.push('\n');
+                }
             }
         }
     }
     combined.then_some(body)
 }
 
-/// Each component keeps its initial value, scalar addition and result name.
+/// Each component keeps its initial value, type, operator and result name.
 /// StableHLO takes all inputs first, then all initial values.
 fn emit_group(
     body: &mut String,
-    group: &[(usize, u64, usize)],
+    group: &[(usize, u64, usize, Option<&Reduction<'_>>)],
     lines: &[&str],
     dtype: Dtype,
 ) -> Option<()> {
@@ -94,21 +131,24 @@ fn emit_group(
     let mut dest = Vec::with_capacity(n);
     let mut inputs = Vec::with_capacity(n);
     let mut inits = Vec::with_capacity(n);
-    for &(_, _, i) in group {
+    let mut scalars = Vec::with_capacity(n);
+    let mut vectors = Vec::with_capacity(n);
+    for &(_, _, i, reduction) in group {
         let (name, rhs) = lines[i].split_once(" = ")?;
+        let v = reduction?.input;
+        scalars.push(MlirTy::Scalar.render(dtype, v.elem));
+        vectors.push(v.ty.render(dtype, v.elem));
         let mut uses = packing::ssa_uses(rhs);
         dest.push(name);
         inputs.push(uses.next()?.1);
         inits.push(uses.next()?.1);
     }
-    let scalar = MlirTy::Scalar.render(dtype, ElemKind::Real);
-    let vector = MlirTy::Ranked(vec![Some(group[0].1)]).render(dtype, ElemKind::Real);
-    let output_types = vec![scalar.as_str(); n].join(", ");
-    let vector_types = vec![vector.as_str(); n].join(", ");
+    let output_types = scalars.join(", ");
+    let vector_types = vectors.join(", ");
     let args = ["a", "b"]
         .into_iter()
         .flat_map(|x| (0..n).map(move |j| (x, j)))
-        .map(|(x, j)| format!("%{x}{j}: {scalar}"))
+        .map(|(x, j)| format!("%{x}{j}: {}", scalars[j]))
         .collect::<Vec<_>>()
         .join(", ");
     writeln!(
@@ -122,7 +162,8 @@ fn emit_group(
     let mut results = Vec::with_capacity(n);
     for j in 0..n {
         results.push(format!("%c{j}"));
-        writeln!(body, "    %c{j} = stablehlo.add %a{j}, %b{j} : {scalar}").unwrap();
+        let op = group[j].3?.op;
+        writeln!(body, "    %c{j} = {op} %a{j}, %b{j} : {}", scalars[j]).unwrap();
     }
     writeln!(
         body,
