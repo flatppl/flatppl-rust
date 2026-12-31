@@ -19,7 +19,7 @@ use flatppl_core::{
 };
 use flatppl_core::{ConstRef, MemberId};
 
-fn data_shape(ty: &Type) -> Option<Vec<usize>> {
+pub(super) fn data_shape(ty: &Type) -> Option<Vec<usize>> {
     let Type::Array { shape, elem } = ty else {
         return None;
     };
@@ -385,7 +385,7 @@ fn design_columns(
 }
 
 /// A literal zero intercept adds no column.
-fn is_zero(m: &Module, id: NodeId, reducer: &Reducer) -> bool {
+pub(super) fn is_zero(m: &Module, id: NodeId, reducer: &Reducer) -> bool {
     match m.node(resolve(m, id, &reducer.boundary)) {
         Node::Lit(Scalar::Real(x)) => *x == 0.0,
         Node::Lit(Scalar::Int(0)) => true,

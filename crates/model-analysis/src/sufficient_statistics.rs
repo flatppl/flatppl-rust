@@ -32,6 +32,7 @@ mod grouped_poisson;
 mod grouped_positive;
 mod grouped_predictors;
 mod histogram;
+mod logistic;
 mod metric;
 mod multivariate;
 mod packing;
@@ -925,6 +926,13 @@ impl Reducer {
         }
         if let Some(result) = repeated::reduce(self, m, id) {
             return Some(result);
+        }
+        if self.preparing
+            && let Some(score) = logistic::reduce(self, m, id)
+        {
+            self.rule = Some(("signed logistic design", None));
+            self.count += 1;
+            return Some(materialize(m, score));
         }
         if let Some(result) = circular::reduce(self, m, id) {
             self.rule = Some(("circular statistics", None));
