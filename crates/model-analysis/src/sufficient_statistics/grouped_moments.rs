@@ -14,6 +14,10 @@ struct Groups {
     origin: i64,
 }
 
+// The correction pass needs at least three reliable bits per f32
+// scatter. Beyond eight passes direct evaluation is preferable.
+const MAX_ROWS: u32 = 1 << 21;
+
 impl Groups {
     fn sum(&self, x: Expr) -> Expr {
         op(
@@ -57,16 +61,26 @@ impl Groups {
 
     /// Keep a residual mean relative to a representable centre. Computing
     /// the second moment from raw squared data loses small within-group spreads.
-    /// Only occupied groups enter the division, even with holes in the labels.
-    fn center(&self, m: &mut Module, data: Expr, counts: Expr) -> (Expr, Expr, Expr) {
-        let n = shared(m, self.rows(counts));
-        let average = |x| self.sum(map("divide", [x, n.clone()]));
+    /// Use a unit denominator for empty groups, including holes in the labels.
+    fn center(&self, m: &mut Module, data: Expr, counts: Expr, rows: u32) -> (Expr, Expr, Expr) {
+        // Divide after the scatter. Otherwise a backend can add each tiny
+        // correction straight to the old centre and lose the entire update.
+        let empty = map("iszero", [counts.clone()]);
+        let n = shared(m, map("ifelse", [empty, Expr::Integer(1), counts]));
+        let average = |x| map("divide", [self.sum(x), n.clone()]);
         let shift = |center| map("sub", [data.clone(), self.rows(center)]);
-        let first = shared(m, average(data.clone()));
-        let center = shared(m, op("add", [first.clone(), average(shift(first))]));
+        let mut center = shared(m, average(data.clone()));
+        // In the worst case every row hits one bin. A sequential f32 sum
+        // loses up to rows * 2^-24 of the scale at each refinement.
+        let bits = 24 - rows.ilog2();
+        for _ in 1..24u32.div_ceil(bits) {
+            let update = average(shift(center.clone()));
+            center = shared(m, op("add", [center, update]));
+        }
         let residual = shared(m, shift(center.clone()));
         let offset = shared(m, average(residual.clone()));
-        (center, offset, residual)
+        let centered = shared(m, map("sub", [residual, self.rows(offset.clone())]));
+        (center, offset, centered)
     }
 }
 
@@ -79,7 +93,8 @@ pub(super) fn squares(
 ) -> Option<Expr> {
     let (mu, indices, origin) = gather_parts(m, location, r)?;
     let groups = vector_size(m, mu, ScalarType::Real)?;
-    if groups == 0
+    if count > MAX_ROWS
+        || groups == 0
         || 3 * u64::from(groups) >= u64::from(count)
         || vector_size(m, indices, ScalarType::Integer)? != count
         || vector_size(m, observed, ScalarType::Real)? != count
@@ -99,10 +114,9 @@ pub(super) fn squares(
         origin,
     };
     let n = partition.counts(m, r, count);
-    let (center, offset, residual) = partition.center(m, Expr::Node(observed), n.clone());
+    let (center, offset, centered) = partition.center(m, Expr::Node(observed), n.clone(), count);
     let [index, size, base] = partition.key(m);
     let key = [observed, index, size, base];
-    let centered = shared(m, map("sub", [residual, partition.rows(offset.clone())]));
     let spread = r.summary_for(
         m,
         &key,
@@ -173,7 +187,7 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
         parameters.push((name, array));
     }
     let (indices, origin, groups) = partition?;
-    if groups == 0 || groups >= count || count > 1 << 24 {
+    if groups == 0 || groups >= count || count > MAX_ROWS {
         return None;
     }
     let mu = parameters
@@ -203,7 +217,7 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
     if lo <= 0.0
         || (lo as f32) < f32::MIN_POSITIVE
         || !(hi as f32).is_finite()
-        || !(2.0 * magnitude as f32).is_finite()
+        || 2.0 * magnitude * f64::from(count) > f64::from(f32::MAX) / 4.0
         || minimum_square < f32::MIN_POSITIVE * 128.0
         || maximum_square > f32::MAX / 128.0
         || !residual.is_finite()
@@ -254,7 +268,7 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
     } else {
         safe
     };
-    let (center, offset, residual) = partition.center(m, y.clone(), counts.clone());
+    let (center, offset, residual) = partition.center(m, y.clone(), counts.clone(), count);
     // The bound depends only on the observations, so different live scale
     // parameters may share the same summary. Scale before squaring.
     let scale = magnitude.max(f64::from(f32::MIN_POSITIVE));
@@ -300,39 +314,26 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
     };
     let safe_mu = shared(m, select(mu, 0.0));
     let safe_sigma = shared(m, select(sigma, 1.0));
-    let center = shared(m, column(1));
-    let offset = shared(m, column(2));
+    let delta = map("sub", [map("sub", [safe_mu, column(1)]), column(2)]);
     let normal = Factor {
         constructor: m.intern("Normal"),
         parameters: vec![],
         observed: f.observed,
     };
     let selected = [
-        (parameters[mu].0, materialize(m, Expr::Held(0))),
-        (parameters[sigma].0, materialize(m, Expr::Held(1))),
+        (parameters[mu].0, materialize(m, Expr::Local)),
+        (parameters[sigma].0, materialize(m, Expr::Held(0))),
     ];
     let anchor = Expr::Cells(
-        Box::new(r.anchor(m, &normal, &selected, Expr::Local)),
-        Box::new(center.clone()),
-        vec![safe_mu.clone(), safe_sigma.clone()],
-    );
-    let z = map(
-        "divide",
-        [map("sub", [center, safe_mu]), safe_sigma.clone()],
-    );
-    let delta = map("divide", [offset.clone(), safe_sigma.clone()]);
-    let cross = map(
-        "ifelse",
-        [map("iszero", [offset]), num(0.), map("mul", [z, delta])],
+        Box::new(r.anchor(m, &normal, &selected, num(0.0))),
+        Box::new(delta),
+        vec![safe_sigma.clone()],
     );
     let ratio = shared(m, map("divide", [num(scale), safe_sigma]));
     let spread = map("mul", [map("mul", [ratio.clone(), ratio]), column(3)]);
     let terms = map(
         "sub",
-        [
-            map("mul", [counts, map("sub", [anchor, cross])]),
-            map("mul", [num(0.5), spread]),
-        ],
+        [map("mul", [counts, anchor]), map("mul", [num(0.5), spread])],
     );
     let result = op("sum", [terms]);
     let extra = entry(moments, 0, 3);
