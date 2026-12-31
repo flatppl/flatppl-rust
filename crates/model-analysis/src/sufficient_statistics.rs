@@ -918,6 +918,11 @@ impl Reducer {
             self.count += 1;
             return Some(materialize(m, result));
         }
+        if let Some(result) = poisson::exposure(self, m, id) {
+            self.rule = Some(("Poisson exposure", None));
+            self.count += 1;
+            return Some(materialize(m, result));
+        }
         if let Some(result) = repeated::reduce(self, m, id) {
             return Some(result);
         }
