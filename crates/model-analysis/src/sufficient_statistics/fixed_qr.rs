@@ -1,16 +1,18 @@
-//! Move QR results across the declared preparation boundary.
+//! Move fixed reductions and QR results across the declared preparation boundary.
 
 use super::{
     PREFIX, ProofCache, bind_summary, binding, data_only_cached, operation, resolve, summary_set,
 };
 use flatppl_core::{
-    BuiltinId, CallHead, Dim, Idx, Module, Node, NodeId, Phase, RefNs, Symbol, Type, graph, query,
+    BuiltinId, Call, CallHead, Dim, Idx, Module, Node, NodeId, Phase, RefNs, Symbol, Type, graph,
+    query,
 };
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Default)]
 struct Dependencies {
     qr: bool,
+    reduction: bool,
     input: bool,
 }
 
@@ -24,36 +26,53 @@ struct Cut<'a> {
     serial: usize,
 }
 
+fn reduction(op: &str) -> bool {
+    matches!(
+        op,
+        "sum"
+            | "prod"
+            | "mean"
+            | "var"
+            | "std"
+            | "minimum"
+            | "maximum"
+            | "median"
+            | "quantile"
+            | "lall"
+            | "lany"
+            | "logsumexp"
+            | "l1norm"
+            | "l2norm"
+            | "linfnorm"
+            | "aggregate"
+    )
+}
+
 // A callable, conditional, empty broadcast or projection can leave a producer unused.
-fn evaluates_operands(m: &Module, id: NodeId) -> bool {
+fn evaluated_children(m: &Module, id: NodeId, call: &Call) -> usize {
     let Some((op, _)) = operation(m, id) else {
-        return false;
+        return 0;
     };
-    if graph::expect_call(m, id, BuiltinId::Broadcast).is_some()
+    let broadcast = call.head == CallHead::Builtin(BuiltinId::Broadcast);
+    if broadcast
         && !matches!(m.type_of(id), Some(Type::Array { shape, .. })
             if shape.iter().all(|d| matches!(d, Dim::Static(n) if *n > 0)))
     {
-        return false;
+        return 0;
     }
-    matches!(
-        op,
-        "add"
-            | "sub"
-            | "mul"
-            | "divide"
-            | "pow"
-            | "neg"
-            | "sum"
-            | "exp"
-            | "log"
-            | "abs"
-            | "sqrt"
-            | "transpose"
-            | "record"
-            | "tuple"
-            | "table"
-            | "vector"
-    )
+    let all = call.args.len() + call.named.len();
+    match op {
+        // Only the first operand is unconditional. A broadcast starts with its head.
+        "ifelse" | "land" | "lor" => 1 + usize::from(broadcast),
+        "add" | "sub" | "mul" | "divide" | "pow" | "neg" | "max" | "min" | "abs" | "abs2"
+        | "lt" | "le" | "gt" | "ge" | "equal" | "lnot" | "iszero" | "real" | "integer" | "exp"
+        | "expm1" | "log" | "log1p" | "log1mexp" | "logaddexp" | "sqrt" | "softplus"
+        | "invlogit" | "logit" | "tanh" | "sin" | "cos" | "transpose" | "record" | "tuple"
+        | "table" | "vector" => all,
+        // Aggregate binds its own axes. Only move a closed aggregate as a whole.
+        op if op != "aggregate" && reduction(op) => all,
+        _ => 0,
+    }
 }
 
 impl Cut<'_> {
@@ -115,9 +134,12 @@ impl Cut<'_> {
             }
             Node::Call(call) => {
                 result.qr = call.head == CallHead::Builtin(BuiltinId::Qr);
+                result.reduction =
+                    matches!(call.head, CallHead::Builtin(h) if reduction(m.resolve(h)));
                 m.for_each_child(id, |child| {
                     let child = self.dependencies(m, child);
                     result.qr |= child.qr;
+                    result.reduction |= child.reduction;
                     result.input |= child.input;
                 });
                 if matches!(
@@ -130,6 +152,7 @@ impl Cut<'_> {
                     )
                 ) {
                     result.qr = false;
+                    result.reduction = false;
                 }
             }
             _ => {}
@@ -140,7 +163,7 @@ impl Cut<'_> {
 
     fn rewrite(&mut self, m: &mut Module, id: NodeId) -> NodeId {
         let deps = self.dependencies(m, id);
-        if !deps.qr {
+        if !deps.qr && !deps.reduction {
             return id;
         }
         // Reading the same field twice can produce distinct get nodes.
@@ -152,6 +175,9 @@ impl Cut<'_> {
         }
         let exportable = !deps.input
             && matches!(m.node(id), Node::Call(_))
+            // A scalar statistic may feed an arbitrarily large broadcast.
+            // Keep the expansion in the score and pass just the statistic.
+            && (deps.qr || matches!(m.type_of(id), Some(Type::Scalar(_))))
             // Both Q and transpose(Q) can feed the response. Pass Q once.
             && graph::expect_call(m, id, BuiltinId::Transpose).is_none()
             && self.available(m, id)
@@ -179,10 +205,13 @@ impl Cut<'_> {
                 if call.inputs.is_none()
                     && !m.is_guarded_likelihood(id)
                     && !m.is_sample_result(id)
-                    && evaluates_operands(m, id) =>
+                    && let count @ 1.. = evaluated_children(m, id, call) =>
             {
                 let children = m.node(id).children();
-                let updated: Vec<_> = children.iter().map(|&n| self.rewrite(m, n)).collect();
+                let mut updated = children.clone();
+                for child in updated.iter_mut().take(count) {
+                    *child = self.rewrite(m, *child);
+                }
                 if updated == children {
                     id
                 } else {
@@ -202,9 +231,10 @@ pub(super) fn prepare(
     data: &HashSet<Symbol>,
     proofs: &mut ProofCache,
 ) -> HashSet<Symbol> {
-    if !(0..m.node_count())
-        .any(|i| graph::expect_call(m, NodeId::from_usize(i), BuiltinId::Qr).is_some())
-    {
+    if !(0..m.node_count()).any(|i| {
+        matches!(m.node(NodeId::from_usize(i)), Node::Call(call)
+            if matches!(call.head, CallHead::Builtin(h) if h == BuiltinId::Qr || reduction(m.resolve(h))))
+    }) {
         return HashSet::new();
     }
     let output = binding(m, "outputs").expect("preparation requires an output");

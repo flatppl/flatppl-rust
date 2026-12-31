@@ -101,6 +101,32 @@ fn weighted_residuals_compile_without_live_rows() -> Result<(), Box<dyn std::err
 }
 
 #[test]
+fn fixed_reductions_and_support_share_the_declared_data_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let options = EmitOptions::default();
+    let query = context.parse(
+        "x=external(cartpow(reals,128))\nj=external(cartpow(integers,64))\n\
+         a=elementof(reals)\nz=logsumexp(x[j])\n\
+         inputs=(x,j,a)\noutputs=(a+z,a*z,ifelse(lall(x .> 0.0),a,-inf))",
+        None,
+        None,
+    )?;
+    let parts = context.prepare_likelihood(&query, &["x".into(), "j".into()])?;
+    let setup = parts.preparation.compile(&options)?;
+    let score = parts.score.compile(&options)?;
+    check_summary_schemas(&setup, &score, &parts.summaries)?;
+    assert_eq!(parts.summaries.len(), 2);
+    assert_eq!(setup.inputs.len(), 2);
+    assert_eq!(setup.runtime_status.unwrap().codes, [1]);
+    assert!(score.runtime_status.is_none());
+    assert_eq!(score.inputs.len(), 3);
+    assert_eq!(score.inputs[0].name, "a");
+    assert!(!score.stablehlo.contains("tensor<128x"));
+    Ok(())
+}
+
+#[test]
 fn prepared_data_aliases_share_summaries_and_keep_requested_raw_values() {
     for output in ["lp", "(lp,y)"] {
         let mut context = Context::default();

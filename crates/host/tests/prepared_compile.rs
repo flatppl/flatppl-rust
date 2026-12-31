@@ -75,6 +75,27 @@ fn authored_qr_prepares_only_the_projections_used_by_the_score()
 }
 
 #[test]
+fn only_unconditional_fixed_reductions_cross_the_score_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let options = EmitOptions::default();
+    for (signature, fixed) in [
+        ("inputs=a\noutputs=a+maximum(x)", true),
+        ("inputs=(a,x)\noutputs=a+maximum(x)", false),
+        ("inputs=a\noutputs=ifelse(a>0.0,sum(log.(x)),a)", false),
+        ("inputs=a\noutputs=(a,sum(log.(x)))[1]", false),
+    ] {
+        let query = Context::default().parse(
+            &format!("x=[-1.0,2.0,3.0]\na=elementof(reals)\n{signature}"),
+            None,
+            None,
+        )?;
+        let score = query.compile_prepared(&options)?;
+        assert_eq!(score.preparation.is_some(), fixed, "{signature}");
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_qr_respects_promoted_inputs_and_conditional_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     let options = EmitOptions::default();
