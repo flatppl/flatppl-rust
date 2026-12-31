@@ -652,13 +652,6 @@ fn per_cell_inner(
     if inputs.len() != operands.len() {
         return None;
     }
-    let body = call(m, *body, "builtin_logdensityof")?;
-    let [kernel, record, point] = *body.args else {
-        return None;
-    };
-    let Node::Const(constructor) = m.node(kernel) else {
-        return None;
-    };
     let operand = |id| {
         let Node::Ref(r) = m.node(id) else {
             return None;
@@ -668,19 +661,51 @@ fn per_cell_inner(
             .position(|(_, input)| input == r)
             .map(|at| operands[at])
     };
+    let parameter = |id| {
+        operand(id).or_else(|| {
+            (scalar_captures
+                && matches!(m.type_of(id), Some(Type::Scalar(_)))
+                && data_only(m, id, boundary, boundary))
+            .then_some(id)
+        })
+    };
+    // Broadcasting both the constructor and its density can leave a
+    // one-cell inner sum. Only scalar outer cells can erase that axis.
+    if scalar_captures && let Some(sum) = call(m, *body, "sum") {
+        let nested = call(m, resolve(m, *sum.args.first()?, boundary), "broadcast")?;
+        // Even an unused argument can supply the iteration axis.
+        for &arg in nested.args.get(1..)? {
+            match m.type_of(parameter(arg)?)? {
+                Type::Scalar(_) => {}
+                Type::Array { elem, .. } if matches!(**elem, Type::Scalar(_)) => {}
+                _ => return None,
+            }
+        }
+        let inner = per_cell(m, *body, boundary)?;
+        let observed = operand(inner.observed)?;
+        let parameters = inner
+            .parameters
+            .into_iter()
+            .map(|(name, id)| Some((name, parameter(id)?)))
+            .collect::<Option<_>>()?;
+        return Some(Factor {
+            constructor: inner.constructor,
+            parameters,
+            observed,
+        });
+    }
+    let body = call(m, *body, "builtin_logdensityof")?;
+    let [kernel, record, point] = *body.args else {
+        return None;
+    };
+    let Node::Const(constructor) = m.node(kernel) else {
+        return None;
+    };
     let record = call(m, record, "record")?;
     let parameters = record
         .named
         .iter()
-        .map(|a| {
-            let value = operand(a.value).or_else(|| {
-                (scalar_captures
-                    && matches!(m.type_of(a.value), Some(Type::Scalar(_)))
-                    && data_only(m, a.value, boundary, boundary))
-                .then_some(a.value)
-            })?;
-            Some((a.name, value))
-        })
+        .map(|a| Some((a.name, parameter(a.value)?)))
         .collect::<Option<Vec<_>>>()?;
     Some(Factor {
         constructor: *constructor,

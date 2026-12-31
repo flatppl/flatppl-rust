@@ -6,9 +6,13 @@ fn broadcast_scores_with_a_fixed_parameter_prepare_like_iid()
     let mut context = Context::default();
     for law in [
         "Normal(a,1.0)",
+        "Normal.(a,1.0)",
         "Gamma(2.0,a)",
+        "Gamma.(2.0,a)",
         "Beta(a,1.0)",
+        "Beta.(a,1.0)",
         "LogNormal(a,1.0)",
+        "LogNormal.(a,1.0)",
     ] {
         let query = context.parse(&format!(
             "a=elementof(posreals)\ny=external(cartpow(interval(0.01,0.99),16))\ninputs=(a,y)\noutputs=sum(logdensityof.({law},y))"
