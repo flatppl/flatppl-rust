@@ -46,6 +46,13 @@ pub(super) fn candidate<'a>(
     let input = out.pointwise.get(&v.ssa).map(|p| &p.op);
     match (out.target, input) {
         (_, Some(Pointwise::Reduce(..) | Pointwise::Dot(..))) => None,
+        // On CPU a mixed reduction over a gather can turn a tree sum
+        // into a serial f32 accumulation, losing several bits.
+        (crate::Target::Cpu, Some(Pointwise::DynamicGather(..)))
+            if matches!(out.dtype, Dtype::F32) =>
+        {
+            None
+        }
         // A GPU reduction should be free to fuse a strided or opaque
         // producer separately from a pointwise one.
         (crate::Target::Gpu, None) => None,

@@ -220,6 +220,16 @@ outputs = (a, c, b)
 }
 
 #[test]
+fn float32_gather_sum_stays_separate_from_the_index_check() {
+    let ir = emit(
+        "t = [0.125, 0.25, 0.5, 1.0]\ni = external(cartpow(integers, 1024))\n\
+        inputs = i\noutputs = sum(get0(t, i))",
+    );
+    assert!(ir.contains("\"stablehlo.gather\""), "{ir}");
+    assert_eq!(ir.matches("stablehlo.reduce(").count(), 2, "{ir}");
+}
+
+#[test]
 fn mixed_reductions_keep_their_operators_and_support_predicate() {
     let ir = emit(
         "x = elementof(cartpow(reals, 128))\nv = x .* x\ninputs = x\n\
