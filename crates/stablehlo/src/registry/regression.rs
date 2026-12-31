@@ -372,7 +372,7 @@ fn score(e: &mut Emitter, p: &Params, y: &Value, family: Family) -> Result<Value
             let large_rate = e.exp(&large_eta);
             let log_y = e.log(&large_y);
             let log_ratio = e.sub(&log_y, &large_eta);
-            let stable = poisson_large_logpdf(e, &large_y, &large_rate, &log_y, &log_ratio);
+            let stable = poisson_large_logpdf(e, &large_y, &large_rate, &log_y, &log_ratio, false);
             let rows = e.select(&large, &stable, &rows);
             Ok(finish(e, &supported, &rows))
         }

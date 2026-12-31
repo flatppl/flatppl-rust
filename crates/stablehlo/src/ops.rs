@@ -1726,7 +1726,7 @@ pub(crate) fn lower_bare_arith<'m>(
     }
     if head == "sub"
         && e.sufficient_statistics
-        && let Some(score) = crate::registry::relative_binomial(e, a, b)?
+        && let Some(score) = crate::registry::relative_score(e, a, b)?
     {
         return Ok(score);
     }

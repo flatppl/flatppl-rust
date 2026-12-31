@@ -785,3 +785,83 @@ fn binomial_score_difference_preserves_pooled_fixed_counts() {
     let ir = emit(&promoted, Dtype::F64);
     assert!(ir.contains("tensor<3xf64>") && !ir.contains("chlo.lgamma"));
 }
+
+#[test]
+fn shared_log_factors_preserve_small_weights_and_impossible_events() {
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let src = "prior=Normal(0.0,1.0)\nx=1.0e10\n\
+            outputs=logdensityof(logweighted(0.25,prior),x)-logdensityof(prior,x)";
+        assert_eq!(returned_constant(&emit(src, dtype), dtype), 0.25);
+        let impossible = src
+            .replace("Normal(0.0,1.0)", "Exponential(1.0)")
+            .replace("1.0e10", "-1.0");
+        let ir = emit(&impossible, dtype);
+        assert!(
+            ir.contains(match dtype {
+                Dtype::F32 => "0x7FC00000",
+                Dtype::F64 => "0x7FF8000000000000",
+            }),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn relative_poisson_uses_the_same_counts_without_the_log_factorial() {
+    let source = "k=elementof(integers)\na=elementof(posreals)\nb=elementof(reals)\n\
+        inputs=(k,a,b)\noutputs=logdensityof(Poisson(a),k) - logdensityof(Poisson(exp(b)),k)";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let factorial = |s: &str| emit(s, dtype).contains("chlo.lgamma");
+        assert!(!factorial(source));
+        assert!(factorial(&source.replace("(a),k", "(a),k+1")));
+        assert!(factorial(&source.replace(" - ", " + ")));
+        let continued = format!(
+            "hep=standard_module(\"particle-physics\",\"0.1\")\n{}",
+            source
+                .replace("Poisson", "hep.ContinuedPoisson")
+                .replace("integers", "reals")
+        );
+        assert!(!factorial(&continued));
+    }
+}
+
+#[test]
+fn relative_normal_needs_a_common_scale() {
+    let source = "x=elementof(reals)\na=elementof(reals)\ns=elementof(posreals)\n\
+        inputs=(x,a,s)\noutputs=logdensityof(Normal(a,s),x)-logdensityof(Normal(0.0,s),x)";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        assert!(!emit(source, dtype).contains("stablehlo.log "));
+        assert!(emit(&source.replace("0.0,s", "0.0,1.0"), dtype).contains("stablehlo.log "));
+    }
+}
+
+#[test]
+fn bayes_update_relative_to_the_prior_keeps_the_likelihood() {
+    let source = "t=elementof(reals)\nprior=joint(t=Normal(0,1))\n\
+        L=likelihoodof(functionof(Normal(t,1),t=t),2.0)\npost=bayesupdate(L,prior)\n\
+        x=record(t=t)\ninputs=t\noutputs=logdensityof(post,x)-logdensityof(prior,x)";
+    let ir = emit(source, Dtype::F64);
+    // Two residuals and a finiteness guard, no final subtraction of the prior.
+    assert_eq!(ir.matches("stablehlo.subtract").count(), 2, "{ir}");
+    assert!(ir.contains("stablehlo.compare LT"), "{ir}");
+}
+
+#[test]
+fn close_poisson_rates_keep_the_quadratic_term_at_the_mode() {
+    let source = "k=elementof(integers)\ninputs=k\n\
+        outputs=logdensityof(Poisson(52.001),k)-logdensityof(Poisson(52.0),k)";
+    let ir = emit(source, Dtype::F32);
+    let change = (f64::from(52.001_f32) - 52.0) / 52.0;
+    let expected = 52.0 * (change.ln_1p() - change);
+    assert!(
+        ir.lines().any(|line| {
+            let Some((_, literal)) = line.split_once("stablehlo.constant dense<") else {
+                return false;
+            };
+            line.ends_with("tensor<f32>")
+                && (constant_value(literal.split('>').next().unwrap(), Dtype::F32) - expected).abs()
+                    <= 3.0e-15
+        }),
+        "{ir}"
+    );
+}

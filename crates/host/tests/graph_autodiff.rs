@@ -375,3 +375,27 @@ fn binomial_score_difference_keeps_parameter_checks_with_its_gradient() {
         );
     }
 }
+
+#[test]
+fn poisson_score_difference_omits_only_the_relative_log_factorial() {
+    let source = "k=elementof(cartpow(integers,16))\na=elementof(posreals)\n\
+        b=elementof(posreals)\ninputs=(k,a,b)\n\
+        lhs=logdensityof(iid(Poisson(a),16),k)\nrhs=logdensityof(iid(Poisson(b),16),k)\n\
+        outputs=lhs-rhs";
+    let query = Context::default().parse(source, None, None).unwrap();
+    let steps = [(DerivativeMode::Gradient, vec!["a".into(), "b".into()])];
+    let grad = query
+        .compile_source(&EmitOptions::default(), None, true, &steps)
+        .unwrap();
+    assert_eq!(grad.runtime_status.unwrap().codes, [9]);
+    assert!(!grad.stablehlo.contains("chlo.lgamma"));
+    let absolute = Context::default()
+        .parse(
+            &source.replace("outputs=lhs-rhs", "outputs=(lhs-rhs,lhs)"),
+            None,
+            None,
+        )
+        .unwrap();
+    let both = absolute.compile(&EmitOptions::default()).unwrap();
+    assert!(both.stablehlo.contains("chlo.lgamma"));
+}
