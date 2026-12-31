@@ -382,6 +382,18 @@ fn fixed_log_sum_retains_the_product_residual_across_blocks() {
 }
 
 #[test]
+fn log_sum_does_not_depend_on_the_order_of_the_outputs() {
+    // The rounded f32 logs cancel exactly. The log of the product is positive.
+    for outputs in ["(sum(v),v)", "(v,sum(v))", "(sum(v),v,sum(v))"] {
+        let ir = emit(
+            &format!("v=log.([0.1,10.0])\noutputs={outputs}"),
+            Dtype::F32,
+        );
+        assert!(!ir.contains("stablehlo.reduce"), "{ir}");
+    }
+}
+
+#[test]
 fn fixed_log_sum_balances_large_exponents_in_a_stored_matrix() {
     let x = 2_f64.powi(900);
     let source = format!(

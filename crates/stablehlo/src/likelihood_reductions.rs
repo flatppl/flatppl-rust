@@ -302,21 +302,20 @@ impl Emitter<'_> {
         sum: NodeId,
         arg: NodeId,
     ) -> Result<Option<Value>, EmitError> {
-        let Some(call) = self.density_call(arg, "broadcast") else {
-            return Ok(None);
-        };
-        if !call.named.is_empty() {
-            return Ok(None);
-        }
-        if let [head, input] = call.args.as_ref()
+        // A previous output may have emitted the individual logs. Their
+        // cache entry does not change the definition of the reduction.
+        if let Some(Node::Call(call)) = self.definition(arg)
+            && call.head == CallHead::Builtin(BuiltinId::Broadcast)
+            && call.named.is_empty()
+            && let [head, input] = call.args.as_ref()
             && self.m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Log))
         {
             // Avoid formatting a whole literal tensor that only feeds this sum.
-            if let Some(Node::Call(xs)) = self.unbound_node(*input)
+            if let Some(Node::Call(xs)) = self.definition(*input)
                 && xs.head == CallHead::Builtin(BuiltinId::Vector)
                 && xs.named.is_empty()
                 && let Some(total) = sum_logs(&xs.args, |&id| {
-                    let Node::Lit(Scalar::Real(x)) = self.unbound_node(id)? else {
+                    let Node::Lit(Scalar::Real(x)) = self.definition(id)? else {
                         return None;
                     };
                     Some(match self.dtype {
@@ -337,6 +336,12 @@ impl Emitter<'_> {
             {
                 return Ok(self.summary_scalar(total));
             }
+            return Ok(None);
+        }
+        let Some(call) = self.density_call(arg, "broadcast") else {
+            return Ok(None);
+        };
+        if !call.named.is_empty() {
             return Ok(None);
         }
         // The parameters of the kernel and the observations, from either spelling of the
