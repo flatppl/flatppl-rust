@@ -17,6 +17,7 @@ pub(super) enum Atom {
 enum Plan {
     Scalar(NodeId),
     Column(usize),
+    MatVec(std::ops::Range<usize>, NodeId),
     Apply(&'static str, Vec<usize>),
     Gather(&'static str, NodeId, usize),
 }
@@ -25,6 +26,27 @@ struct Column {
     values: Vec<NodeId>,
     keys: Vec<Atom>,
     real: bool,
+}
+
+impl Column {
+    fn new(m: &Module, r: &Reducer, values: Vec<NodeId>, real: bool) -> Option<Self> {
+        let keys = values
+            .iter()
+            .map(|&v| atom(m, r, v, 0))
+            .collect::<Option<_>>()?;
+        Some(Self { values, keys, real })
+    }
+
+    fn select(&self, rows: &[usize]) -> Expr {
+        op(
+            "vector",
+            rows.iter().map(|&i| match self.keys[i] {
+                Atom::Integer(value) if self.real => Expr::Number(value as f64),
+                Atom::Boolean(value) if self.real => Expr::Number(f64::from(value)),
+                _ => Expr::Node(self.values[i]),
+            }),
+        )
+    }
 }
 
 pub(super) fn atom(m: &Module, r: &Reducer, id: NodeId, depth: usize) -> Option<Atom> {
@@ -53,7 +75,7 @@ struct Predictor {
     plans: Vec<Plan>,
     columns: Vec<Column>,
     visited: HashMap<NodeId, usize>,
-    projected_field: bool,
+    prefer_regression: bool,
     has_gather_or_nonlinearity: bool,
 }
 
@@ -66,17 +88,85 @@ fn pointwise(name: &str) -> Option<&'static str> {
         "neg" => "neg",
         "exp" => "exp",
         "invlogit" => "invlogit",
+        "softplus" => "softplus",
         "tanh" => "tanh",
         "log" => "log",
         "log1p" => "log1p",
         "sqrt" => "sqrt",
         "abs" => "abs",
+        "abs2" => "abs2",
         "pow" => "pow",
         _ => return None,
     })
 }
 
 impl Predictor {
+    // Include every design column in the same key as the other predictors.
+    // Keep literal nodes intact: a rounded finiteness proof cannot establish
+    // row equality when the score may subsequently be compiled in f64.
+    fn matrix_product(
+        &mut self,
+        m: &Module,
+        r: &Reducer,
+        args: &[NodeId],
+        count: u32,
+    ) -> Option<Plan> {
+        let &[x, beta] = args else { return None };
+        let Type::Array { shape, elem } = m.type_of(x)? else {
+            return None;
+        };
+        let &[Dim::Static(n), Dim::Static(p)] = shape.as_ref() else {
+            return None;
+        };
+        if n != count
+            || super::multivariate::real_shape(m.type_of(beta)?)? != [p as usize]
+            || !matches!(**elem, Type::Scalar(ScalarType::Integer | ScalarType::Real))
+        {
+            return None;
+        }
+        let x = resolve_record_field(m, x, &r.boundary);
+        let read = |id| Some(&*call(m, resolve_record_field(m, id, &r.boundary), "vector")?.args);
+        let columns = match super::operation(m, x)? {
+            ("rowstack", &[rows]) => {
+                let rows = read(rows)?
+                    .iter()
+                    .map(|&v| read(v))
+                    .collect::<Option<Vec<_>>>()?;
+                if rows.iter().any(|row| row.len() != p as usize) {
+                    return None;
+                }
+                (0..p as usize)
+                    .map(|j| rows.iter().map(|row| row[j]).collect())
+                    .collect()
+            }
+            ("colstack", &[cols]) => read(cols)?
+                .iter()
+                .map(|&col| Some(read(col)?.to_vec()))
+                .collect::<Option<Vec<_>>>()?,
+            ("array", _) => {
+                let rows = super::events::matrix_rows(m, r, x)?;
+                let mut columns = vec![Vec::new(); p as usize];
+                for row in rows {
+                    for (col, cell) in columns.iter_mut().zip(row) {
+                        col.push(cell);
+                    }
+                }
+                columns
+            }
+            _ => return None,
+        };
+        if columns.len() != p as usize || columns.iter().any(|c| c.len() != count as usize) {
+            return None;
+        }
+        let start = self.columns.len();
+        let real = **elem == Type::Scalar(ScalarType::Real);
+        for col in columns {
+            self.columns.push(Column::new(m, r, col, real)?);
+        }
+        self.prefer_regression = true;
+        Some(Plan::MatVec(start..self.columns.len(), beta))
+    }
+
     fn partition(&self, count: usize, max_groups: usize) -> Option<(Vec<usize>, Vec<i64>)> {
         let mut indices = Vec::with_capacity(count);
         let rows = self.group(count, max_groups, |at| indices.push(at as i64 + 1))?;
@@ -127,7 +217,7 @@ impl Predictor {
     ) -> Option<usize> {
         let root = resolve(m, id, &r.boundary);
         let id = resolve_record_field(m, root, &r.boundary);
-        self.projected_field |= root != id;
+        self.prefer_regression |= root != id;
         if let Some(&plan) = self.visited.get(&id) {
             return Some(plan);
         }
@@ -146,18 +236,12 @@ impl Predictor {
             if shape.as_ref() != [Dim::Static(count)] || c.args.len() != count as usize {
                 return None;
             }
-            let keys = c
-                .args
-                .iter()
-                .map(|&value| atom(m, r, value, 0))
-                .collect::<Option<Vec<_>>>()?;
             let column = self.columns.len();
-            self.columns.push(Column {
-                values: c.args.to_vec(),
-                keys,
-                real: **elem == Type::Scalar(ScalarType::Real),
-            });
+            let real = **elem == Type::Scalar(ScalarType::Real);
+            self.columns.push(Column::new(m, r, c.args.to_vec(), real)?);
             Plan::Column(column)
+        } else if let Some(c) = call(m, id, "mul") {
+            self.matrix_product(m, r, &c.args, count)?
         } else if let Some((array, indices, origin)) = super::grouped::gather_parts(m, id, r) {
             let Type::Array { shape, elem } = m.type_of(array)? else {
                 return None;
@@ -179,15 +263,17 @@ impl Predictor {
             self.has_gather_or_nonlinearity = true;
             Plan::Gather(if origin == 0 { "get0" } else { "get" }, array, selector)
         } else {
-            let c = call(m, id, "broadcast")?;
+            let Node::Call(c) = m.node(id) else {
+                return None;
+            };
             if !c.named.is_empty() || c.inputs.is_some() {
                 return None;
             }
-            let (head, args) = c.args.split_first()?;
-            let Node::Const(head) = m.node(*head) else {
+            let (head, args) = super::operation(m, id)?;
+            if !matches!(head, "add" | "sub" | "neg") && call(m, id, "broadcast").is_none() {
                 return None;
-            };
-            let operation = pointwise(m.resolve(*head))?;
+            }
+            let operation = pointwise(head)?;
             let scalar_product =
                 operation == "mul" && args.iter().any(|&v| r.scalar(m, v).is_some());
             if !matches!(operation, "add" | "sub" | "neg") && !scalar_product && !r.data_only(m, id)
@@ -218,13 +304,11 @@ impl Predictor {
         }
         let value = match &self.plans[at] {
             Plan::Scalar(id) => *id,
-            Plan::Column(column) => {
-                let column = &self.columns[*column];
-                let values = rows.iter().map(|&i| match column.keys[i] {
-                    Atom::Integer(value) if column.real => Expr::Number(value as f64),
-                    _ => Expr::Node(column.values[i]),
-                });
-                materialize(m, op("vector", values))
+            Plan::Column(column) => materialize(m, self.columns[*column].select(rows)),
+            Plan::MatVec(columns, beta) => {
+                let compact = self.columns[columns.clone()].iter().map(|c| c.select(rows));
+                let design = op("colstack", [op("vector", compact)]);
+                materialize(m, op("mul", [design, Expr::Node(*beta)]))
             }
             Plan::Apply(name, args) => {
                 let args = args
@@ -331,7 +415,11 @@ fn reduce_sum(r: &Reducer, m: &mut Module, values: NodeId) -> Option<NodeId> {
     let (head, args) = super::operation(m, values)?;
     let square = matches!((head, args), ("pow", [_, exponent])
         if matches!(m.node(*exponent), Node::Lit(Scalar::Int(2) | Scalar::Real(2.0))));
-    if !matches!(head, "exp" | "invlogit" | "abs" | "sqrt") && !square {
+    if !matches!(
+        head,
+        "exp" | "invlogit" | "softplus" | "abs" | "abs2" | "sqrt"
+    ) && !square
+    {
         return None;
     }
     let mut predictor = Predictor::default();
@@ -520,7 +608,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
     // Ordinary lowering precedes fixed-data preparation. Leave new scalar
     // coefficient designs intact until preparation can try regression first.
     if m.resolve(f.constructor) == "Normal"
-        && (predictor.projected_field || rows.len() > 64)
+        && (predictor.prefer_regression || rows.len() > 64)
         && !predictor.has_gather_or_nonlinearity
     {
         if !r.preparing {

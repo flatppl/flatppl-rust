@@ -167,6 +167,56 @@ fn repeated_pointwise_scores_count_whole_rows() {
 }
 
 #[test]
+fn repeated_matrix_rows_keep_the_whole_predictor_together() {
+    let rows = ["[1.0,2.0]", "[1.0,3.0]", "[1.0,2.0]"].repeat(4);
+    let flat = rows.join(",").replace(['[', ']'], "");
+    let first = ["1.0"; 12].join(",");
+    let second = ["2.0", "3.0", "2.0"].repeat(4).join(",");
+    let offset = ["1.0", "1.0", "2.0"].repeat(4).join(",");
+    for matrix in [
+        format!("rowstack([{}])", rows.join(",")),
+        format!("colstack([[{first}],[{second}]])"),
+        format!("array([{flat}],[12,2],[1,2])"),
+        format!("array([{first},{second}],[12,2],[2,1])"),
+    ] {
+        let source =
+            format!("X={matrix}\nb=elementof(cartpow(reals,2))\na=[{offset}]\ninputs=b\noutputs=");
+        for (expr, counts) in [
+            ("sum(exp.(X*b))", "[8.0, 4.0]"),
+            ("sum(invlogit.(X*b .+ a))", "[4.0, 4.0, 4.0]"),
+            ("sum(softplus.(X*b + a))", "[4.0, 4.0, 4.0]"),
+        ] {
+            let query = format!("{source}{expr}");
+            let mut m = lower(&query, false);
+            assert_eq!(
+                flatppl_determinizer::sufficient_statistics(&mut m),
+                1,
+                "{query}"
+            );
+            let text = flatppl_syntax::print(&m);
+            assert!(text.contains(counts), "{text}");
+            assert_eq!(flatppl_determinizer::sufficient_statistics(&mut m), 0);
+            let mut live = lower(&query.replace("inputs=b", "inputs=(b,X)"), false);
+            assert_eq!(flatppl_determinizer::sufficient_statistics(&mut live), 0);
+        }
+    }
+    // Distinct double-precision rows can round to the same f32 values.
+    let rows = ["[1.0,2.0]", "[1.0,2.00000001]"].repeat(4).join(",");
+    let query = format!(
+        "data=record(X=rowstack([{rows}]))\nb=elementof(cartpow(reals,2))\ninputs=b\noutputs=sum(exp.(data.X*b))"
+    );
+    let text = flatppl_syntax::print(&lower(&query, true));
+    assert!(text.contains("[4.0, 4.0]"), "{text}");
+    for ordinary in [
+        query.replace("inputs=b", "inputs=(b,data)"),
+        query.replace("2.00000001", "1e38"),
+    ] {
+        let mut m = lower(&ordinary, false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut m), 0);
+    }
+}
+
+#[test]
 fn repeated_scores_respect_other_readers_and_live_columns() {
     let source = "x=[0.0,1.0,1.0,0.0,1.0,0.0,1.0,1.0]\n\
                   a=elementof(reals)\nv=exp.(a .* x)\ns=sum(v)";
