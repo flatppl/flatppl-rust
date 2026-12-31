@@ -1190,3 +1190,105 @@ fn a_split_count_keeps_the_final_observation_in_order() {
         "{reduced}"
     );
 }
+
+#[test]
+fn explicit_squares_prepare_fixed_rows_and_keep_live_coefficients() {
+    let source = "beta=elementof(cartpow(reals,2))
+        a=elementof(reals)
+        X=external(cartpow(interval(-100,100),[64,2]))
+        y=external(cartpow(interval(-100,100),64))
+        inputs=(a,beta,X,y)";
+    for residual in [
+        "sum((y - X*beta) .^ 2)",
+        "sum((y .- exp(a) .- X*beta) .^ 2.0)",
+        "sum(abs2.((a .+ X*beta) - y))",
+    ] {
+        let query = lower(&format!("{source}\noutputs={residual}"), true);
+        assert_eq!(summary_count(&query), 0);
+        let prepared = prepare_likelihood(&query, &["X".into(), "y".into()]).unwrap();
+        assert_eq!(&inputs(&prepared.score)[..2], ["a", "beta"]);
+        assert!(inputs(&prepared.score).iter().all(|s| s != "X" && s != "y"));
+        assert!(flatppl_determinizer::is_flatpdl(&prepared.preparation).is_ok());
+        assert!(flatppl_determinizer::is_flatpdl(&prepared.score).is_ok());
+        assert!(prepare_likelihood(&query, &["y".into()]).is_err());
+    }
+}
+
+#[test]
+fn explicit_squares_center_scalar_locations() {
+    let query = lower(
+        "a=elementof(reals)
+        y=external(cartpow(interval(-1e13,1e13),64))
+        inputs=(a,y)
+        r=y .- a
+        outputs=sum(r .* r)",
+        true,
+    );
+    let prepared = prepare_likelihood(&query, &["y".into()]).unwrap();
+    assert_eq!(inputs(&prepared.score)[0], "a");
+    assert!(inputs(&prepared.score).iter().all(|s| s != "y"));
+    assert!(!flatppl_syntax::print(&prepared.preparation).contains("qr("));
+}
+
+#[test]
+fn explicit_squares_respect_promoted_data_and_other_readers() {
+    let source = "b=elementof(reals)
+        x=[0.0,1.0,2.0,3.0,4.0,5.0]
+        y=[1.0,0.0,3.0,4.0,1.0,2.0]
+        inputs=b
+        outputs=(sum((y - x*b) .^ 2),y)";
+    let mut fixed = lower(source, true);
+    assert!(summary_count(&fixed) > 0);
+    assert_eq!(flatppl_determinizer::sufficient_statistics(&mut fixed), 0);
+    let promoted = source.replace("inputs=b", "inputs=(b,y)");
+    assert_eq!(summary_count(&lower(&promoted, true)), 0);
+    let bounded = promoted.replace(
+        "[1.0,0.0,3.0,4.0,1.0,2.0]",
+        "external(cartpow(interval(-1,5),6))",
+    );
+    let prepared = prepare_likelihood(&lower(&bounded, true), &["y".into()]).unwrap();
+    assert_eq!(&inputs(&prepared.score)[..2], ["b", "y"]);
+}
+
+#[test]
+fn explicit_squares_keep_integer_arithmetic_and_unprofitable_designs() {
+    // Folding the two fixed offsets together first would erase the final one.
+    let shifted = "b=elementof(reals)\nx=ones(64)\ny=fill(1.0e20,64)\ninputs=b\n\
+                   outputs=sum(((y .- x .* b) .+ x) .^ 2)";
+    assert_eq!(summary_count(&lower(shifted, true)), 0);
+    let source = "beta=elementof(integers)
+        x=external(cartpow(integers,64))
+        y=external(cartpow(interval(-1,1),64))
+        inputs=(beta,x,y)
+        outputs=sum((y .- beta .* x) .^ 2)";
+    assert!(prepare_likelihood(&lower(source, true), &["x".into(), "y".into()]).is_err());
+    for (n, p) in [(5, 4), (512, 128)] {
+        let source = format!(
+            "beta=elementof(cartpow(reals,{p}))
+            X=external(cartpow(interval(-1,1),[{n},{p}]))
+            y=external(cartpow(interval(-1,1),{n}))
+            inputs=(beta,X,y)
+            outputs=sum((y - X*beta) .^ 2)"
+        );
+        assert!(prepare_likelihood(&lower(&source, true), &["X".into(), "y".into()]).is_err());
+    }
+}
+
+#[test]
+fn explicit_squares_only_fold_proven_positive_fixed_weights() {
+    let source = "a=elementof(reals)
+        b=elementof(reals)
+        w=external(cartpow(interval(0.1,10),64))
+        x=external(cartpow(interval(-1,1),64))
+        y=external(cartpow(interval(-1,1),64))
+        inputs=(a,b,w,x,y)
+        outputs=sum(w .* ((y .- a .- x .* exp(b)) .^ 2))";
+    let data = ["w".into(), "x".into(), "y".into()];
+    let query = lower(source, true);
+    let prepared = prepare_likelihood(&query, &data).unwrap();
+    assert!(inputs(&prepared.score).iter().all(|s| !data.contains(s)));
+    assert!(flatppl_determinizer::is_flatpdl(&prepared.preparation).is_ok());
+    assert!(prepare_likelihood(&query, &data[1..]).is_err());
+    let unsafe_weights = source.replace("interval(0.1,10)", "interval(0,10)");
+    assert!(prepare_likelihood(&lower(&unsafe_weights, true), &data).is_err());
+}

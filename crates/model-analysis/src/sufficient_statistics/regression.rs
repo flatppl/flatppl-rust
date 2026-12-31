@@ -1,6 +1,7 @@
-//! Fixed-design Gaussian residuals, expressed with portable array operations.
+//! Fixed-design least squares, expressed with portable array operations.
 
 mod browser;
+mod squares;
 pub use browser::browser_gaussian_regression;
 
 use super::multivariate::{
@@ -37,6 +38,8 @@ fn data_shape(ty: &Type) -> Option<Vec<usize>> {
 
 #[derive(Default)]
 struct Design {
+    // Explicit sums can expand shared subexpressions along many paths.
+    remaining: Option<usize>,
     columns: Vec<NodeId>,
     // Keep each coefficient vector intact, including in the reverse pass.
     coefficients: Vec<Expr>,
@@ -248,6 +251,9 @@ fn collect(
     sign: f64,
     design: &mut Design,
 ) -> Option<()> {
+    if let Some(budget) = &mut design.remaining {
+        *budget = budget.checked_sub(1)?;
+    }
     let id = resolve(m, id, &reducer.boundary);
     if fixed_column(reducer, m, id) {
         if !reducer.browser() && !finite_data(m, id, reducer) {
@@ -344,11 +350,15 @@ fn design_columns(
         return None;
     };
     if *rows != count
+        || design.remaining.is_some_and(|budget| *columns > budget)
         || m.type_of(beta).and_then(real_shape).as_deref() != Some(&[*columns])
         || !fixed_column(reducer, m, x)
         || (!reducer.browser() && !finite_data(m, x, reducer))
     {
         return None;
+    }
+    if let Some(budget) = &mut design.remaining {
+        *budget -= columns;
     }
     for j in 0..*columns {
         let column = materialize(
@@ -602,6 +612,11 @@ pub(super) fn reduce(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Optio
 }
 
 fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> {
+    if !reducer.browser()
+        && let Some(result) = squares::reduce(reducer, m, id)
+    {
+        return Some(result);
+    }
     let f = regression_factor(m, id, reducer)?;
     // From here the factor is a regression candidate: each refusal names its own
     // reason for `--explain-reductions`.
@@ -652,22 +667,54 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
             .then(|| browser::score(reducer, m, design, f, sigma, count))
             .flatten();
     }
+    let (residual, inverse_center, correction) = compress(
+        reducer,
+        m,
+        design,
+        f.observed,
+        count,
+        Rows::Gaussian(row_scales),
+    )?;
+    normal_score(m, f, sigma, count, residual, inverse_center, correction)
+}
+
+enum Rows {
+    Gaussian(Option<RowScales>),
+    Squares(Option<NodeId>),
+}
+
+/// The returned residual has squared norm equal to the original mean square.
+fn compress(
+    reducer: &mut Reducer,
+    m: &mut Module,
+    design: Design,
+    observed: NodeId,
+    count: usize,
+    rows: Rows,
+) -> Option<(Expr, Option<Expr>, Option<Expr>)> {
+    let row_scales = match rows {
+        Rows::Gaussian(scales) => scales,
+        Rows::Squares(_) => None,
+    };
     let p = design.columns.len();
-    let mut key = vec![f.observed];
+    let mut key = vec![observed];
     key.extend_from_slice(&design.columns);
     key.extend(design.offsets.iter().map(|(id, _)| *id));
-    if let Some(scales) = row_scales {
-        reducer.fallback =
-            "the data and design magnitudes are too large for the narrowest row noise scale";
+    let largest = |reducer: &Reducer| {
         let response = design
             .offsets
             .iter()
-            .try_fold(magnitude(m, f.observed, reducer)?, |bound, (offset, _)| {
+            .try_fold(magnitude(m, observed, reducer)?, |bound, (offset, _)| {
                 Some(bound + magnitude(m, *offset, reducer)?)
             })?;
-        let largest = design.columns.iter().try_fold(response, |bound, &column| {
+        design.columns.iter().try_fold(response, |bound, &column| {
             Some(bound.max(magnitude(m, column, reducer)?))
-        })?;
+        })
+    };
+    if let Some(scales) = row_scales {
+        reducer.fallback =
+            "the data and design magnitudes are too large for the narrowest row noise scale";
+        let largest = largest(reducer)?;
         if !(2.0 * (largest as f32) / scales.minimum_relative as f32).is_finite() {
             return None;
         }
@@ -679,9 +726,17 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
             return None;
         }
         key.push(scales.values);
+    } else if let Rows::Squares(Some(w)) = rows {
+        let (lo, hi) = bounds(m, w, reducer)?;
+        if (lo as f32) < f32::MIN_POSITIVE
+            || !(hi as f32).is_finite()
+            || largest(reducer)? * hi.sqrt().max(1.0) > f64::from(f32::MAX) / 2.0
+        {
+            return None;
+        }
     }
     // Offset signs are part of the data graph, hence part of the cache key.
-    let mut response = map("real", [Expr::Node(f.observed)]);
+    let mut response = map("real", [Expr::Node(observed)]);
     for (offset, sign) in design.offsets {
         let signed = materialize(m, map("mul", [num(sign), Expr::Node(offset)]));
         key.push(signed);
@@ -705,6 +760,14 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
             map("divide", [Expr::Node(scales.values), center.clone()]),
         );
         (Some(inverse), Some(relative))
+    } else if let Rows::Squares(Some(weights)) = rows {
+        // Compute the fitted residual on the original rows before weighting.
+        let scales = materialize(
+            m,
+            map("divide", [num(1.0), map("sqrt", [Expr::Node(weights)])]),
+        );
+        key.push(scales);
+        (None, Some(setup(m, Expr::Node(scales))))
     } else {
         (None, None)
     };
@@ -726,7 +789,7 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
             factor(
                 &initial_columns,
                 initial_scales.clone(),
-                f.observed,
+                observed,
                 count,
                 reducer,
             ),
@@ -852,7 +915,10 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
     } else {
         "regression_scales"
     };
-    let buffer = reducer.summary_for(m, &key, kind, scale_fields);
+    let buffer = match rows {
+        Rows::Squares(_) => setup(m, scale_fields),
+        Rows::Gaussian(_) => reducer.summary_for(m, &key, kind, scale_fields),
+    };
     let (scales, inverse_center, correction) = if row_scales.is_some() {
         (
             vector((0..=p).map(|j| get(buffer.clone(), j))),
@@ -867,16 +933,39 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
     } else {
         "regression_factor"
     };
-    let r = factor(&final_columns, scales.clone(), f.observed, count, reducer);
+    let r = factor(&final_columns, scales.clone(), observed, count, reducer);
     let r = if reducer.preparing && count > p + 1 {
         match_residual_norm(m, r, final_columns[p].clone(), scales.clone(), count, p)
     } else {
         r
     };
-    let r = reducer.summary_for(m, &key, kind, r);
     let delta = op("sub", [coefficients(design.coefficients), reference]);
     let coefficients = op("cat", [delta, vector([num(-1.0)])]);
-    let residual = op("mul", [r, map("mul", [scales, coefficients])]);
+    let residual = match rows {
+        Rows::Squares(_) => {
+            // Scale the columns once. Scaling a large live coefficient first
+            // can overflow before it meets a structural zero in R.
+            let scaled = map("mul", [r, op("rowstack", [vector([scales])])]);
+            let factor = reducer.summary_for(m, &key, "squares_factor", scaled);
+            op("mul", [factor, coefficients])
+        }
+        Rows::Gaussian(_) => {
+            let r = reducer.summary_for(m, &key, kind, r);
+            op("mul", [r, map("mul", [scales, coefficients])])
+        }
+    };
+    Some((residual, inverse_center, correction))
+}
+
+fn normal_score(
+    m: &mut Module,
+    f: Regression,
+    sigma: NodeId,
+    count: usize,
+    residual: Expr,
+    inverse_center: Option<Expr>,
+    correction: Option<Expr>,
+) -> Option<Expr> {
     let standardized = if let Some(inverse) = inverse_center {
         // A prepared reciprocal avoids reverse-mode division by a tiny data
         // scale. Apply an expanding live division before a shrinking data

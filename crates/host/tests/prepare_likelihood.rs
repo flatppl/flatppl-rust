@@ -27,6 +27,27 @@ fn broadcast_scores_with_a_fixed_parameter_prepare_like_iid()
 }
 
 #[test]
+fn weighted_residuals_compile_without_live_rows() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let query = context.parse(
+        "X=external(cartpow(interval(-1,1),[64,2]))\ny=external(cartpow(interval(-1,1),64))\n\
+         w=external(cartpow(interval(0.1,10),64))\nb=elementof(cartpow(reals,2))\n\
+         inputs=(X,y,w,b)\noutputs=sum(w .* ((y-X*b) .^ 2))",
+        None,
+        None,
+    )?;
+    let data = ["X".into(), "y".into(), "w".into()];
+    let parts = context.prepare_likelihood(&query, &data)?;
+    let options = EmitOptions::default();
+    let prep = parts.preparation.compile(&options)?;
+    let score = parts.score.compile(&options)?;
+    check_summary_schemas(&prep, &score, &parts.summaries)?;
+    assert_eq!(score.inputs[0].name, "b");
+    assert!(!score.stablehlo.contains("tensor<64x"));
+    Ok(())
+}
+
+#[test]
 fn prepared_data_aliases_share_summaries_and_keep_requested_raw_values() {
     for output in ["lp", "(lp,y)"] {
         let mut context = Context::default();
