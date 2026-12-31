@@ -548,6 +548,21 @@ fn runtime_gaussian_grouping_retains_unproved_or_overflowing_ranges() {
 }
 
 #[test]
+fn common_normal_scale_pools_the_within_group_energy_for_unbounded_data() {
+    let source = "mu=elementof(cartpow(reals,10))
+        sigma=elementof(posreals)
+        g=external(cartpow(integers,500))
+        y=external(cartpow(reals,500))
+        inputs=(mu,sigma,g,y)
+        outputs=logdensityof(Normal.(mu[g],sigma),y)";
+    let query = lower(source, false);
+    let q = prepare_unpacked(&query, &["g".into(), "y".into()]);
+    assert!(flatppl_syntax::print(&q.preparation).contains("scatter("));
+    assert!(inputs(&q.score).iter().all(|s| s != "g" && s != "y"));
+    assert!(prepare_likelihood(&query, &["y".into()]).is_err());
+}
+
+#[test]
 fn large_partitions_scatter_moments_without_a_group_by_row_mask() {
     let source = "mu=elementof(cartpow(interval(-10,10),64))
         sigma=elementof(cartpow(interval(.5,4),64))

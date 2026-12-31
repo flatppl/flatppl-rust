@@ -82,6 +82,88 @@ impl Groups {
         let centered = shared(m, map("sub", [residual, self.rows(offset.clone())]));
         (center, offset, centered)
     }
+
+    /// With a common scale the within-group energy is one scalar. Normalise
+    /// residuals before squaring so neither the observations nor the scale
+    /// need interval bounds.
+    fn common_scale(
+        &self,
+        r: &mut Reducer,
+        m: &mut Module,
+        f: &Factor,
+        count: u32,
+        (mu_name, mu): (flatppl_core::Symbol, NodeId),
+        (sigma_name, sigma): (flatppl_core::Symbol, NodeId),
+    ) -> NodeId {
+        let [indices, size, base] = self.key(m);
+        let key = [f.observed, indices, size, base];
+        let counts = self.counts(m, r, count);
+        let x = Expr::Node(f.observed);
+        let finite = map("isfinite", [x.clone()]);
+        let valid = r.summary(m, f.observed, "all_finite", op("lall", [finite.clone()]));
+        let minimum = r.summary(m, f.observed, "minimum", op("minimum", [x.clone()]));
+        let y = shared(m, map("ifelse", [finite, x, num(0.)]));
+        // A power of two preserves the low bits of large observations.
+        // Only downscale if summing a whole group could overflow.
+        let shift = 4. * f64::from(count.next_power_of_two());
+        let max = op("maximum", [map("abs", [y.clone()])]);
+        let unit = shared(
+            m,
+            op(
+                "ifelse",
+                [
+                    op("gt", [max, num(f64::from(f32::MAX) / shift)]),
+                    num(shift),
+                    num(1.),
+                ],
+            ),
+        );
+        let (mean, low, residual) =
+            self.center(m, map("divide", [y, unit.clone()]), counts.clone(), count);
+        let mean = r.summary_for(
+            m,
+            &key,
+            "normal_group_mean",
+            map("mul", [mean, unit.clone()]),
+        );
+        let low = r.summary_for(m, &key, "normal_group_low", map("mul", [low, unit.clone()]));
+        let scale = shared(m, op("maximum", [map("abs", [residual.clone()])]));
+        let divisor = op(
+            "ifelse",
+            [op("iszero", [scale.clone()]), num(1.), scale.clone()],
+        );
+        let z = shared(m, map("divide", [residual, divisor]));
+        let length = op("sqrt", [super::multivariate::dot(z.clone(), z)]);
+        let length = r.summary_for(m, &key, "normal_group_length", op("mul", [scale, length]));
+        let unit = r.summary_for(m, &key, "normal_group_unit", unit);
+        let within = op("mul", [op("divide", [length, Expr::Node(sigma)]), unit]);
+        let diff = map("sub", [map("sub", [Expr::Node(mu), mean]), low]);
+        let diff = map("ifelse", [map("iszero", [counts.clone()]), num(0.), diff]);
+        let d = shared(m, map("divide", [diff, Expr::Node(sigma)]));
+        let between = op("sum", [map("mul", [counts, map("mul", [d.clone(), d])])]);
+        let zero = materialize(m, num(0.));
+        let anchor = r.anchor(m, f, &[(mu_name, zero), (sigma_name, sigma)], num(0.));
+        let score = op(
+            "sub",
+            [
+                op("mul", [num(f64::from(count)), anchor]),
+                op(
+                    "add",
+                    [
+                        op("mul", [num(0.5), between]),
+                        op("mul", [op("mul", [num(0.5), within.clone()]), within]),
+                    ],
+                ),
+            ],
+        );
+        let score = op("ifelse", [valid, score, op("neg", [Expr::Constant("inf")])]);
+        r.count += 1;
+        r.rule = Some(("runtime grouped Normal with common scale", None));
+        materialize(
+            m,
+            op("ifelse", [op("isnan", [minimum.clone()]), minimum, score]),
+        )
+    }
 }
 
 pub(super) fn squares(
@@ -179,7 +261,6 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
                 || r.data_key(m, previous.0) != r.data_key(m, key.0)
         }) || vector_size(m, indices, ScalarType::Integer)? != count
             || !r.data_only(m, indices)
-            || fixed_indices(m, indices, r).is_some()
         {
             return None;
         }
@@ -196,6 +277,25 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
     let sigma = parameters
         .iter()
         .position(|(name, ..)| m.resolve(*name) == "sigma")?;
+    // Keep the compact bounded summary when it can represent every moment.
+    if !logarithmic
+        && r.scalar(m, parameters[sigma].1).is_some()
+        && [f.observed, parameters[mu].1, parameters[sigma].1]
+            .into_iter()
+            .any(|id| parameter_range(m, id, r).is_none())
+    {
+        return Some(
+            Groups {
+                groups,
+                indices,
+                origin,
+            }
+            .common_scale(r, m, f, count, parameters[mu], parameters[sigma]),
+        );
+    }
+    if fixed_indices(m, indices, r).is_some() {
+        return None;
+    }
     let (a, b) = parameter_range(m, f.observed, r)?;
     let (a, b) = if logarithmic {
         if a <= 0.0 || (a as f32) < f32::MIN_POSITIVE {
