@@ -2859,6 +2859,9 @@ fn lower_logsumexp(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value
         // the elements' own axes, which the scalar identity cannot express.
     }
     let v = e.lower_node(v)?;
+    if let Some((_, total)) = e.unshifted_weights(&v) {
+        return Ok(e.log(&total));
+    }
     // The source pullback uses exp(v - maximum(v)) / sum(exp(...)).
     // Use that exact shift to share the maximum, numerator and denominator.
     // Enzyme never differentiates a source derivative.

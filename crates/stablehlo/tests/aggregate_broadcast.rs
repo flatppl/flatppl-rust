@@ -277,7 +277,7 @@ fn support_reduction_pairs_respect_target_and_dependency_limits() {
 }
 
 #[test]
-fn independent_sums_preserve_distinct_widths_and_operators() {
+fn products_share_a_reducer_only_with_equal_widths() {
     let ir = emit(
         r#"
 flatppl_compat = "0.1"
@@ -287,7 +287,73 @@ inputs = (x, y)
 outputs = (sum(x .* x), sum(y .* y), prod(sin.(x)))
 "#,
     );
-    assert!(!ir.contains("\"stablehlo.reduce\""), "{ir}");
+    assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
+    assert!(ir.contains("stablehlo.multiply %a1, %b1"), "{ir}");
+    assert_eq!(ir.matches("stablehlo.reduce(").count(), 1, "{ir}");
+    assert!(
+        ir.contains("(tensor<64xf32>, tensor<f32>) -> tensor<f32>"),
+        "{ir}"
+    );
+}
+
+#[test]
+fn fused_mask_counts_and_products_keep_integer_arithmetic() {
+    let ir = emit(
+        "x = elementof(cartpow(reals, 128))\nv = x .> 0.0\ninputs = x\n\
+                   outputs = (sum(v), prod(v), lall(v))",
+    );
+    assert!(ir.contains("stablehlo.add %a0, %b0 : tensor<i32>"), "{ir}");
+    assert!(
+        ir.contains("stablehlo.multiply %a1, %b1 : tensor<i32>"),
+        "{ir}"
+    );
+    assert!(ir.contains("stablehlo.and %a2, %b2 : tensor<i1>"), "{ir}");
+}
+
+#[test]
+fn guarded_logs_check_each_lane_before_the_map() {
+    let source = "x = elementof(cartpow(reals, 128))\nok = lall(x .> 0.0)\n\
+                  inputs = x\noutputs = sum(log.(ifelse.(ok, x, 1.0)))";
+    let ir = emit(source);
+    let guard = ir.find("stablehlo.select ").unwrap();
+    let log = ir.find("stablehlo.log ").unwrap();
+    let reduce = ir
+        .find("\"stablehlo.reduce\"")
+        .unwrap_or_else(|| panic!("{ir}"));
+    assert!(guard < log && log < reduce, "{ir}");
+    assert!(ir[reduce..].contains("stablehlo.select "), "{ir}");
+    assert!(emit(&source.replace("x .> 0.0", "0.0 .< x")).contains("\"stablehlo.reduce\""));
+    // Keep an unsafe domain, a non-neutral fallback and a different operand separate.
+    for fallback in [
+        source.replace("> 0.0", "> -1.0"),
+        source.replace("x, 1.0", "x, 2.0"),
+        source.replace("ok, x,", "ok, -x,"),
+    ] {
+        assert!(
+            !emit(&fallback).contains("\"stablehlo.reduce\""),
+            "{fallback}"
+        );
+    }
+}
+
+#[test]
+fn logsumexp_shares_one_pass_only_for_bounded_or_shifted_terms() {
+    for (terms, maxima) in [
+        ("sin.(x)", 0),
+        ("x .- maximum(x)", 1),
+        ("x .- minimum(x)", 1),
+        ("x", 1),
+    ] {
+        let ir = emit(&format!(
+            "x = elementof(cartpow(reals, 128))\nv = {terms}\ninputs = x\noutputs = (logsumexp(v), sum(v))"
+        ));
+        assert_eq!(ir.matches("stablehlo.maximum").count(), maxima, "{ir}");
+        assert_eq!(
+            ir.contains("stablehlo.add %a1, %b1") && ir.contains("stablehlo.add %a0, %b0"),
+            matches!(terms, "sin.(x)" | "x .- maximum(x)"),
+            "{ir}"
+        );
+    }
 }
 
 #[test]

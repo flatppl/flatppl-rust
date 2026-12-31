@@ -179,9 +179,15 @@ impl Emitter<'_> {
                 continue;
             };
             let (user, mut sink) = uses.remove(ssa).unwrap_or((None, Some(ssa)));
-            if user.is_none()
-                && sink.is_none()
+            if sink.is_none()
                 && (rhs.starts_with("stablehlo.sine ") || rhs.starts_with("stablehlo.cosine "))
+                // In f64, a shared exponential can still inline its input into
+                // both the normalizer and the source pullback.
+                && user.is_none_or(|name| {
+                    self.source_derivative && matches!(self.dtype, Dtype::F64)
+                        && matches!(self.pointwise.get(name).map(|p| &p.op),
+                            Some(Pointwise::Unary(op, _)) if op == "stablehlo.exponential")
+                })
                 && let Some(Producer { value, .. }) = self.pointwise.get(ssa)
                 && value.elem == ElemKind::Real
                 && matches!(constants::element_count(&value.ty), Some(64..))

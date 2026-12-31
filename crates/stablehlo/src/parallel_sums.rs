@@ -3,6 +3,123 @@
 
 use super::*;
 
+impl Emitter<'_> {
+    fn maximum_shift_input(&self, shifted: &Value) -> Option<&Value> {
+        let Pointwise::Binary(sub, x, shift) = &self.pointwise.get(&shifted.ssa)?.op else {
+            return None;
+        };
+        let Pointwise::Reduce(input, 0, op, _) =
+            &self.pointwise.get(&self.scalar_source(shift).ssa)?.op
+        else {
+            return None;
+        };
+        (sub == "stablehlo.subtract" && op == "stablehlo.maximum" && input.ssa == x.ssa)
+            .then_some(x)
+    }
+
+    /// A bounded map or a vector already shifted by its own maximum needs
+    /// no second pass to choose a shift. In either case exp cannot overflow
+    /// and at least one term survives underflow. NaNs propagate through exp.
+    pub(crate) fn unshifted_weights(&mut self, v: &Value) -> Option<(Value, Value)> {
+        if self.restrict_enzyme_compatible
+            || v.elem != ElemKind::Real
+            || self.batch_rank(v) != 0
+            || !matches!(shape(&v.ty), [Some(1..)])
+        {
+            return None;
+        }
+        match &self.pointwise.get(&v.ssa)?.op {
+            Pointwise::Unary(op, _)
+                if matches!(
+                    op.as_str(),
+                    "stablehlo.sine" | "stablehlo.cosine" | "stablehlo.tanh" | "stablehlo.logistic"
+                ) => {}
+            Pointwise::Binary(op, _, _) if op == "stablehlo.atan2" => {}
+            Pointwise::ChloUnary(op, _) if op == "chlo.erf" => {}
+            _ if self.maximum_shift_input(v).is_some() => {}
+            _ => return None,
+        }
+        let weights = self.exp(v);
+        let total = self.reduce_sum(&weights);
+        Some((weights, total))
+    }
+
+    /// The source pullback spells the normalized weights as exp(x-max(x))
+    /// divided by their sum. Share both with the primal in either output order.
+    pub(super) fn unshifted_softmax(&mut self, a: &Value, b: &Value) -> Option<Value> {
+        if !self.source_derivative || b.ty != MlirTy::Scalar || !matches!(shape(&a.ty), [Some(1..)])
+        {
+            return None;
+        }
+        let Pointwise::Reduce(input, 0, add, _) = &self.pointwise.get(&b.ssa)?.op else {
+            return None;
+        };
+        let Pointwise::Unary(exp, shifted) = &self.pointwise.get(&a.ssa)?.op else {
+            return None;
+        };
+        if input.ssa != a.ssa || add != "stablehlo.add" || exp != "stablehlo.exponential" {
+            return None;
+        }
+        let x = self.maximum_shift_input(shifted)?.clone();
+        let (weights, total) = self.unshifted_weights(&x)?;
+        Some(self.binary("stablehlo.divide", &weights, &total))
+    }
+
+    /// sum(f(ifelse(all(mask), x, neutral))) can check each row before f
+    /// and select zero once after the reduction. Each passing row must itself
+    /// prove f's domain, including when a different row fails the check.
+    pub(super) fn masked_sum(&mut self, terms: &Value) -> Option<Value> {
+        if self.target != crate::Target::Cpu
+            || self.restrict_enzyme_compatible
+            || !matches!(shape(&terms.ty), [Some(32..=2048)])
+        {
+            return None;
+        }
+        let producer = |v: &Value| self.pointwise.get(&v.ssa).map(|p| &p.op);
+        let Pointwise::Unary(op, input) = producer(terms)? else {
+            return None;
+        };
+        let (bound, neutral) = match op.as_str() {
+            "stablehlo.log" => (0.0, 1.0),
+            "stablehlo.log_plus_one" => (-1.0, 0.0),
+            "stablehlo.sqrt" => (0.0, 0.0),
+            _ => return None,
+        };
+        let Pointwise::Select(ok, x, fallback) = producer(input)? else {
+            return None;
+        };
+        let ok = self.scalar_source(ok);
+        let Pointwise::Reduce(mask, 0, and, _) = producer(&ok)? else {
+            return None;
+        };
+        let Pointwise::Compare(dir, lhs, rhs) = producer(mask)? else {
+            return None;
+        };
+        if and != "stablehlo.and"
+            || mask.ty != x.ty
+            || self.constant_real(&self.scalar_source(fallback)) != Some(neutral)
+        {
+            return None;
+        }
+        let (threshold, strict) = match dir.as_str() {
+            "GT" | "GE" if lhs.ssa == x.ssa => (rhs, dir == "GT"),
+            "LT" | "LE" if rhs.ssa == x.ssa => (lhs, dir == "LT"),
+            _ => return None,
+        };
+        let lo = self.constant_real(&self.scalar_source(threshold))?;
+        if !(lo > bound || lo == bound && (strict || op == "stablehlo.sqrt")) {
+            return None;
+        }
+        let (op, mask, x, fallback) = (op.clone(), mask.clone(), x.clone(), fallback.clone());
+        let safe = self.select(&mask, &x, &fallback);
+        let mapped = self.unary(&op, &safe);
+        let mapped = self.axes_view(&mapped, self.axes_of(terms));
+        let sum = self.reduce_sum(&mapped);
+        let zero = self.scalar(0.0);
+        Some(self.select(&ok, &sum, &zero))
+    }
+}
+
 pub(super) struct Reduction<'a> {
     width: u64,
     input: &'a Value,
@@ -26,8 +143,13 @@ pub(super) fn candidate<'a>(
         (_, ElemKind::Real, "stablehlo.add")
             | (
                 crate::Target::Cpu,
+                ElemKind::Int,
+                "stablehlo.add" | "stablehlo.multiply"
+            )
+            | (
+                crate::Target::Cpu,
                 ElemKind::Real,
-                "stablehlo.minimum" | "stablehlo.maximum"
+                "stablehlo.minimum" | "stablehlo.maximum" | "stablehlo.multiply"
             )
             | (
                 crate::Target::Cpu,

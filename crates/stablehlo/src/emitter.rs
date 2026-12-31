@@ -965,6 +965,9 @@ impl<'m> Emitter<'m> {
     }
 
     pub fn div(&mut self, a: &Value, b: &Value) -> Value {
+        if let Some(value) = self.unshifted_softmax(a, b) {
+            return value;
+        }
         self.binary_real("stablehlo.divide", a, b)
     }
     pub fn pow(&mut self, a: &Value, b: &Value) -> Value {
@@ -2815,7 +2818,7 @@ impl<'m> Emitter<'m> {
             current = v;
         }
         let Pointwise::Select(c, x, y) = &self.pointwise.get(&current.ssa)?.op else {
-            return None;
+            return self.masked_sum(a);
         };
         let predicate = self.scalar_source(c);
         if predicate.ty != MlirTy::Scalar || self.scalar_source(y).ty != MlirTy::Scalar {
