@@ -94,23 +94,13 @@ pub(super) fn combine(
         } else {
             2
         };
-        // Bound the live accumulators in mixed reducers. Keep existing
-        // all-sum groups intact, even when they have more than four results.
-        let mixed = width != 0
-            && group.len() > 4
-            && group
-                .iter()
-                .any(|lane| lane.3.is_some_and(|r| r.op != "stablehlo.add"));
-        let limit = if mixed { 4 } else { group.len() };
-        for lanes in group.chunks(limit) {
-            if width != 0 && lanes.len() >= min_lanes {
-                emit_group(&mut body, lanes, lines, emitter.dtype)?;
-                combined = true;
-            } else {
-                for &(_, _, i, _) in lanes {
-                    body.push_str(lines[i]);
-                    body.push('\n');
-                }
+        if width != 0 && group.len() >= min_lanes {
+            emit_group(&mut body, group, lines, emitter.dtype)?;
+            combined = true;
+        } else {
+            for &(_, _, i, _) in group {
+                body.push_str(lines[i]);
+                body.push('\n');
             }
         }
     }

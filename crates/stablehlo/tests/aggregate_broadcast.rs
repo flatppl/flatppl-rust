@@ -237,14 +237,14 @@ fn mixed_reductions_keep_their_operators_and_support_predicate() {
 }
 
 #[test]
-fn large_reduction_groups_split_only_for_mixed_operators() {
-    for (last, separate) in [("sum(exp.(x))", 0), ("minimum(x)", 1)] {
+fn adding_an_extremum_does_not_split_an_existing_sum_group() {
+    for last in ["sum(exp.(x))", "minimum(x)"] {
         let ir = emit(&format!(
             "x = elementof(cartpow(reals, 128))\ninputs = x\n\
              outputs = (sum(x), sum(x .* x), sum(sin.(x)), sum(cos.(x)), {last})"
         ));
         assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
-        assert_eq!(ir.matches("stablehlo.reduce(").count(), separate, "{ir}");
+        assert!(!ir.contains("stablehlo.reduce("), "{ir}");
     }
 }
 
