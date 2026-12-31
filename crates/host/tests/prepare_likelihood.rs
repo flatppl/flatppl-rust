@@ -962,3 +962,26 @@ fn shared_design_serves_two_distinct_responses() -> Result<(), Box<dyn std::erro
     assert_eq!(response.inputs[1].name, "z");
     Ok(())
 }
+
+#[test]
+fn scalar_affine_fits_use_centred_covariances() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    for objective in [
+        "sum((y .- a .- b .* x) .^ 2)",
+        "sum((x .* b .+ a .- y) .^ 2)",
+        "logdensityof(Normal.(a .+ x .* b,1.0),y)",
+    ] {
+        let q = context.parse(&format!("a=elementof(reals)\nb=elementof(reals)\nx=external(cartpow(interval(-1e8,1e8),64))\ny=external(cartpow(interval(-1e8,1e8),64))\ninputs=(a,b,x,y)\noutputs={objective}"),None,None)?;
+        let fit = context.prepare_likelihood(&q, &["x".into(), "y".into()])?;
+        assert!(!fit.preparation.source().contains("qr("), "{objective}");
+        let design = context.prepare_likelihood(&fit.preparation, &["x".into()])?;
+        let response = design.score.compile(&EmitOptions::default())?;
+        assert!(response.inputs.iter().all(|v| v.name != "x"));
+        for q in [&design.preparation, &fit.score] {
+            q.compile(&EmitOptions::default())?;
+        }
+        let score = fit.score.compile(&EmitOptions::default())?;
+        assert!(!score.stablehlo.contains("tensor<64x"));
+    }
+    Ok(())
+}

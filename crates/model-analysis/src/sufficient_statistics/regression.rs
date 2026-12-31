@@ -1,6 +1,7 @@
 //! Fixed-design least squares, expressed with portable array operations.
 
 mod browser;
+mod covariance;
 mod projection;
 mod squares;
 pub use browser::browser_gaussian_regression;
@@ -706,6 +707,11 @@ fn compress(
     count: usize,
     rows: Rows,
 ) -> Option<(Expr, Option<Expr>, Option<Expr>)> {
+    if matches!(rows, Rows::Gaussian(None) | Rows::Squares(None))
+        && let Some(residual) = covariance::project(reducer, m, &design, observed, count)
+    {
+        return Some((residual, None, None));
+    }
     let row_scales = match rows {
         Rows::Gaussian(scales) => scales,
         Rows::Squares(_) => None,
