@@ -944,7 +944,8 @@ impl Reducer {
     }
 
     fn reduce_moments(&mut self, m: &mut Module, id: NodeId) -> Option<NodeId> {
-        let f = per_cell(m, id, &self.boundary)?;
+        // A broadcast can bind the varying parameters and capture fixed scalars.
+        let f = per_cell_with_invariants(m, id, &self.boundary)?;
         self.reduce_moment_factor(m, &f)
     }
 

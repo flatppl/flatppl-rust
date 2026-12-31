@@ -1,6 +1,32 @@
 use flatppl_host::{Context, EmitOptions, Export, Schema};
 
 #[test]
+fn broadcast_scores_with_a_fixed_parameter_prepare_like_iid()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    for law in [
+        "Normal(a,1.0)",
+        "Gamma(2.0,a)",
+        "Beta(a,1.0)",
+        "LogNormal(a,1.0)",
+    ] {
+        let query = context.parse(&format!(
+            "a=elementof(posreals)\ny=external(cartpow(interval(0.01,0.99),16))\ninputs=(a,y)\noutputs=sum(logdensityof.({law},y))"
+        ), None, None)?;
+        let prepared = context.prepare_likelihood(&query, &["y".into()])?;
+        let options = EmitOptions::default();
+        let prep = prepared.preparation.compile(&options)?;
+        let score = prepared.score.compile(&options)?;
+        check_summary_schemas(&prep, &score, &prepared.summaries)?;
+        assert_eq!(prep.inputs.len(), 1);
+        assert_eq!(prep.inputs[0].name, "y");
+        assert_eq!(score.inputs[0].name, "a");
+        assert!(!score.inputs.iter().any(|field| field.name == "y"));
+    }
+    Ok(())
+}
+
+#[test]
 fn prepared_data_aliases_share_summaries_and_keep_requested_raw_values() {
     for output in ["lp", "(lp,y)"] {
         let mut context = Context::default();
