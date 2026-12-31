@@ -64,6 +64,14 @@ fn stable_logs_use_real_operands_and_literal_units_only() {
 }
 
 #[test]
+fn a_shared_exponential_remains_available_to_the_pullback() {
+    let m = "x=external(reals)\ne=exp(x)\ninputs=x\noutputs=(log1p(e),e/(1+e))";
+    if let Some(out) = optimise_output(m) {
+        assert!(!flatppl_flatpir::write(&out).contains("(softplus "));
+    }
+}
+
+#[test]
 fn log_lookup_pays_for_a_baked_table_once_and_keeps_the_live_index() {
     let model = |width, inputs, output| {
         format!(

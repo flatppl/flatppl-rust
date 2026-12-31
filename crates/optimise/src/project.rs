@@ -1531,6 +1531,13 @@ pub(super) fn optimise(
         return None;
     }
     let transposed_cells = project.transposed_cells();
+    let softplus = |fact: &Fact| {
+        matches!(
+            (fact.name, fact.args.as_slice()),
+            ("log-offset", [FactArg::Expr(_), FactArg::Str("exp"), ..])
+        )
+    };
+    let shared_exp = project.hlo() && project.facts.iter().any(softplus);
     let affine_transports = gaussian::partial_transports(&project.facts);
     let vector_selectors = match profile {
         Profile::StableHlo { dtype, .. }
@@ -1543,7 +1550,8 @@ pub(super) fn optimise(
         }
         _ => None,
     };
-    if !transposed_cells.is_empty()
+    if shared_exp
+        || !transposed_cells.is_empty()
         || vector_selectors.is_some()
         || !project.poisson.is_empty()
         || !project.concats.is_empty()
@@ -1567,6 +1575,20 @@ pub(super) fn optimise(
             readers,
         )?;
         let (uses, other) = counts.split_at(project.origins.len());
+        // After AD a second consumer can still need exp(x). Replacing
+        // only its logarithm would introduce a second exponential.
+        if shared_exp {
+            project.facts.retain(|fact| {
+                if softplus(fact)
+                    && let FactArg::Expr(i) = fact.args[0]
+                    && let Term::Call(_, args) = &project.terms[i]
+                    && let Some(inner) = args.last()
+                {
+                    return uses[*inner] == 1;
+                }
+                true
+            });
+        }
         let (cat_uses, poisson_uses) = other.split_at(project.concats.len());
         for (site, point) in affine_transports {
             if uses[point] == 1 && project.cuts.abi_input(m, project.origins[point]) {
