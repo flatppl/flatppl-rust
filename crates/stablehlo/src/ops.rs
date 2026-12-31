@@ -1724,6 +1724,12 @@ pub(crate) fn lower_bare_arith<'m>(
     {
         return result;
     }
+    if head == "sub"
+        && e.sufficient_statistics
+        && let Some(score) = crate::registry::relative_binomial(e, a, b)?
+    {
+        return Ok(score);
+    }
     let (sa, sb) = (arith_shape(e, a), arith_shape(e, b));
     let shape = |n: NodeId| match e.type_of(n) {
         Some(t) => format!("{t:?}"),

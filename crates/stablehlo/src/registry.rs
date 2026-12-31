@@ -2796,7 +2796,7 @@ pub(crate) fn binomial_probability_score(
 fn binomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let n = p.get(e, "n")?;
     let prob = p.get(e, "p")?;
-    binomial_mass(e, n, Success::Probability(prob), v)
+    binomial_mass(e, n, Success::Probability(prob), v, None)
 }
 
 /// `Binomial(n, invlogit(eta))`: the less likely outcome keeps its log odds.
@@ -2805,7 +2805,96 @@ fn binomial_logit_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value
     check_parameters(e, "Binomial", p)?;
     let n = p.get(e, "n")?;
     let eta = p.get(e, "eta")?;
-    binomial_mass(e, n, Success::Logit(eta), v)
+    binomial_mass(e, n, Success::Logit(eta), v, None)
+}
+
+/// §08: log C(n,k) is finite on the integer support. Drop it only from
+/// the two sides of an explicit difference. Each side still checks its
+/// parameters and scores impossible observations as -inf before subtraction.
+pub(crate) fn relative_binomial(
+    e: &mut Emitter,
+    a: NodeId,
+    b: NodeId,
+) -> Result<Option<Value>, EmitError> {
+    let site = |id| {
+        let Node::Call(call) = e.unbound_node(id)? else {
+            return None;
+        };
+        let (args, sum) = match (call.head, &*call.args) {
+            (CallHead::Builtin(BuiltinId::BuiltinLogdensityof), args) => (args, false),
+            (CallHead::Builtin(BuiltinId::Sum), [cells]) => {
+                let Node::Call(map) = e.unbound_node(*cells)? else {
+                    return None;
+                };
+                let (head, args) = map.args.split_first()?;
+                if map.head != CallHead::Builtin(BuiltinId::Broadcast)
+                    || e.const_ref(*head) != Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof))
+                {
+                    return None;
+                }
+                (args, true)
+            }
+            _ => return None,
+        };
+        let &[kernel, kernel_input, k] = args else {
+            return None;
+        };
+        let Node::Const(name) = e.node(kernel) else {
+            return None;
+        };
+        let parameter = match e.resolve(*name) {
+            "Binomial" => "p",
+            "%density_binomial_logit" => "eta",
+            _ => return None,
+        };
+        let params = Params {
+            kernel_input,
+            variate: Some(k),
+            sample_shape: None,
+            fields: None,
+        };
+        Some((params, parameter, sum))
+    };
+    let (Some((left, p, sum)), Some((right, q, other))) = (site(a), site(b)) else {
+        return Ok(None);
+    };
+    if sum != other {
+        return Ok(None);
+    }
+    let mut inputs = |params: &Params, name| -> Result<_, EmitError> {
+        check_parameters(e, "Binomial", params)?;
+        let k = e.lower_node(params.variate_id()?)?;
+        let n = params.get(e, "n")?;
+        let parameter = params.get(e, name)?;
+        let success = if name == "p" {
+            Success::Probability(parameter)
+        } else {
+            Success::Logit(parameter)
+        };
+        Ok((n, k, success))
+    };
+    let (n, k, left) = inputs(&left, p)?;
+    let (m, j, right) = inputs(&right, q)?;
+    if n != m || k != j || n.elem != ElemKind::Int || k.elem != ElemKind::Int {
+        return Ok(None);
+    }
+    // Keep compile-time coefficients and pooled fixed-data summaries.
+    if e.fixed_scalar_at(&k, 0).is_some() && e.fixed_scalar_at(&n, 0).is_some() {
+        return Ok(None);
+    }
+    let zero = e.scalar(0.0);
+    let lhs = binomial_mass(e, n, left, &k, Some(zero.clone()))?;
+    let rhs = binomial_mass(e, m, right, &j, Some(zero))?;
+    if lhs.ty != rhs.ty || e.axes_of(&lhs) != e.axes_of(&rhs) {
+        return Ok(None);
+    }
+    // Subtract before reduction so a small difference isn't lost between two large totals.
+    let difference = e.sub(&lhs, &rhs);
+    Ok(Some(if sum {
+        e.reduce_sum(&difference)
+    } else {
+        difference
+    }))
 }
 
 fn binomial_mass(
@@ -2813,8 +2902,9 @@ fn binomial_mass(
     n: Value,
     success_parameter: Success,
     v: &Value,
+    coefficient: Option<Value>,
 ) -> Result<Value, EmitError> {
-    let fixed_log_choose = e.fold_log_choose(&n, v);
+    let fixed_log_choose = coefficient.or_else(|| e.fold_log_choose(&n, v));
     let zero = e.scalar(0.0);
     let (supported, v) = count_support(e, v, Some(&n));
     let one = e.scalar(1.0);

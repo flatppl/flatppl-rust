@@ -354,3 +354,24 @@ fn reverse_scan_shares_the_recurrence_and_keeps_only_live_history() {
         assert!(!gathered.contains("tensor<128x128xf"));
     }
 }
+
+#[test]
+fn binomial_score_difference_keeps_parameter_checks_with_its_gradient() {
+    let source = "n=elementof(cartpow(posintegers,16))\nk=elementof(cartpow(integers,16))\n\
+        p=elementof(unitinterval)\nq=elementof(unitinterval)\ninputs=(n,k,p,q)\n\
+        outputs=logdensityof(Binomial.(n,p),k) - logdensityof(Binomial.(n,q),k)";
+    let query = Context::default().parse(source, None, None).unwrap();
+    let steps = [(DerivativeMode::Gradient, vec!["p".into(), "q".into()])];
+    for sufficient_statistics in [true, false] {
+        let options = EmitOptions {
+            sufficient_statistics,
+            ..Default::default()
+        };
+        let grad = query.compile_source(&options, None, true, &steps).unwrap();
+        assert_eq!(grad.runtime_status.unwrap().codes, [9]);
+        assert_eq!(
+            grad.stablehlo.contains("chlo.lgamma"),
+            !sufficient_statistics
+        );
+    }
+}

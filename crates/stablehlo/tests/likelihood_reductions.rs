@@ -709,3 +709,37 @@ fn binomial_design_preserves_each_trial_coefficient() {
         }
     }
 }
+
+#[test]
+fn binomial_score_difference_cancels_only_the_same_trial_and_success_counts() {
+    let source = "n=elementof(posintegers)\nk=elementof(integers)\n\
+        p=elementof(unitinterval)\nz=elementof(reals)\ninputs=(n,k,p,z)\n\
+        outputs=logdensityof(Binomial(n,p),k) - logdensityof(Binomial(n,invlogit(z)),k)";
+    let coefficient = |source: &str| emit(source, Dtype::F64).contains("chlo.lgamma");
+    assert!(!coefficient(source));
+    assert!(coefficient(&source.replace("(n,p)", "(n+1,p)")));
+    assert!(coefficient(&source.replace("p),k", "p),k+1")));
+    assert!(coefficient(&source.replace(" - ", " + ")));
+}
+
+#[test]
+fn binomial_score_difference_requires_matching_repetitions() {
+    let source = "n=elementof(cartpow(posintegers,1))\nk=elementof(integers)\n\
+        p=elementof(cartpow(unitinterval,2))\nq=elementof(cartpow(unitinterval,3))\n\
+        inputs=(n,k,p,q)\n\
+        outputs=sum(builtin_logdensityof.(Binomial,broadcast(record,n=n,p=p),k)) - \
+                sum(builtin_logdensityof.(Binomial,broadcast(record,n=n,p=q),k))";
+    assert!(emit(source, Dtype::F64).contains("chlo.lgamma"));
+    assert!(!emit(&source.replace("interval,3", "interval,2"), Dtype::F64).contains("chlo.lgamma"));
+}
+
+#[test]
+fn binomial_score_difference_preserves_pooled_fixed_counts() {
+    let source = "n=[2,3,4]\nk=[1,2,3]\np=elementof(unitinterval)\n\
+        q=elementof(unitinterval)\ninputs=(p,q)\n\
+        outputs=logdensityof(Binomial.(n,p),k) - logdensityof(Binomial.(n,q),k)";
+    assert!(!emit(source, Dtype::F64).contains("tensor<3xf64>"));
+    let promoted = source.replace("inputs=(p,q)", "inputs=(p,q,k)");
+    let ir = emit(&promoted, Dtype::F64);
+    assert!(ir.contains("tensor<3xf64>") && !ir.contains("chlo.lgamma"));
+}
