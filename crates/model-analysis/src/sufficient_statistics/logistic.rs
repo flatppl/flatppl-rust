@@ -112,9 +112,13 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr
         {
             return None;
         }
-        // Keep compressible baked rows available to the GLM counting rule.
-        // Single-precision collisions can only decline this rewrite.
         if r.fixed(m, x) && r.fixed(m, y) {
+            // Appending the intercept copies p live coefficients to save
+            // n sign choices. Keep the original dot for wide designs.
+            if intercept.is_some() && p >= n as usize {
+                return None;
+            }
+            // Leave repeated rows to the GLM counting rule.
             let values = crate::fixed_values::fixed_values(m, x, &r.boundary)?;
             let bits: Vec<_> = values.data.into_iter().map(f64::to_bits).collect();
             let rows: HashSet<_> = bits.chunks_exact(p).collect();

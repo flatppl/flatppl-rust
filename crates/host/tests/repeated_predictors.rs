@@ -365,17 +365,26 @@ fn logistic_design_shares_a_conditioned_response_only_with_the_matching_design()
 }
 
 #[test]
-fn logistic_design_leaves_repeated_fixed_rows_for_the_glm() -> Result<(), Box<dyn std::error::Error>>
-{
-    for (rows, prepare) in [
-        ("[[1.0,2.0],[3.0,2.0],[5.0,6.0],[7.0,4.0]]", true),
-        ("[[1.0,2.0],[3.0,2.0],[1.0,2.0],[3.0,2.0]]", false),
+fn logistic_design_leaves_repeated_and_wide_fixed_rows_for_the_glm()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (rows, labels, prepare) in [
+        (
+            "[[1.0,2.0],[3.0,2.0],[5.0,6.0],[7.0,4.0]]",
+            "[1,0,1,1]",
+            true,
+        ),
+        (
+            "[[1.0,2.0],[3.0,2.0],[1.0,2.0],[3.0,2.0]]",
+            "[1,0,1,1]",
+            false,
+        ),
+        ("[[1.0,2.0],[3.0,2.0]]", "[1,0]", false),
     ] {
         let q = Context::default().parse(
             &format!(
                 "reg=standard_module(\"regression\",\"0.1\")\nX=rowstack({rows})\n\
             a=elementof(reals)\nb=elementof(cartpow(reals,2))\ninputs=(a,b)\n\
-            outputs=logdensityof(reg.BernoulliLogitGLM(X,a,b),[1,0,1,1])"
+            outputs=logdensityof(reg.BernoulliLogitGLM(X,a,b),{labels})"
             ),
             None,
             None,
