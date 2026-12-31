@@ -364,6 +364,50 @@ fn binary_scores_share_vector_logs_only_across_supported_rows() {
 }
 
 #[test]
+fn fixed_log_sum_retains_the_product_residual_across_blocks() {
+    // Each pair contributes log(1 - eps²), even though its product rounds to one.
+    let pairs = "1.0000000000000002,0.9999999999999998,".repeat(2048);
+    let source = format!("outputs=sum(log.([{pairs}2.0,0.5]))");
+    let ir = emit(&source, Dtype::F64);
+    assert!(!ir.contains("stablehlo.reduce"));
+    assert_eq!(
+        returned_constant(&ir, Dtype::F64),
+        2048.0 * (-f64::EPSILON.powi(2)).ln_1p()
+    );
+    // Both factors round to one before the reduction.
+    assert_eq!(
+        returned_constant(&emit(&source, Dtype::F32), Dtype::F32),
+        0.0
+    );
+}
+
+#[test]
+fn fixed_log_sum_balances_large_exponents_in_a_stored_matrix() {
+    let x = 2_f64.powi(900);
+    let source = format!(
+        "outputs=sum(log.(rowstack([[{x:e},{x:e}],[{:e},{:e}]])))",
+        x.recip(),
+        3.0 / x
+    );
+    // Neither row product fits in f64, but their product is exactly three.
+    let actual = returned_constant(&emit(&source, Dtype::F64), Dtype::F64);
+    assert!((actual - 3.0_f64.ln()).abs() <= 2.0 * f64::EPSILON);
+}
+
+#[test]
+fn promoted_or_out_of_domain_log_arguments_keep_elementwise_logs() {
+    for source in [
+        "x=[2.0,3.0]\ninputs=x\noutputs=sum(log.(x))",
+        "x=2.0\ninputs=x\noutputs=sum(log.([x,3.0]))",
+        "outputs=sum(log.([2.0,0.0]))",
+        "outputs=sum(log.([-2.0,-3.0]))",
+    ] {
+        let ir = emit(source, Dtype::F64);
+        assert!(ir.contains("stablehlo.log "), "{ir}");
+    }
+}
+
+#[test]
 fn fixed_iid_scores_keep_the_full_normalizing_constants() {
     let log_two_pi = (2.0 * std::f64::consts::PI).ln();
     assert_fixed(

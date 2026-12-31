@@ -32,6 +32,45 @@ impl Sum {
     }
 }
 
+/// Multiply scaled significands in blocks so even a run of maximal
+/// factors stays below 2^514. Keep the product residual for inputs close
+/// to one, where even rounding one multiplication can erase the result.
+fn sum_logs<T>(values: &[T], read: impl Fn(&T) -> Option<f64>) -> Option<f64> {
+    if values.len() < 2 {
+        return None;
+    }
+    let mut product: f64 = 1.0;
+    let mut residual: f64 = 0.0;
+    let mut exponent = 0i64;
+    for block in values.chunks(512) {
+        for value in block {
+            let x = read(value)?;
+            if x < f64::MIN_POSITIVE || !x.is_finite() {
+                return None;
+            }
+            let bits = x.to_bits();
+            exponent += (bits >> 52) as i64 - 1023;
+            let factor = f64::from_bits((bits & ((1 << 52) - 1)) | 1.0f64.to_bits());
+            let next = product * factor;
+            residual = residual.mul_add(factor, product.mul_add(factor, -next));
+            product = next;
+        }
+        let shift = (product.to_bits() >> 52) - 1023;
+        let scale = f64::from_bits((1023 - shift) << 52);
+        exponent += shift as i64;
+        product *= scale;
+        residual *= scale;
+    }
+    // Centre around one before taking the log to avoid cancellation
+    // between nearly equal log(2) terms.
+    if product > 1.5 {
+        product *= 0.5;
+        residual *= 0.5;
+        exponent += 1;
+    }
+    Some((exponent as f64).mul_add(std::f64::consts::LN_2, ((product - 1.0) + residual).ln_1p()))
+}
+
 /// The constructor, the parameters by name and the observations of a per-cell density.
 pub(crate) type PerCellDensity = (String, Vec<(String, NodeId)>, NodeId);
 
@@ -267,6 +306,37 @@ impl Emitter<'_> {
             return Ok(None);
         };
         if !call.named.is_empty() {
+            return Ok(None);
+        }
+        if let [head, input] = call.args.as_ref()
+            && self.m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Log))
+        {
+            // Avoid formatting a whole literal tensor that only feeds this sum.
+            if let Some(Node::Call(xs)) = self.unbound_node(*input)
+                && xs.head == CallHead::Builtin(BuiltinId::Vector)
+                && xs.named.is_empty()
+                && let Some(total) = sum_logs(&xs.args, |&id| {
+                    let Node::Lit(Scalar::Real(x)) = self.unbound_node(id)? else {
+                        return None;
+                    };
+                    Some(match self.dtype {
+                        Dtype::F32 => (*x as f32) as f64,
+                        Dtype::F64 => *x,
+                    })
+                })
+            {
+                return Ok(self.summary_scalar(total));
+            }
+            let input = self.lower_node(*input)?;
+            if self.batch_rank(&input) == 0
+                && let Some(data) = self.constants.get(&input.ssa)
+                && let Some(total) = sum_logs(data, |v| match v {
+                    Scalar::Real(x) => Some(*x),
+                    _ => None,
+                })
+            {
+                return Ok(self.summary_scalar(total));
+            }
             return Ok(None);
         }
         // The parameters of the kernel and the observations, from either spelling of the
