@@ -376,6 +376,7 @@ struct Project<'a> {
     types: TypeFacts,
     facts: Vec<Fact>,
     selectors: Selectors,
+    table_maps: HashMap<(NodeId, &'static str), bool>,
     concats: Vec<(usize, concat::Witness, Vec<usize>)>,
     poisson: Vec<(usize, usize, Partition)>,
     fixed_poisson: bool,
@@ -410,6 +411,7 @@ impl<'a> Project<'a> {
             types: TypeFacts::default(),
             facts: vec![],
             selectors: Selectors::default(),
+            table_maps: HashMap::new(),
             concats: vec![],
             poisson: vec![],
             // GPU gradients are faster with the native negative binomial law.
@@ -533,7 +535,9 @@ impl<'a> Project<'a> {
 
     // Keep the index live. A promoted binding can replace the whole vector,
     // an individual entry or even the magnitude under a negation.
-    fn table_map(&self, c: &Call) -> Option<(&'static str, NodeId)> {
+    fn table_map(&mut self, c: &Call) -> Option<(&'static str, NodeId)> {
+        use std::collections::hash_map::Entry;
+
         let m = self.m;
         let Profile::StableHlo { dtype, .. } = self.profile else {
             return None;
@@ -574,6 +578,12 @@ impl<'a> Project<'a> {
                     && **elem == Type::Scalar(ScalarType::Integer) => {}
             _ => return None,
         }
+        // Selectors share the table proof, including a failed domain check.
+        let table = self.cuts.resolve(m, table)?;
+        let valid = match self.table_maps.entry((table, map)) {
+            Entry::Occupied(entry) => return entry.get().then_some((map, read)),
+            Entry::Vacant(entry) => entry.insert(false),
+        };
         let fixed = |id| {
             let id = self.cuts.resolve(m, id)?;
             (!m.is_sample_result(id) && m.sample_origin(id).is_none()).then(|| m.node(id))
@@ -614,6 +624,7 @@ impl<'a> Project<'a> {
                 return None;
             }
         }
+        *valid = true;
         Some((map, read))
     }
 
