@@ -190,25 +190,22 @@ pub(super) fn candidate<'a>(
 /// reductions within a stage are independent of one another.
 pub(super) fn combine(
     lines: &[&str],
-    definitions: &HashMap<&str, usize>,
-    reductions: &[(usize, Reduction<'_>)],
+    reductions: &HashMap<&str, Reduction<'_>>,
     emitter: &Emitter<'_>,
 ) -> Option<String> {
     if reductions.len() < 2 {
         return None;
     }
-    let mut reductions = reductions.iter().peekable();
-    let mut levels = Vec::with_capacity(lines.len());
+    let mut levels = HashMap::with_capacity(lines.len());
     let mut schedule = Vec::with_capacity(lines.len());
     for (i, &line) in lines.iter().enumerate() {
-        let (_, rhs) = line.split_once(" = ")?;
+        let (ssa, rhs) = line.split_once(" = ")?;
         let level = packing::ssa_uses(rhs)
-            .filter_map(|(_, name)| definitions.get(name))
-            .map(|&producer| levels[producer])
+            .filter_map(|(_, name)| levels.get(name).copied())
             .max()
             .unwrap_or(0);
-        let reduction = reductions.next_if(|(index, _)| *index == i).map(|(_, r)| r);
-        levels.push(level + usize::from(reduction.is_some()));
+        let reduction = reductions.get(ssa);
+        levels.insert(ssa, level + usize::from(reduction.is_some()));
         schedule.push((level, reduction.map_or(0, |r| r.width), i, reduction));
     }
     schedule.sort_unstable_by_key(|&(level, width, i, _)| (level, width, i));

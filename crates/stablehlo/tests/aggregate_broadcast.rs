@@ -424,6 +424,29 @@ outputs = mapped.(points)
 }
 
 #[test]
+fn segment_packing_keeps_variadic_reductions_on_both_sides() {
+    // All six reductions have width 32. Only the middle pair packs as segments.
+    let indices = |first| {
+        (first..=64)
+            .step_by(2)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let ir = emit(&format!(
+        "x = elementof(cartpow(reals, 32))\ny = elementof(cartpow(reals, 64))\n\
+         z = y .+ sum(x)\nv = x .+ sum(z[[{}]])\ninputs = (x, y)\n\
+         outputs = (prod(x), sum(v), sum(z[[{}]]), prod(v))",
+        indices(1),
+        indices(2),
+    ));
+    let stages = ir.split("\"stablehlo.reduce\"").collect::<Vec<_>>();
+    assert_eq!(stages.len(), 3, "{ir}");
+    assert_eq!(ir.matches("stablehlo.reduce(").count(), 1, "{ir}");
+    assert!(stages[1].contains("stablehlo.reduce("), "{ir}");
+}
+
+#[test]
 fn dependent_segment_source_stays_after_its_reduction() {
     let ir = emit(
         r#"

@@ -353,8 +353,9 @@ pub(super) fn finish(
     }
     let mut groups: Vec<Vec<Segment>> = Vec::new();
     let mut by_source = HashMap::new();
-    let mut reductions = vec![];
-    for (i, line) in lines.iter().enumerate() {
+    // Segment packing changes line numbers but preserves live result names.
+    let mut reductions = HashMap::new();
+    for line in &lines {
         let (ssa, rhs) = line.split_once(" = ").unwrap();
         let Some(producer) = out.pointwise.get(ssa) else {
             continue;
@@ -363,7 +364,7 @@ pub(super) fn finish(
             && rhs.starts_with("stablehlo.reduce(")
             && let Some(reduction) = parallel_sums::candidate(out, producer)
         {
-            reductions.push((i, reduction));
+            reductions.insert(ssa, reduction);
         }
         let Some(segment) = segment(out, producer, &definitions, &uses) else {
             continue;
@@ -444,26 +445,28 @@ pub(super) fn finish(
             if lane == 0 {
                 replacement.insert_str(0, &shared);
             }
+            reductions.remove(segment.result.ssa.as_str());
             edits.insert(segment.line, replacement);
             removed.extend(segment.views.iter().copied());
         }
         next = scratch.next;
     }
-    if edits.is_empty() {
-        return parallel_sums::combine(&lines, &definitions, &reductions, out)
-            .unwrap_or_else(|| lines.join("\n"));
-    }
     let mut body = String::new();
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(replacement) = edits.get(&i) {
-            body.push_str(replacement);
-        } else if !removed.contains(&i) {
-            body.push_str(line);
-            body.push('\n');
+    let lines = if edits.is_empty() {
+        lines
+    } else {
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(replacement) = edits.get(&i) {
+                body.push_str(replacement);
+            } else if !removed.contains(&i) {
+                body.push_str(line);
+                body.push('\n');
+            }
         }
-    }
-    // Removed selections can orphan their scalar slice/reshape children.
-    out.live_lines(&body, rets).join("\n")
+        // Removed selections can orphan their scalar slice/reshape children.
+        out.live_lines(&body, rets)
+    };
+    parallel_sums::combine(&lines, &reductions, out).unwrap_or_else(|| lines.join("\n"))
 }
 
 /// Separate reductions of one source let XLA:CPU copy the source's producer
