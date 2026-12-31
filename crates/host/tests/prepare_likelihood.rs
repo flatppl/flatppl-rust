@@ -692,3 +692,33 @@ inputs=(h,seed,y,z)
     assert_eq!(count(&format!("({score},{other})"))?, 2 * one);
     Ok(())
 }
+
+#[test]
+fn qr_design_can_be_reused_across_responses() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let query = context.parse(
+        "X=external(cartpow(reals,[6,2]))\ny=elementof(cartpow(reals,6))\n\
+         a=qr(X)\nv=transpose(a.Q)*y\nr=sum((y-a.Q*v).^2)\nb=elementof(cartpow(reals,2))\n\
+         inputs=(X,y,b)\noutputs=r+sum((v-a.R*b).^2)",
+        None,
+        None,
+    )?;
+    assert!(context.prepare_likelihood(&query, &["y".into()]).is_err());
+    let fit = context.prepare_likelihood(&query, &["X".into(), "y".into()])?;
+    let design = context.prepare_likelihood(&fit.preparation, &["X".into()])?;
+    let options = EmitOptions::default();
+    let qr = design.preparation.compile(&options)?;
+    let response = design.score.compile(&options)?;
+    let score = fit.score.compile(&options)?;
+    check_summary_schemas(&qr, &response, &design.summaries)?;
+    check_summary_schemas(&response, &score, &fit.summaries)?;
+    assert_eq!(qr.inputs.len(), 1);
+    assert_eq!(qr.inputs[0].name, "X");
+    assert_eq!(design.summaries.len(), 2);
+    assert_eq!(response.inputs.len(), 3);
+    assert_eq!(response.inputs[0].name, "y");
+    assert_eq!(score.inputs.len(), 4);
+    assert_eq!(score.inputs[0].name, "b");
+    assert!(!score.stablehlo.contains("tensor<6x"));
+    Ok(())
+}

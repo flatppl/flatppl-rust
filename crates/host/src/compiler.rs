@@ -979,6 +979,14 @@ impl Context {
     /// Compile both returned modules normally, then pass the preparation results
     /// to the score query in `summaries` order. Data needed by other outputs
     /// remains an input of the score query.
+    ///
+    /// To reuse an explicit `qr(X)` across responses, split the preparation too.
+    /// `design.score` maps each new `y` and the saved QR factors to the inputs
+    /// appended to `fit.score`.
+    /// ```ignore
+    /// let fit = context.prepare_likelihood(&query, &["X".into(), "y".into()])?;
+    /// let design = context.prepare_likelihood(&fit.preparation, &["X".into()])?;
+    /// ```
     pub fn prepare_likelihood(
         &mut self,
         module: &LoadedModule,

@@ -1,6 +1,8 @@
-//! Move fixed QR results across the existing preparation boundary.
+//! Move QR results across the declared preparation boundary.
 
-use super::{PREFIX, bind_summary, binding, operation, resolve, summary_set};
+use super::{
+    PREFIX, ProofCache, bind_summary, binding, data_only_cached, operation, resolve, summary_set,
+};
 use flatppl_core::{
     BuiltinId, CallHead, Dim, Idx, Module, Node, NodeId, Phase, RefNs, Symbol, Type, graph, query,
 };
@@ -14,8 +16,10 @@ struct Dependencies {
 
 struct Cut<'a> {
     inputs: &'a HashSet<Symbol>,
+    data: &'a HashSet<Symbol>,
+    proofs: &'a mut ProofCache,
     dependencies: Vec<Option<Dependencies>>,
-    rewritten: HashMap<NodeId, NodeId>,
+    rewritten: HashMap<(NodeId, Option<query::Component>), NodeId>,
     summaries: HashSet<Symbol>,
     serial: usize,
 }
@@ -53,6 +57,14 @@ fn evaluates_operands(m: &Module, id: NodeId) -> bool {
 }
 
 impl Cut<'_> {
+    fn available(&mut self, m: &Module, id: NodeId) -> bool {
+        if self.data.is_empty() {
+            m.phase_of(id) == Some(Phase::Fixed)
+        } else {
+            data_only_cached(m, id, self.data, self.inputs, self.proofs)
+        }
+    }
+
     fn selected_component(&self, m: &Module, id: NodeId) -> Option<NodeId> {
         let (base, part) = query::component(m, id)?;
         let Node::Call(call) = m.node(resolve(m, base, self.inputs)) else {
@@ -82,10 +94,15 @@ impl Cut<'_> {
         match m.node(id) {
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
                 if self.inputs.contains(&r.name) {
-                    result.input = true;
+                    result.input = !self.data.contains(&r.name);
                 } else if let Some(bid) = m.binding_by_name(r.name) {
                     let b = m.binding(bid);
-                    if b.synthetic && m.resolve(b.name).starts_with(PREFIX) {
+                    // A previous preparation may itself be split into design
+                    // and response. Keep summaries already available intact.
+                    if b.synthetic
+                        && m.resolve(b.name).starts_with(PREFIX)
+                        && data_only_cached(m, b.rhs, self.data, self.inputs, self.proofs)
+                    {
                         result.input = true;
                     } else {
                         result = self.dependencies(m, b.rhs);
@@ -121,16 +138,22 @@ impl Cut<'_> {
     }
 
     fn rewrite(&mut self, m: &mut Module, id: NodeId) -> NodeId {
-        if let Some(&result) = self.rewritten.get(&id) {
-            return result;
-        }
         let deps = self.dependencies(m, id);
         if !deps.qr {
             return id;
         }
+        // Reading the same field twice can produce distinct get nodes.
+        let key = query::component(m, id).map_or((id, None), |(base, field)| {
+            (resolve(m, base, self.inputs), Some(field))
+        });
+        if let Some(&result) = self.rewritten.get(&key) {
+            return result;
+        }
         let exportable = !deps.input
             && matches!(m.node(id), Node::Call(_))
-            && m.phase_of(id) == Some(Phase::Fixed)
+            // Both Q and transpose(Q) can feed the response. Pass Q once.
+            && graph::expect_call(m, id, BuiltinId::Transpose).is_none()
+            && self.available(m, id)
             && m.type_of(id)
                 .cloned()
                 .is_some_and(|ty| summary_set(m, &ty).is_some());
@@ -167,12 +190,17 @@ impl Cut<'_> {
             }
             _ => id,
         };
-        self.rewritten.insert(id, result);
+        self.rewritten.insert(key, result);
         result
     }
 }
 
-pub(super) fn prepare(m: &mut Module, inputs: &HashSet<Symbol>) -> HashSet<Symbol> {
+pub(super) fn prepare(
+    m: &mut Module,
+    inputs: &HashSet<Symbol>,
+    data: &HashSet<Symbol>,
+    proofs: &mut ProofCache,
+) -> HashSet<Symbol> {
     if !(0..m.node_count())
         .any(|i| graph::expect_call(m, NodeId::from_usize(i), BuiltinId::Qr).is_some())
     {
@@ -181,6 +209,8 @@ pub(super) fn prepare(m: &mut Module, inputs: &HashSet<Symbol>) -> HashSet<Symbo
     let output = binding(m, "outputs").expect("preparation requires an output");
     let mut cut = Cut {
         inputs,
+        data,
+        proofs,
         dependencies: vec![None; m.node_count()],
         rewritten: HashMap::new(),
         summaries: HashSet::new(),

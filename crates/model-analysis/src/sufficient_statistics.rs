@@ -1867,7 +1867,8 @@ fn try_prepare_likelihood(
     let (_, added, shared_normal_scale) =
         reduce(&mut score, allowed.clone(), Some(precision), report, policy);
     let boundary = query::promoted_input_names(&score);
-    let fixed = fixed_qr::prepare(&mut score, &boundary);
+    let mut proofs = HashMap::new();
+    let fixed = fixed_qr::prepare(&mut score, &boundary, &allowed, &mut proofs);
     let mut candidates = summary_bindings(&score).peekable();
     if candidates.peek().is_none() {
         return Ok(None);
@@ -1877,7 +1878,6 @@ fn try_prepare_likelihood(
     let score_output = binding(&score, "outputs").unwrap();
     let reached = score_references(&score, score_output, &boundary);
     let added: HashSet<_> = added.into_iter().collect();
-    let mut proofs = HashMap::new();
     let mut summaries = Vec::new();
     for (name, rhs) in candidates.filter(|(name, _)| reached.contains(name)) {
         if fixed.contains(&name) || data_only_cached(&score, rhs, &allowed, &boundary, &mut proofs)

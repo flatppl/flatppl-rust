@@ -933,6 +933,20 @@ fn runtime_setup_requires_explicit_preparation() {
 }
 
 #[test]
+fn nested_preparation_splits_an_existing_response_summary() {
+    let query = lower(
+        "X=elementof(cartpow(reals,[6,2]))\ny=external(cartpow(reals,6))\nb=elementof(reals)\n\
+         inputs=(X,y,b)\noutputs=b*sum((transpose(qr(X).Q)*y).^2)",
+        false,
+    );
+    let fit = prepare_likelihood(&query, &["X".into(), "y".into()]).unwrap();
+    let design = prepare_likelihood(&fit.preparation, &["X".into()]).unwrap();
+    assert_eq!(inputs(&design.preparation), ["X"]);
+    assert_eq!(inputs(&design.score), ["y", &design.summaries[0]]);
+    assert_eq!(inputs(&fit.score), ["b", &fit.summaries[0]]);
+}
+
+#[test]
 fn distinct_regression_designs_keep_distinct_preparation() {
     let source = "a=elementof(reals)\nb=elementof(reals)\nx=external(cartpow(interval(-100,100),5))\nz=external(cartpow(interval(-100,100),5))\ny=external(cartpow(interval(-100,100),5))\ninputs=(a,b,x,z,y)\noutputs=(logdensityof(Normal.(a .* x,1.0),y),logdensityof(Normal.(b .* z,1.0),y))";
     let prepared =
