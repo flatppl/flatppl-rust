@@ -252,6 +252,53 @@ pub(super) struct Shifted<'a> {
 }
 
 impl Shifted<'_> {
+    // Reduce shared scalar partials together so the backend reads the common
+    // normalizer once instead of fusing a copy into each scalar reduction.
+    pub(super) fn pullback_rows(
+        &self,
+        emitter: &mut Emitter,
+        plan: &crate::Plan<'_>,
+        step: &crate::Step<'_>,
+        bar: NodeId,
+        contributions: &mut crate::Contributions,
+    ) -> Result<bool, Error> {
+        if !matches!(self.sum.layout, Layout::Rows(_))
+            || !matches!(tensor::real_shape(plan.module, step.node), Some([_]))
+        {
+            return Ok(false);
+        }
+        let mut active = Vec::new();
+        for (i, target) in step.targets.iter().enumerate() {
+            if let Some(key) = target.filter(|key| plan.activity[key]) {
+                if tensor::real_shape(plan.module, step.args[i]) != Some(&[]) {
+                    return Ok(false);
+                }
+                active.push((i, key));
+            }
+        }
+        if active.len() <= 2 {
+            return Ok(false);
+        }
+        let columns = active
+            .iter()
+            .map(|&(i, _)| self.product(emitter, i, bar, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let m = &mut emitter.module;
+        let rows = graph::call(m, BuiltinId::Vector, &columns);
+        let matrix = graph::call(m, BuiltinId::Rowstack, &[rows]);
+        let totals = tensor::reduce_rows(m, BuiltinId::Sum, matrix);
+        let totals = emitter.name_adjoint("_ad_weight_totals", totals);
+        for (i, (_, key)) in active.into_iter().enumerate() {
+            let index = tensor::int(&mut emitter.module, i as i64 + 1);
+            let total = graph::call(&mut emitter.module, BuiltinId::Get, &[totals, index]);
+            contributions
+                .entry(key)
+                .or_default()
+                .push(crate::record::Cotangent::Whole(total));
+        }
+        Ok(true)
+    }
+
     pub(super) fn product(
         &self,
         emitter: &mut Emitter,

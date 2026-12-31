@@ -567,6 +567,11 @@ fn reverse_values(
         if scope.is_none() && aggregate.is_none() && !batched_regression {
             step.check_types(plan.module)?;
         }
+        if let Some(sum) = &weighted
+            && sum.pullback_rows(emitter, plan, step, bar, &mut contributions)?
+        {
+            continue;
+        }
         let integral = scope
             .map(|scope| Ok::<_, Error>((scope, scope.integrand_adjoints(emitter, rules, mode)?)))
             .transpose()?;

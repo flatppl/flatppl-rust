@@ -504,6 +504,27 @@ fn weighted_logsumexp_cancels_the_weight_before_division() {
 }
 
 #[test]
+fn shared_weights_reduce_together_across_observations() {
+    use flatppl_core::{BuiltinId, graph};
+    let m = lower(
+        r#"
+p = elementof(cartpow(nonnegreals, 3))
+m = normalize(superpose(weighted(p[1], Normal(0.0, 1.0)), Normal(3.0, 1.0),
+    weighted(p[2], Normal(1.0, 1.0)), weighted(p[3], Normal(2.0, 1.0))))
+inputs = p
+outputs = logdensityof(iid(m, 2), [0.0, 1.0])
+"#,
+    );
+    let d = gradient(&m, &["p"]).unwrap();
+    let text = flatppl_syntax::print(&d);
+    let sums = d
+        .bindings()
+        .filter(|(_, b)| graph::expect_call(&d, b.rhs, BuiltinId::Aggregate).is_some());
+    assert_eq!(sums.count(), 1, "{text}");
+    assert_inferred(&mut flatppl_syntax::parse(&text).unwrap());
+}
+
+#[test]
 fn beta_shape_gradients_broadcast_special_functions() {
     let module = lower(
         r#"
