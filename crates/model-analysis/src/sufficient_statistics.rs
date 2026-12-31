@@ -40,6 +40,7 @@ mod repeated;
 mod report;
 mod runtime_partition;
 mod scalar;
+mod separable;
 mod sorted;
 mod structural;
 mod vectorize;
@@ -721,7 +722,7 @@ enum ReductionPolicy {
     SharedNormalScale,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum DataKey {
     Input(Symbol),
     Node(NodeId),
@@ -913,6 +914,13 @@ impl Reducer {
         if let Some(result) = self.reduce_moments(m, id) {
             self.rule = Some(("scalar moments", None));
             return Some(result);
+        }
+        if self.preparing
+            && let Some(result) = separable::reduce(self, m, id)
+        {
+            self.rule = Some(("separable sum", None));
+            self.count += 1;
+            return Some(materialize(m, result));
         }
         if let Some(result) = events::reduce(self, m, id) {
             return Some(result);

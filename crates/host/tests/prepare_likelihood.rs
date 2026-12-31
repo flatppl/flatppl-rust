@@ -27,6 +27,55 @@ fn broadcast_scores_with_a_fixed_parameter_prepare_like_iid()
 }
 
 #[test]
+fn sum_of_products_factors_only_the_declared_positive_columns()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let source = "a=elementof(unitinterval)\nb=elementof(unitinterval)\n\
+                  x=external(cartpow(interval(1,4),128))\ny=external(cartpow(interval(1,4),128))\n\
+                  inputs=(x,y,a,b)\noutputs=sum((x .* a .+ y .* b) .* (x .* b .+ y .* a))";
+    let query = context.parse(source, None, None)?;
+    let data = ["x".into(), "y".into()];
+    assert!(context.prepare_likelihood(&query, &data[..1]).is_err());
+    let parts = context.prepare_likelihood(&query, &data)?;
+    let options = EmitOptions::default();
+    let prep = parts.preparation.compile(&options)?;
+    let score = parts.score.compile(&options)?;
+    check_summary_schemas(&prep, &score, &parts.summaries)?;
+    assert_eq!(prep.inputs.len(), 2);
+    // Both cross terms use the same sum of x .* y.
+    assert!(matches!(&prep.output, Schema::Tensor { shape, .. } if shape == &[3]));
+    assert!(!score.stablehlo.contains("tensor<128x"));
+    for domain in ["interval(-4,4)", "interval(1e-25,1e-23)"] {
+        let unsafe_product = context.parse(&source.replace("interval(1,4)", domain), None, None)?;
+        assert!(context.prepare_likelihood(&unsafe_product, &data).is_err());
+    }
+    let unbounded = context.parse(
+        &source.replace("unitinterval", "reals").replace(
+            "sum((x .* a .+ y .* b) .* (x .* b .+ y .* a))",
+            "sum((x .* a) .* y)",
+        ),
+        None,
+        None,
+    )?;
+    assert!(context.prepare_likelihood(&unbounded, &data).is_err());
+    Ok(())
+}
+
+#[test]
+fn sum_of_products_does_not_infer_bounds_from_a_promoted_default() {
+    let mut context = Context::default();
+    let query = context
+        .parse(
+            "x=[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]\na=elementof(reals)\n\
+         inputs=(x,a)\noutputs=sum(x .* a)",
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(context.prepare_likelihood(&query, &["x".into()]).is_err());
+}
+
+#[test]
 fn weighted_residuals_compile_without_live_rows() -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();
     let query = context.parse(
