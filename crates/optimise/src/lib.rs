@@ -16,6 +16,7 @@ mod outputs;
 mod policy;
 mod project;
 mod selectors;
+mod stages;
 mod types;
 
 pub use categorical_counts::{SimplexRowCheck, plan_simplex_rows, plan_simplex_rows_with_rules};

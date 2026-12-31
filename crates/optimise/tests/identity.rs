@@ -1,4 +1,5 @@
-use flatppl_core::Module;
+use flatppl_core::graph::expect_builtin_call;
+use flatppl_core::{Module, Node};
 use flatppl_optimise::{Dtype, Profile, RulePolicy, Target, optimise, optimise_with_rules};
 
 const HOIST_ALIAS: &str = "\
@@ -101,6 +102,84 @@ fn unary_lookup_checks_every_literal_at_target_precision() {
     let mixed = "t = [0.0, 0.25]\ni = external(cartpow(integers, 8))\ninputs = i\na = t[i]\noutputs = (log1p.(a), log.(a))\n";
     let text = flatppl_flatpir::write(&optimise_output(mixed).unwrap());
     assert!(text.contains("(broadcast log (%ref self a))"), "{text}");
+}
+
+fn mapped_read(out: &Module, head: &str, indices: &[&str]) -> bool {
+    let output = out
+        .bindings()
+        .find(|(_, b)| out.resolve(b.name) == "outputs")
+        .unwrap()
+        .1
+        .rhs;
+    let Some(read) = expect_builtin_call(out, output, head) else {
+        return false;
+    };
+    expect_builtin_call(out, read.args[0], "broadcast").is_some()
+        && read.args.len() == indices.len() + 1
+        && read.args[1..]
+            .iter()
+            .zip(indices)
+            .all(|(&x, &name)| matches!(out.node(x),Node::Ref(r) if out.resolve(r.name)==name))
+}
+
+#[test]
+fn tabulation_composes_maps_on_the_same_checked_index() {
+    let model = |expr| {
+        format!(
+            "t = [0.125, 0.25, 0.5, 1.0]\ns = [1.0, 2.0, 3.0, 4.0]\ni = external(cartpow(integers, 8))\nj = external(cartpow(integers, 8))\np = 2.0\ninputs = (i, j, p)\na = t[i]\noutputs = {expr}\n"
+        )
+    };
+    for expr in [
+        "sqrt.(a .+ 0.5)",
+        "log.(s[i] .* a)",
+        "2.0 ./ a",
+        "abs.(-a)",
+        "log.(reverse(t)[i])",
+        "log.(fill(0.25, 4)[i])",
+        "log.(sqrt.(a))",
+        "a .+ sum(s)",
+        "min.(a, 0.125)",
+        "max.(a, 0.125)",
+        "a .- 1.0",
+    ] {
+        let out = optimise_output(&model(expr)).expect(expr);
+        assert!(
+            mapped_read(&out, "get", &["i"]),
+            "{expr}: {}",
+            flatppl_flatpir::write(&out)
+        );
+    }
+    for expr in [
+        "a .+ p",
+        "a .* s[j]",
+        "a .* get0(s, i)",
+        "a ./ 0.0",
+        "a .* 1.0e39",
+        "a .+ sum([p, 2.0])",
+    ] {
+        assert!(optimise_output(&model(expr)).is_none(), "{expr}");
+    }
+}
+
+#[test]
+fn only_a_grounded_equivalent_table_can_be_precomputed() {
+    let model = |test| {
+        format!(
+            "t = [0.125, 0.25, 0.5, 1.0]\nx = external(cartpow(reals, 4))\ni = external(cartpow(integers, 8))\ninputs = (x, i)\na = ifelse({test}, t, x)\noutputs = log.(a[i])\n"
+        )
+    };
+    let out = optimise_output(&model("true")).expect("static arm");
+    assert!(mapped_read(&out, "get", &["i"]));
+    if let Some(out) = optimise_output(&model("false")) {
+        assert!(!mapped_read(&out, "get", &["i"]));
+    }
+}
+
+#[test]
+fn two_axis_table_keeps_both_selectors() {
+    let source = "t = rowstack([[1.0, 2.0], [3.0, 4.0]])\ni = external(cartpow(integers, 8))\nj = external(cartpow(integers, 8))\ninputs = (i, j)\noutputs = log.(get0(t, i, j))\n";
+    let out = optimise_output(source).expect("two-dimensional table");
+    assert!(mapped_read(&out, "get0", &["i", "j"]));
 }
 
 #[test]
