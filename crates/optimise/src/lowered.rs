@@ -588,7 +588,24 @@ pub(super) fn stable_log(
             .is_some_and(|x| matches!(m.node(x), Node::Lit(Scalar::Int(1) | Scalar::Real(1.0))))
     };
     match (outer, op, args) {
-        ("log1p", "exp", &[x]) => Some(("exp", mapped, x, None)),
+        ("log1p", "exp", &[x]) => {
+            // A stable link already evaluates its tail at -abs(x) or
+            // -k * abs(x). A second softplus would add another sign gate.
+            let absolute = |id| matches!(resolve(id).and_then(call), Some(("abs", _, _)));
+            let negative = |id| {
+                resolve(id)
+                    .and_then(|id| super::gaussian::literal(m, id))
+                    .is_some_and(|x| x < 0.)
+            };
+            let tail = match resolve(x).and_then(call) {
+                Some(("neg", &[a], _)) => absolute(a),
+                Some(("mul", &[a, b], _)) => {
+                    (negative(a) && absolute(b)) || (negative(b) && absolute(a))
+                }
+                _ => false,
+            };
+            (!tail).then_some(("exp", mapped, x, None))
+        }
         ("log1p", "neg", &[x]) => Some(("minus-exp", mapped, exp(x)?, None)),
         ("log", "sub", &[a, b]) if one(a) => Some(("minus-exp", mapped, exp(b)?, None)),
         ("log", "add", &[a, b]) => {
