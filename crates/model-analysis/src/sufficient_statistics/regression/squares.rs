@@ -148,6 +148,11 @@ fn at_infinity(
     let gram = shared(m, op("col_gram", [signs(matrix)]));
     let agree = map("ge", [map("abs", [gram.clone()]), num(count as f64)]);
     let pairs = map("ifelse", [agree, signs(gram), num(0.)]);
+    let pairs = if r.preparing {
+        super::named(m, pairs, super::DESIGN)
+    } else {
+        pairs
+    };
     let pairs = r.summary_for(m, columns, "design_signs", pairs);
 
     // Every ordered pair of unbounded terms must agree, including each

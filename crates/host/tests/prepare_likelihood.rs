@@ -885,3 +885,54 @@ fn signed_summaries_do_not_expand_ill_conditioned_or_undefined_terms() {
         );
     }
 }
+
+#[test]
+fn implicit_regressions_reuse_the_design_qr() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    for output in [
+        "logdensityof(Normal.(X*b,s),y)",
+        "logdensityof(Normal.(a .+ X*b,s .* w),y)",
+        "sum((y-X*b).^2)",
+        "sum(w .* (y-X*b).^2)",
+    ] {
+        let query = context.parse(&format!(
+            "X=external(cartpow(interval(-10,10),[67,2]))\ny=external(cartpow(interval(-10,10),67))\n\
+             w=external(cartpow(interval(0.5,2),67))\nb=elementof(cartpow(reals,2))\n\
+             a=elementof(reals)\ns=elementof(interval(0.5,2))\ninputs=(X,y,w,a,b,s)\noutputs={output}"),
+            None, None)?;
+        let fit = context.prepare_likelihood(&query, &["X".into(), "w".into(), "y".into()])?;
+        let design = context.prepare_likelihood(&fit.preparation, &["X".into(), "w".into()])?;
+        let options = EmitOptions::default();
+        let qr = design.preparation.compile(&options)?;
+        let response = design.score.compile(&options)?;
+        let score = fit.score.compile(&options)?;
+        check_summary_schemas(&qr, &response, &design.summaries)?;
+        check_summary_schemas(&response, &score, &fit.summaries)?;
+        assert!(!qr.inputs.iter().any(|field| field.name == "y"));
+        assert_eq!(response.inputs.len(), design.summaries.len() + 1);
+        assert_eq!(response.inputs[0].name, "y");
+        assert!(!design.score.source().contains("qr("));
+        assert!(!score.stablehlo.contains("tensor<67x"));
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_design_serves_two_distinct_responses() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let query = context.parse(
+        "X=external(cartpow(interval(-10,10),[67,2]))\ny=external(cartpow(interval(-10,10),67))\n\
+         z=external(cartpow(interval(-10,10),67))\nb=elementof(cartpow(reals,2))\n\
+         inputs=(X,y,z,b)\noutputs=(sum((y-X*b).^2),sum((z-X*b).^2))",
+        None,
+        None,
+    )?;
+    let fit = context.prepare_likelihood(&query, &["X".into(), "y".into(), "z".into()])?;
+    let design = context.prepare_likelihood(&fit.preparation, &["X".into()])?;
+    assert_eq!(design.preparation.source().matches("qr(").count(), 1);
+    let response = design.score.compile(&EmitOptions::default())?;
+    assert_eq!(response.inputs.len(), design.summaries.len() + 2);
+    assert_eq!(response.inputs[0].name, "y");
+    assert_eq!(response.inputs[1].name, "z");
+    Ok(())
+}

@@ -100,7 +100,8 @@ impl Cut<'_> {
                     // A previous preparation may itself be split into design
                     // and response. Keep summaries already available intact.
                     if b.synthetic
-                        && m.resolve(b.name).starts_with(PREFIX)
+                        && (m.resolve(b.name).starts_with(PREFIX)
+                            || m.resolve(b.name).starts_with(super::regression::DESIGN))
                         && data_only_cached(m, b.rhs, self.data, self.inputs, self.proofs)
                     {
                         result.input = true;

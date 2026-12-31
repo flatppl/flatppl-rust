@@ -1905,7 +1905,17 @@ fn try_prepare_likelihood(
     let boundary = query::promoted_input_names(&score);
     let mut proofs = HashMap::new();
     let fixed = fixed_qr::prepare(&mut score, &boundary, &allowed, &mut proofs);
-    let mut candidates = summary_bindings(&score).peekable();
+    // Only a second split can expose design factors. Newly created ones
+    // are internal to the current preparation, never extra score arguments.
+    let design = score.bindings().filter_map(|(_, b)| {
+        (b.synthetic
+            && score.resolve(b.name).starts_with(regression::DESIGN)
+            && m.binding_by_name(b.name)
+                .is_some_and(|id| m.binding(id).synthetic)
+            && !boundary.contains(&b.name))
+        .then_some((b.name, b.rhs))
+    });
+    let mut candidates = summary_bindings(&score).chain(design).peekable();
     if candidates.peek().is_none() {
         return Ok(None);
     }

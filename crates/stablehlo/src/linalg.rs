@@ -43,11 +43,8 @@ impl Emitter<'_> {
             }
             return Ok(self.matrix_complex_qr(input, m, n));
         }
-        // Small matrices do not repay a second pass. On GPU, rolled QR
-        // also loses more launch time than the smaller workspace saves.
-        let compact = m >= 64
-            && m >= 8 * n
-            && (self.target == crate::Target::Cpu || n <= MATRIX_UNROLL_LIMIT);
+        // Keep tall designs in rectangular workspace, including rolled GPU QR.
+        let compact = m >= 8 * n;
         let unroll_limit = match self.target {
             // Unrolling both QR passes pays off only for tall inputs.
             crate::Target::Cpu if m < 256 || n <= 4 => CPU_MATRIX_UNROLL_LIMIT,

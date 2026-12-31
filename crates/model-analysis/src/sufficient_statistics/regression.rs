@@ -1,6 +1,7 @@
 //! Fixed-design least squares, expressed with portable array operations.
 
 mod browser;
+mod projection;
 mod squares;
 pub use browser::browser_gaussian_regression;
 
@@ -467,12 +468,25 @@ fn regression_factor(m: &Module, id: NodeId, reducer: &Reducer) -> Option<Regres
 
 /// Name preparation intermediates without making them extra scoring inputs.
 pub(super) fn setup(m: &mut Module, expression: Expr) -> Expr {
+    named(m, expression, SETUP)
+}
+
+const SETUP: &str = "__likelihood_setup_";
+pub(super) const DESIGN: &str = "__likelihood_design_";
+const SHARED: &str = "__likelihood_shared_";
+
+fn named(m: &mut Module, expression: Expr, prefix: &str) -> Expr {
     let rhs = materialize(m, expression);
     let mut serial = 0;
     let name = loop {
-        let name = m.intern(&format!("__likelihood_setup_{serial}"));
-        if m.binding_by_name(name).is_none() {
+        let name = m.intern(&format!("{prefix}{serial}"));
+        let Some(bid) = m.binding_by_name(name) else {
             break name;
+        };
+        // Two responses may share a design. Compare references, never
+        // the defaults of promoted inputs or a hash of the supplied rows.
+        if prefix != SETUP && m.binding(bid).synthetic && m.structural_eq(rhs, m.binding(bid).rhs) {
+            return Expr::Node(local_ref(m, name));
         }
         serial += 1;
     };
@@ -735,6 +749,10 @@ fn compress(
             return None;
         }
     }
+    let reusable = reducer.preparing
+        && count > p + 1
+        && (!reducer.fixed(m, observed)
+            || design.offsets.iter().any(|&(x, _)| !reducer.fixed(m, x)));
     // Offset signs are part of the data graph, hence part of the cache key.
     let mut response = map("real", [Expr::Node(observed)]);
     for (offset, sign) in design.offsets {
@@ -752,10 +770,21 @@ fn compress(
         reducer.fallback = "a design that depends on a runtime input needs explicit preparation";
         return None;
     }
+    let fixed = |m: &mut Module, expr| {
+        if reusable {
+            named(m, expr, DESIGN)
+        } else {
+            setup(m, expr)
+        }
+    };
     let (inverse_center, relative_scales) = if let Some(scales) = row_scales {
-        let center = setup(m, op("maximum", [Expr::Node(scales.values)]));
+        let center = named(
+            m,
+            op("maximum", [Expr::Node(scales.values)]),
+            if reusable { SHARED } else { SETUP },
+        );
         let inverse = op("divide", [num(1.0), center.clone()]);
-        let relative = setup(
+        let relative = fixed(
             m,
             map("divide", [Expr::Node(scales.values), center.clone()]),
         );
@@ -767,7 +796,7 @@ fn compress(
             map("divide", [num(1.0), map("sqrt", [Expr::Node(weights)])]),
         );
         key.push(scales);
-        (None, Some(setup(m, Expr::Node(scales))))
+        (None, Some(fixed(m, Expr::Node(scales))))
     } else {
         (None, None)
     };
@@ -777,23 +806,34 @@ fn compress(
         .iter()
         .map(|&column| map("real", [Expr::Node(column)]))
         .collect::<Vec<_>>();
-    let matrix = setup(m, op("colstack", [vector(columns.clone())]));
+    let matrix = fixed(m, op("colstack", [vector(columns.clone())]));
+    let whiten = |column| match &relative_scales {
+        Some(s) => map("divide", [column, s.clone()]),
+        None => column,
+    };
+    // Keep the blocked one-shot factorization for baked data. Separate
+    // the design from a replaceable response for nested preparation.
+    let mut final_columns = columns.iter().cloned().map(whiten).collect::<Vec<_>>();
+    let staged = reusable.then(|| projection::DesignQr::new(m, &final_columns, count));
     let reference = if count <= p + 1 {
         op("fill", [num(0.0), Expr::Integer(p as i64)])
     } else {
-        let mut initial_columns = columns.clone();
-        initial_columns.push(response.clone());
-        let initial_scales = setup(m, safe_scales(column_scales(&initial_columns)));
-        let initial = setup(
-            m,
-            factor(
-                &initial_columns,
-                initial_scales.clone(),
-                observed,
-                count,
-                reducer,
-            ),
-        );
+        let (initial_scales, initial, shift) = if let Some(qr) = &staged {
+            let shift = projection::shift(m, &columns, response.clone());
+            let y = whiten(map("sub", [response.clone(), op("sum", [shift.clone()])]));
+            let scales = qr.scales(m, y.clone());
+            let initial = qr.augment(m, y, scales.clone(), false);
+            (scales, initial, Some(shift))
+        } else {
+            let mut initial_columns = columns.clone();
+            initial_columns.push(response.clone());
+            let scales = setup(m, safe_scales(column_scales(&initial_columns)));
+            let initial = setup(
+                m,
+                factor(&initial_columns, scales.clone(), observed, count, reducer),
+            );
+            (scales, initial, None)
+        };
         // Small pivots affect only the reference choice, never the model rank.
         // Use a conservative float32 rounding bound in both precisions.
         let threshold = num(8.0 * (p + 1) as f64 * f64::from(f32::EPSILON));
@@ -827,7 +867,7 @@ fn compress(
             )
         }));
         let solved = setup(m, op("linsolve", [triangular, rhs]));
-        vector((0..p).map(|j| {
+        let reference = vector((0..p).map(|j| {
             op(
                 "divide",
                 [
@@ -838,7 +878,11 @@ fn compress(
                     get(initial_scales.clone(), j),
                 ],
             )
-        }))
+        }));
+        match shift {
+            Some(shift) => op("add", [reference, shift]),
+            None => reference,
+        }
     };
     let proposed = setup(m, reference);
     let finite = op("lall", [map("isfinite", [proposed.clone()])]);
@@ -894,21 +938,24 @@ fn compress(
         m,
         op("sub", [response, op("mul", [matrix, reference.clone()])]),
     );
-    let mut final_columns = columns;
-    final_columns.push(residual);
-    if let Some(scales) = &relative_scales {
-        final_columns = final_columns
-            .into_iter()
-            .map(|column| map("divide", [column, scales.clone()]))
-            .collect();
-    }
-    let mut scale_fields = safe_scales(column_scales(&final_columns));
+    let residual = whiten(residual);
+    final_columns.push(residual.clone());
+    let mut scale_fields = match &staged {
+        Some(qr) => qr.scales(m, residual.clone()),
+        None => safe_scales(column_scales(&final_columns)),
+    };
     if let Some(inverse) = inverse_center {
         let correction = op(
             "sum",
             [map("log", [Expr::Node(row_scales.unwrap().values)])],
         );
-        scale_fields = op("cat", [scale_fields, vector([inverse, correction])]);
+        let normalization = vector([inverse, correction]);
+        let normalization = if reusable {
+            fixed(m, normalization)
+        } else {
+            normalization
+        };
+        scale_fields = op("cat", [scale_fields, normalization]);
     }
     let kind = if row_scales.is_some() {
         "weighted_regression_scales"
@@ -933,7 +980,10 @@ fn compress(
     } else {
         "regression_factor"
     };
-    let r = factor(&final_columns, scales.clone(), observed, count, reducer);
+    let r = match staged {
+        Some(qr) => qr.augment(m, residual, scales.clone(), true),
+        None => factor(&final_columns, scales.clone(), observed, count, reducer),
+    };
     let r = if reducer.preparing && count > p + 1 {
         match_residual_norm(m, r, final_columns[p].clone(), scales.clone(), count, p)
     } else {
