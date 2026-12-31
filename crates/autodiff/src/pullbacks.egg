@@ -461,10 +461,11 @@
 ; rounding error of count / rate - 1 by the total exposure.
 (constructor PoissonSlope (Expr Expr) Expr :unextractable)
 (rewrite (PoissonSlope count rate)
-  (Ternary "ifelse" (Unary "iszero" count) (Real -1.0)
-    (Ternary "ifelse" (Unary "isfinite" rate)
-      (Binary "divide" (Binary "sub" count rate) rate)
-      (Binary "sub" (Binary "divide" count rate) (Real 1.0)))) :ruleset pullbacks)
+  (Ternary "ifelse"
+    (Binary "lor" (Unary "iszero" count)
+      (Binary "land" (Unary "isinf" rate) (Unary "isfinite" (Unary "real" count))))
+    (Real -1.0)
+    (Binary "divide" (Binary "sub" count rate) rate)) :ruleset pullbacks)
 (rewrite (Pullback "Poisson log density" 2 0)
   (Ternary "ifelse" (CountAtLeast 0)
     (Binary "mul" (Bar) (PoissonSlope (Arg 1) (Arg 0)))
