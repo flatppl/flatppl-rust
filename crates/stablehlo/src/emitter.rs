@@ -215,7 +215,7 @@ pub struct Emitter<'m> {
     target: crate::Target,
     rules: crate::RulePolicy,
     /// The program is replayed over host batch axes after lowering.
-    host_batch: bool,
+    pub(crate) host_batch: bool,
     runtime_batch_rank: usize,
     runtime_status: Option<Value>,
     runtime_unmapped_check: bool,

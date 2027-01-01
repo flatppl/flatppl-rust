@@ -201,12 +201,12 @@ pub(crate) fn lower_onehot(
     Ok(e.convert(&hit, ElemKind::Real))
 }
 
-/// On CPU, avoid a full mask per scalar update once there are at least
-/// as many updates as cells. GPUs do better with the parallel masks.
+/// At high update density, avoid a full mask per update and batch lane.
+/// A single point on a GPU still benefits from parallel masks.
 pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, EmitError>> {
     use flatppl_core::{Dim, ScalarType};
 
-    if e.target() != crate::Target::Cpu || e.restrict_enzyme_compatible() {
+    if e.restrict_enzyme_compatible() || (e.target() == crate::Target::Gpu && !e.host_batch) {
         return None;
     }
     let Type::Array { shape, elem } = e.type_of(id)? else {
