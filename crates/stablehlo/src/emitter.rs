@@ -194,6 +194,59 @@ impl BoundTuple {
     }
 }
 
+/// A fresh frame only shadows the values it writes. The rest of the
+/// enclosing graph stays available without copying its entire SSA cache.
+#[derive(Clone, Default)]
+struct NodeMemo {
+    values: HashMap<NodeId, Value>,
+    frames: Vec<HashMap<NodeId, Option<Value>>>,
+}
+
+impl NodeMemo {
+    fn get(&self, id: &NodeId) -> Option<&Value> {
+        self.values.get(id)
+    }
+
+    fn contains_key(&self, id: &NodeId) -> bool {
+        self.values.contains_key(id)
+    }
+
+    fn enter(&mut self) {
+        self.frames.push(HashMap::new());
+    }
+
+    fn insert(&mut self, id: NodeId, value: Value) -> Option<Value> {
+        let old = self.values.insert(id, value);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.entry(id).or_insert_with(|| old.clone());
+        }
+        old
+    }
+
+    fn remove(&mut self, id: &NodeId) {
+        if let Some(old) = self.values.remove(id)
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.entry(*id).or_insert(Some(old));
+        }
+    }
+
+    fn leave(&mut self, keep: impl Fn(NodeId) -> bool) {
+        for (id, old) in self.frames.pop().expect("active memo frame") {
+            if let Some(previous) = old {
+                self.values.insert(id, previous);
+            } else if keep(id) {
+                // A retained value is still local to the enclosing frame.
+                if let Some(parent) = self.frames.last_mut() {
+                    parent.entry(id).or_insert(None);
+                }
+            } else {
+                self.values.remove(&id);
+            }
+        }
+    }
+}
+
 /// Emits textual StableHLO into an internal buffer while assigning fresh SSA
 /// names and tracking which FlatPDL [`NodeId`]s have already been lowered.
 #[derive(Clone)]
@@ -233,7 +286,7 @@ pub struct Emitter<'m> {
     /// point for a caller-bound leaf (a function/kernel argument's `NodeId`
     /// pre-bound to its `%argN` `Value` via [`Emitter::bind`]) before the body
     /// graph that references it is walked.
-    memo: HashMap<NodeId, Value>,
+    memo: NodeMemo,
     /// A caller-supplied value can replace the source expression. Memoized
     /// computations retain their definition, even if a sibling used them first.
     bound: HashSet<NodeId>,
@@ -334,7 +387,7 @@ impl<'m> Emitter<'m> {
             pooling_yields: false,
             integrating: false,
             next: 0,
-            memo: HashMap::new(),
+            memo: NodeMemo::default(),
             bound: HashSet::new(),
             scoped_types: HashMap::new(),
             scoped_inputs: HashMap::new(),
@@ -6860,6 +6913,29 @@ const NDTRI_Q2: [f64; 8] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flatppl_core::Idx;
+
+    #[test]
+    fn a_shared_aggregate_value_stays_in_its_enclosing_region() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let [arg, shared] = [0, 1].map(NodeId::from_usize);
+        let outer = e.scalar(1.0);
+        let inner = e.scalar(2.0);
+        e.memo.insert(arg, outer.clone());
+        e.memo.enter();
+        e.memo.remove(&arg);
+        e.memo.insert(arg, inner.clone());
+        e.memo.enter();
+        e.memo.insert(arg, outer.clone());
+        e.memo.insert(shared, inner.clone());
+        e.memo.leave(|id| id == shared);
+        assert_eq!(e.memo.get(&arg).unwrap().ssa, inner.ssa);
+        assert_eq!(e.memo.get(&shared).unwrap().ssa, inner.ssa);
+        e.memo.leave(|_| false);
+        assert_eq!(e.memo.get(&arg).unwrap().ssa, outer.ssa);
+        assert!(!e.memo.contains_key(&shared));
+    }
 
     #[test]
     fn loop_body_keeps_only_live_pure_results() {

@@ -216,7 +216,7 @@ impl Emitter<'_> {
         body: NodeId,
         bindings: Vec<(NodeId, Value)>,
     ) -> Result<Value, EmitError> {
-        let mut memo = self.memo.clone();
+        self.memo.enter();
         let columns = self.columns.clone();
         let mut dependent = bindings
             .iter()
@@ -249,14 +249,8 @@ impl Emitter<'_> {
         let result = self.lower_node(body);
         // The body emits into the same block. Keep values that the temporary
         // bindings cannot change so sibling aggregate scopes can reuse them.
-        if result.is_ok() {
-            for (id, changes) in dependent {
-                if !changes && let Some(value) = self.memo.get(&id) {
-                    memo.entry(id).or_insert_with(|| value.clone());
-                }
-            }
-        }
-        self.memo = memo;
+        self.memo
+            .leave(|id| result.is_ok() && dependent.get(&id) == Some(&false));
         self.columns = columns;
         result
     }
@@ -428,7 +422,7 @@ impl Emitter<'_> {
     ) -> Result<Components, EmitError> {
         // Region-local values must not escape through the node/column caches.
         // Captured query arguments retain their outer bindings.
-        let memo = self.memo.clone();
+        self.memo.enter();
         let columns = self.columns.clone();
         let inputs = self.scoped_inputs.clone();
         // A body can reach a scan through a self-reference. Its call frame
@@ -501,7 +495,7 @@ impl Emitter<'_> {
         } else {
             self.lower_components(body)
         };
-        self.memo = memo;
+        self.memo.leave(|_| false);
         self.columns = columns;
         self.scoped_inputs = inputs;
         self.scoped_types = previous_types;
