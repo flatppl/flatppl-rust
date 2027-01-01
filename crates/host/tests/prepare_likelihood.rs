@@ -1,6 +1,28 @@
 use flatppl_host::{Context, EmitOptions, Export, Schema};
 
 #[test]
+fn weighted_scalar_constructor_broadcasts_compile_before_and_after_preparation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let query = context.parse(
+        "a=elementof(interval(0.1,4.0))\nt=elementof(interval(-2.0,2.0))\n\
+         y=external(cartpow(interval(0.01,0.99),128))\nw=external(cartpow(interval(0.0,4.0),128))\n\
+         inputs=(y,w,a,t)\noutputs=sum(logdensityof.(Beta.(a,exp(t)),y) .* w)",
+        None,
+        None,
+    )?;
+    let plan = context.prepare_likelihood(&query, &["y".into(), "w".into()])?;
+    let deriv = [(
+        flatppl_host::DerivativeMode::Gradient,
+        vec!["a".into(), "t".into()],
+    )];
+    for score in [&query, &plan.score] {
+        score.compile_source(&EmitOptions::default(), None, true, &deriv)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn broadcast_scores_with_a_fixed_parameter_prepare_like_iid()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();

@@ -97,6 +97,31 @@ pub(crate) fn lower_held_measure(m: &mut Module, id: NodeId, op: CallHead) -> Op
             inputs: None,
         })));
     }
+    // A dotted scalar constructor has no axes (§04). Resolve it here,
+    // before replacing its parameters with untyped mapping arguments.
+    let measure = if let Some(inner) =
+        graph::expect_call(m, resolve_ref(m, measure).0, BuiltinId::Broadcast)
+        && let Some((&head, args)) = inner.args.split_first()
+        && let Node::Const(name) = *m.node(head)
+        && m.const_ref(head)
+            .and_then(CatalogueId::of_const)
+            .and_then(flatppl_infer::constructor_param_names_of)
+            .is_some()
+        && args
+            .iter()
+            .copied()
+            .chain(inner.named.iter().map(|arg| arg.value))
+            .all(|id| matches!(m.type_of(id), Some(Type::Scalar(_))))
+    {
+        m.alloc(Node::Call(Call {
+            head: CallHead::of_symbol(m, name),
+            args: args.to_vec().into(),
+            named: inner.named.clone(),
+            inputs: None,
+        }))
+    } else {
+        measure
+    };
     let (label, reference, point) = placeholder(m, cell);
     let query = m.alloc(Node::Call(Call {
         head: op,
