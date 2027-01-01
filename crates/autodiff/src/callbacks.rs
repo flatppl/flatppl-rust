@@ -49,7 +49,7 @@ pub(super) fn has_expansions(module: &Module) -> bool {
             && args.iter().any(|&arg| matches!(crate::pointwise_call(module, resolve_ref(module,arg).0), Some((BuiltinId::Invlogit | BuiltinId::Exp, ..) | (BuiltinId::Softmax, _, true)))) {
             return true;
         }
-        if normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some()
+        if crate::scaled_rows::candidate(module,id).is_some() || normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some()
             || matches!(crate::pointwise_call(module, id), Some((BuiltinId::BuiltinLogdensityof,[tag,..],true)) if module.const_ref(*tag) == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::MvNormal)))) {
             return true;
         }
@@ -149,6 +149,7 @@ impl Walker<'_> {
                             current
                         }
                     })
+                    .or_else(|| crate::scaled_rows::stack(self.module, current))
                     .or_else(|| selected_product(self.module, self.inputs, current))
                     .or_else(|| selected_link(self.module, self.inputs, current))
                     .or_else(|| expand_static_cells(self.module, self.inputs, current))

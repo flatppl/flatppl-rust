@@ -28,6 +28,7 @@ mod record;
 mod recurrence;
 mod rule_program;
 mod rules;
+mod scaled_rows;
 mod scan;
 mod source;
 mod spectral;
