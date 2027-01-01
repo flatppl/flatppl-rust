@@ -1,6 +1,6 @@
 //! Rule selection and extraction costs for the embedded Egglog catalogues.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
@@ -250,6 +250,7 @@ impl fmt::Display for RuleSelector {
 pub struct RulePolicy {
     disabled: Policy,
     pub(super) workload: crate::engine::Workload,
+    pub(super) input_batches: BTreeMap<String, Vec<u64>>,
 }
 
 impl Default for RulePolicy {
@@ -257,6 +258,7 @@ impl Default for RulePolicy {
         Self {
             disabled: Policy::Default,
             workload: crate::engine::REPEATED_QUERY,
+            input_batches: BTreeMap::new(),
         }
     }
 }
@@ -333,6 +335,7 @@ impl RulePolicy {
         Self {
             disabled: Policy::AllDisabled,
             workload: crate::engine::REPEATED_QUERY,
+            input_batches: BTreeMap::new(),
         }
     }
 
@@ -343,9 +346,15 @@ impl RulePolicy {
         self
     }
 
-    /// Expected calls sharing one setup. Batch lanes count separately.
+    /// Expected calls sharing one setup, before accounting for mapped indices.
     pub fn evaluations(&self) -> u64 {
         self.workload.evaluations
+    }
+
+    /// Host ABI batch extents, with singleton dimensions for shared axes.
+    #[doc(hidden)]
+    pub fn set_input_batch(&mut self, name: &str, shape: Vec<u64>) {
+        self.input_batches.insert(name.into(), shape);
     }
 
     /// Limit the total bytes in new precomputed lookup tables per extraction.

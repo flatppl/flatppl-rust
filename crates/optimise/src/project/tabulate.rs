@@ -196,7 +196,20 @@ impl Project<'_> {
         ))
     }
 
-    pub(super) fn tabulate(&mut self) {
+    // At most two indices. Zip their common axes and cross independent axes.
+    fn lookup_lanes(&self, lookup: &Lookup, batches: &HashMap<NodeId, &[u64]>) -> Option<i64> {
+        let mut shapes = lookup.indices.iter().filter_map(|&i| {
+            let node = flatppl_core::graph::resolve_ref(self.m, self.origins[i]).0;
+            batches.get(&node).copied()
+        });
+        let first = shapes.next()?;
+        let second = shapes.next().unwrap_or(first);
+        first.iter().zip(second).try_fold(1i64, |n, (&x, &y)| {
+            n.checked_mul(i64::try_from(x.max(y)).ok()?)
+        })
+    }
+
+    pub(super) fn tabulate(&mut self, rules: &RulePolicy) {
         use FactArg::{Call, Expr, Int, Str};
         let Profile::StableHlo { dtype, .. } = self.profile else {
             return;
@@ -204,6 +217,14 @@ impl Project<'_> {
         if self.tables.maps.is_empty() {
             return;
         }
+        let batches: HashMap<_, _> = rules
+            .input_batches
+            .iter()
+            .filter_map(|(name, shape)| {
+                let binding = self.m.alias_target(self.m.symbol(name)?)?;
+                Some((self.m.binding(binding).rhs, shape.as_slice()))
+            })
+            .collect();
         let mut mapped = HashMap::<usize, (usize, Lookup)>::new();
         let mut pending = Vec::new();
         'score: for &score in &self.tables.maps {
@@ -230,6 +251,18 @@ impl Project<'_> {
             let Some(domain) = domain else {
                 continue;
             };
+            // Charge the same lanes for the original reads and the new gather.
+            if !batches.is_empty()
+                && let Some(lanes) = self.lookup_lanes(&domain, &batches)
+            {
+                self.facts.push(fact("lookup-lanes", score, [Int(lanes)]));
+                for &arg in args {
+                    if matches!(&self.terms[arg], Term::Call(head, _) if head == "get" || head == "get0")
+                    {
+                        self.facts.push(fact("lookup-lanes", arg, [Int(lanes)]));
+                    }
+                }
+            }
             let table = self.terms.len();
             let op = op.strip_prefix("broadcast.").unwrap_or(op);
             pending.extend_from_slice(&inputs);

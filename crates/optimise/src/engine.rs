@@ -694,12 +694,13 @@ pub(super) struct Workload {
 }
 
 impl Workload {
-    fn cost(self, work: u64, fixed: bool) -> u64 {
-        work.saturating_mul(if fixed {
+    fn cost(self, work: u64, fixed: bool) -> u128 {
+        let count = if fixed {
             self.setup_weight
         } else {
             self.evaluations
-        })
+        };
+        u128::from(work) * u128::from(count)
     }
 }
 
@@ -976,7 +977,7 @@ impl ExecutionDag {
                         // Costs are nonnegative. Keep equality possible here
                         // so the original seed can still win a whole-plan tie.
                         if next == initial
-                            || self.costs[class][next] > cost
+                            || u128::from(self.costs[class][next]) > cost
                             || children(term).contains(&class)
                         {
                             continue;
@@ -1058,17 +1059,17 @@ impl ExecutionDag {
         })
     }
 
-    fn original_cost(&self, terms: &[Term], roots: &[usize]) -> u64 {
+    fn original_cost(&self, terms: &[Term], roots: &[usize]) -> u128 {
         let mut seen = vec![0; terms.len()];
         let mut pending = roots.to_vec();
-        let mut cost = 0u64;
+        let mut cost = 0u128;
         while let Some(id) = pending.pop() {
             if std::mem::replace(&mut seen[id], 1) != 0 {
                 continue;
             }
             if self.stages.is_none() {
                 let (class, choice) = self.original[id];
-                cost = cost.saturating_add(self.costs[class][choice]);
+                cost += u128::from(self.costs[class][choice]);
             }
             pending.extend(children(&terms[id]));
         }
@@ -1106,9 +1107,11 @@ impl ExecutionDag {
             }
         }
         let mut seed = self.tree_choices(costs, |class, choice| {
-            self.stages
-                .as_ref()
-                .is_none_or(|s| s.table_bytes[class] == 0 || s.witness[class] == choice)
+            self.stages.as_ref().is_none_or(|s| {
+                s.table_bytes[class] == 0
+                    || (s.table_bytes[class] <= s.workload.storage_bytes
+                        && s.witness[class] == choice)
+            })
         });
         if let Some(stages) = &self.stages {
             for (selected, &witness) in seed.iter_mut().zip(&stages.witness) {
@@ -1162,7 +1165,7 @@ impl ExecutionDag {
     /// Return the cost of the union of cones, and its child-first order.
     /// Terms such as `reverse(reverse(x))` can introduce cyclic e-classes,
     /// so a trial representative must first yield an acyclic query plan.
-    fn plan(&self, selected: &[usize], roots: &[usize]) -> Option<(u64, Vec<usize>)> {
+    fn plan(&self, selected: &[usize], roots: &[usize]) -> Option<(u128, Vec<usize>)> {
         #[derive(Clone, Copy, PartialEq)]
         enum Visit {
             Unseen,
@@ -1173,12 +1176,12 @@ impl ExecutionDag {
         let mut seen = vec![Visit::Unseen; selected.len()];
         let mut stack: Vec<_> = roots.iter().map(|&root| (root, false)).collect();
         let mut order = Vec::new();
-        let mut cost = 0u64;
+        let mut cost = 0u128;
         let mut storage = 0u64;
         while let Some((class, finish)) = stack.pop() {
             if finish {
                 let choice = selected[class];
-                let mut work = self.costs[class][choice];
+                let work = self.costs[class][choice];
                 seen[class] = Visit::Live;
                 if let Some(stages) = &self.stages {
                     let bytes = stages.table_bytes[class];
@@ -1196,9 +1199,11 @@ impl ExecutionDag {
                         // Synthetic tables must actually use their witness.
                         return None;
                     }
-                    work = stages.workload.cost(work, seen[class] == Visit::Fixed);
+                    cost = cost
+                        .saturating_add(stages.workload.cost(work, seen[class] == Visit::Fixed));
+                } else {
+                    cost += u128::from(work);
                 }
-                cost = cost.saturating_add(work);
                 order.push(class);
                 continue;
             }
@@ -1339,6 +1344,12 @@ impl CostModel {
                 element_bytes,
             });
         }
+        state.constructor_enodes("lookup-lanes", |row| {
+            if let Some(&class) = classes.get(&row.children[0]) {
+                let lanes = state.value_to_base::<i64>(row.children[1]).max(1) as u64;
+                elements[class] = elements[class].saturating_mul(lanes);
+            }
+        })?;
         state.constructor_enodes("fixed-selector", |row| {
             if let Some(&class) = classes.get(&row.children[1]) {
                 let width = state.value_to_base::<i64>(row.children[2]);

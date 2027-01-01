@@ -11,6 +11,10 @@ picked = full[[8, 3, 5]]
 ";
 
 fn optimise_output(source: &str) -> Option<Module> {
+    optimise_using(source, &RulePolicy::default())
+}
+
+fn optimise_using(source: &str, rules: &RulePolicy) -> Option<Module> {
     let mut module = flatppl_syntax::parse(source).unwrap();
     let diagnostics = flatppl_infer::infer(&mut module);
     assert!(
@@ -20,13 +24,14 @@ fn optimise_output(source: &str) -> Option<Module> {
         "{diagnostics:?}"
     );
     let output = module.intern("outputs");
-    optimise(
+    optimise_with_rules(
         &module,
         Some(&[output]),
         Profile::StableHlo {
             target: Target::Cpu,
             dtype: Dtype::F32,
         },
+        rules,
     )
 }
 
@@ -73,25 +78,17 @@ fn a_shared_exponential_remains_available_to_the_pullback() {
 
 #[test]
 fn setup_pays_only_when_the_query_reuses_the_table_and_it_fits() {
-    let mut m = flatppl_syntax::parse(
-        "t=[0.1,0.2,0.3,0.4]\ni=external(integers)\ninputs=i\noutputs=log(t[i])",
-    )
-    .unwrap();
-    flatppl_infer::infer(&mut m);
-    let out = m.intern("outputs");
+    let source = "t=[0.1,0.2,0.3,0.4]\ni=external(integers)\ninputs=i\noutputs=log(t[i])";
     let planned = |uses, bytes| {
-        let profile = Profile::StableHlo {
-            target: Target::Cpu,
-            dtype: Dtype::F32,
-        };
         let policy = RulePolicy::default()
             .with_evaluations(uses)
             .with_table_budget(bytes);
-        optimise_with_rules(&m, Some(&[out]), profile, &policy)
+        optimise_using(source, &policy)
             .is_some_and(|m| flatppl_flatpir::write(&m).contains("(broadcast log "))
     };
     assert!(!planned(1, 16));
     assert!(planned(32, 16));
+    assert!(planned(u64::MAX, 16));
     assert!(!planned(32, 15));
 }
 
@@ -142,6 +139,16 @@ fn two_sparse_reads_pay_for_one_table_together() {
     let out = optimise_output(source).expect("two calls of both reads save one log");
     let text = flatppl_flatpir::write(&out);
     assert!(!text.contains("(log "), "{text}");
+}
+
+#[test]
+fn oversized_table_does_not_prevent_sharing_a_smaller_one() {
+    let source = "t = [0.125, 0.25, 0.5]\ns = [0.1, 0.2, 0.3, 0.4]\n\
+                  i = external(integers)\nj = external(integers)\ninputs = (i, j)\n\
+                  outputs = (log(t[i]), log(get0(t, j)), log(s[i]))";
+    let out = optimise_using(source, &RulePolicy::default().with_table_budget(12)).unwrap();
+    let text = flatppl_flatpir::write(&out);
+    assert_eq!(text.matches("(log ").count(), 1, "{text}");
 }
 
 #[test]

@@ -14,6 +14,7 @@
 ; closed witness for the selected table and each of its operands.
 (relation table-range (Expr i64 i64))
 (relation baked-lookup (Expr Expr))
+(relation lookup-lanes (Expr i64))
 (rule ((baked-lookup score gather))
       ((union score gather))
   :ruleset sharing :name "sharing.map-before-lookup")

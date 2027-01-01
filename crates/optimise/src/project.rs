@@ -1654,7 +1654,7 @@ pub(super) fn optimise(
             }
         }
     }
-    project.tabulate();
+    project.tabulate(rules);
     let winners = engine::optimise(
         &mut project.terms,
         &roots,

@@ -161,33 +161,6 @@ pub fn emit_query(
             _ => None,
         })
         .collect();
-    // Fixed tables serve all lanes. Only count axes along which an input varies.
-    let batched;
-    let rules = if let Some(batch) = batch {
-        let calls = batch
-            .shape
-            .iter()
-            .enumerate()
-            .fold(rules.evaluations(), |n, (axis, &size)| {
-                if batch
-                    .input_axes
-                    .iter()
-                    .any(|row| matches!(row.get(axis), Some(Some(_))))
-                {
-                    n.saturating_mul(size)
-                } else {
-                    n
-                }
-            });
-        batched = rules.clone().with_evaluations(calls);
-        &batched
-    } else {
-        rules
-    };
-    if let Some((optimised, rhs)) = optimise_query_with_rules(&module, options, rules) {
-        module = optimised;
-        output_node = rhs;
-    }
     let roots = input_roots(&module, &names);
     let mut arguments = Vec::new();
     let mut inputs = Vec::new();
@@ -198,6 +171,34 @@ pub fn emit_query(
             name: name.clone(),
             value,
         });
+    }
+    // A lookup varies only along axes of its own indices. Use the flattened
+    // input positions, including any preceding record or tuple leaves.
+    let mut batched;
+    let extraction = if let Some(batch) = batch {
+        batched = rules.clone();
+        for field in &inputs {
+            if let Schema::Tensor { index, .. } = field.value
+                && arguments[index].elem == ElemKind::Int
+                && let Some(axes) = batch.input_axes.get(index)
+                && axes.iter().any(Option::is_some)
+            {
+                let shape = batch
+                    .shape
+                    .iter()
+                    .zip(axes)
+                    .map(|(&n, axis)| if axis.is_some() { n } else { 1 })
+                    .collect();
+                batched.set_input_batch(&field.name, shape);
+            }
+        }
+        &batched
+    } else {
+        rules
+    };
+    if let Some((optimised, rhs)) = optimise_query_with_rules(&module, options, extraction) {
+        module = optimised;
+        output_node = rhs;
     }
     let output_type = inferred(&module, output_node)?;
     let mut results = Vec::new();
