@@ -178,10 +178,20 @@ impl WeightedSum {
             (shift, total)
         };
         let total = emitter.name_adjoint("_ad_log_total", total);
+        // Share the two-column reduction with the primal. An infinite
+        // maximum absorbs the finite log1p correction at either sign.
+        if pair.is_some()
+            && let Some(&name) = emitter.names.get(&self.terms)
+            && let Some(binding) = emitter.module.binding_by_name(name)
+        {
+            let m = &mut emitter.module;
+            let value = tensor::broadcast(m, BuiltinId::Add, &[shift, total]);
+            m.set_binding_rhs(binding, value);
+        }
         let inverse_sum = inverse_sum.map(|d| emitter.name_adjoint("_ad_inverse_sum", d));
-        let pair_slopes = match (&self.layout, inverse_sum) {
-            (Layout::Rows(columns), Some(inverse)) if columns.len() == 2 => {
-                self.pair_slopes(emitter, columns, shift, total, inverse)
+        let pair_slopes = match (&self.layout, inverse_sum, pair) {
+            (Layout::Rows(columns), Some(inverse), Some(relative)) => {
+                self.pair_slopes(emitter, columns, shift, total, inverse, relative)
             }
             _ => None,
         };
@@ -205,7 +215,8 @@ impl WeightedSum {
         shift: NodeId,
         total: NodeId,
         inverse: NodeId,
-    ) -> Option<[(NodeId, NodeId); 2]> {
+        relative: NodeId,
+    ) -> Option<[PairSlope; 2]> {
         let term = |i| {
             let mut entries = self
                 .partials
@@ -238,12 +249,33 @@ impl WeightedSum {
         let tail = call(m, BuiltinId::Exp, &[ratio]);
         let s1 = call(m, BuiltinId::Ifelse, &[first, peak, tail]);
         let s2 = call(m, BuiltinId::Ifelse, &[first, tail, peak]);
-        Some([(columns[0], s1), (columns[1], s2)])
+        // The same comparison selects the normalized component masses.
+        let small = call(m, BuiltinId::Mul, &[relative, inverse]);
+        let d1 = call(m, BuiltinId::Ifelse, &[first, inverse, small]);
+        let d2 = call(m, BuiltinId::Ifelse, &[first, small, inverse]);
+        Some([
+            PairSlope {
+                cell: columns[0],
+                weight: s1,
+                density: d1,
+            },
+            PairSlope {
+                cell: columns[1],
+                weight: s2,
+                density: d2,
+            },
+        ])
     }
 }
 
+struct PairSlope {
+    cell: NodeId,
+    weight: NodeId,
+    density: NodeId,
+}
+
 pub(super) struct Shifted<'a> {
-    pair_slopes: Option<[(NodeId, NodeId); 2]>,
+    pair_slopes: Option<[PairSlope; 2]>,
     sum: &'a WeightedSum,
     inverse_sum: Option<NodeId>,
     pair: Option<NodeId>,
@@ -307,8 +339,15 @@ impl Shifted<'_> {
         forward: bool,
     ) -> Result<NodeId, Error> {
         let p = &self.sum.partials[slot];
-        if let (Some((cell, _)), Some([(a, da), (_, db)])) = (p.weighted, self.pair_slopes) {
-            let slope = if cell == a { da } else { db };
+        if let Some(pair) = &self.pair_slopes
+            && let Some(cell) = p.weighted.map(|(cell, _)| cell).or(p.numerator)
+            && let Some(partial) = pair.iter().find(|entry| entry.cell == cell)
+        {
+            let slope = if p.weighted.is_some() {
+                partial.weight
+            } else {
+                partial.density
+            };
             return Ok(tensor::broadcast(
                 &mut emitter.module,
                 BuiltinId::Mul,
