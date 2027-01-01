@@ -65,6 +65,21 @@ fn every_selector_kind_lowers_to_one_scatter_add() {
     }
 }
 
+#[test]
+fn a_scatter_keeps_its_local_add_when_neighbouring_expressions_pack() {
+    let source = "x = elementof(cartpow(reals, 4))
+        y = scatter([sin(x[1]), sin(x[2]), sin(x[3]), sin(x[4])], 4, [2, 4, 2, 1])
+        inputs = x
+        outputs = [exp(y[3]), exp(y[1]), exp(y[4]), exp(y[2])]";
+    for target in [Target::Cpu, Target::Gpu] {
+        let ir = emit_for(source, target).unwrap();
+        assert_eq!(ir.matches("stablehlo.sine ").count(), 1, "{ir}");
+        assert_eq!(ir.matches("stablehlo.exponential ").count(), 1, "{ir}");
+        assert_eq!(ir.matches("\"stablehlo.scatter\"").count(), 1, "{ir}");
+        assert!(ir.contains("stablehlo.add "), "{ir}");
+    }
+}
+
 /// One value at a fixed point is a select under a fixed mask.
 #[test]
 fn a_fixed_point_is_a_select_under_a_fixed_mask() {
