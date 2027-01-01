@@ -567,6 +567,8 @@ impl<'a> Project<'a> {
             return None;
         }
         let m = self.m;
+        // Keep the log-rate product visible through its support mask.
+        let rates = !self.linked.is_empty() && m.symbol("Poisson").is_some();
         // Keep shared cotangents visible through both arms of a mapped
         // select, even when the select itself has no link to rewrite.
         if let [op, _, _, _] = *c.args
@@ -574,7 +576,14 @@ impl<'a> Project<'a> {
             && builtin(m, c) == Some("broadcast")
             && matches!(m.node(op), Node::Const(s) if m.resolve(*s) == "ifelse")
         {
-            return Some("broadcast".to_owned());
+            return Some(
+                if rates {
+                    "broadcast.ifelse"
+                } else {
+                    "broadcast"
+                }
+                .into(),
+            );
         }
         if !(1..=3).contains(&c.args.len()) {
             return None;
@@ -582,6 +591,7 @@ impl<'a> Project<'a> {
         if let Some(name) = builtin(m, c) {
             match name {
                 "divide" if self.hlo() => {}
+                "exp" if rates => {}
                 "tile" | "splitblocks" if self.hlo() => {
                     let [_, size] = *c.args else {
                         return None;
@@ -638,6 +648,7 @@ impl<'a> Project<'a> {
                     if let Some(&op) = c.args.first()
                         && let Node::Const(op) = m.node(op)
                         && (matches!(m.resolve(*op), "abs" | "mul" | "pow")
+                            || (rates && matches!(m.resolve(*op), "exp" | "ge" | "sub"))
                             || (rewrites_source_laws(self.profile)
                                 && matches!(
                                     m.resolve(*op),
@@ -990,10 +1001,12 @@ impl<'a> Project<'a> {
         };
         // Distinct physical numeric operations may accumulate adjoints in different orders.
         // Keep a separate occurrence opaque, even when its operands are identical.
-        // Zero tests and literal differences have no value adjoints.
+        // Zero tests and literal differences have no value adjoints. After
+        // source AD the emitter interns exponentials by operand across roots.
         // Keep repeated links, records and scores visible to the portable
         // logit rewrites. Pre-AD projections have links disabled.
         let share = matches!(&term, Term::Call(head, _) if head == "iszero" || head == "broadcast.iszero")
+            || matches!(&term, Term::Call(head, _) if self.hlo() && matches!(head.as_str(), "exp" | "broadcast.exp"))
             || matches!(&term, Term::Call(head, _) if self.portable_links
                 && matches!(head.strip_prefix("broadcast.").unwrap_or(head),
                     "invlogit" | "record.fp" | "record.kp" | "density.Bernoulli" | "mapped.Bernoulli"
@@ -1090,7 +1103,7 @@ impl<'a> Project<'a> {
                         | "broadcast.density.Poisson"
                         | "broadcast.mapped.Poisson",
                         &[.., y],
-                    ) if !self.hlo() && fixed_counts::integer_counts(m, self.origins[y]) => {
+                    ) if fixed_counts::integer_counts(m, self.origins[y]) => {
                         self.facts.push(fact("discrete-counts", i, []));
                     }
                     ("interval", [low, high]) => {

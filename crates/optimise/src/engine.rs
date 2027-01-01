@@ -1035,7 +1035,14 @@ impl ExecutionDag {
             }
             let term = match &self.choices[class][selected[class]] {
                 Term::Call(name, args) => {
-                    Term::Call(name.clone(), args.iter().map(|&arg| ids[arg]).collect())
+                    // A joint call exposes a computation internal to its lowering
+                    // as its last child. Price that child once across roots, but
+                    // only rebuild it when another consumer actually reads it.
+                    let (name, args) = match name.strip_prefix("joint.") {
+                        Some(head) => (head, args.split_last()?.1),
+                        None => (name.as_str(), args.as_slice()),
+                    };
+                    Term::Call(name.into(), args.iter().map(|&arg| ids[arg]).collect())
                 }
                 term => term.clone(),
             };

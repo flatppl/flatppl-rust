@@ -3179,7 +3179,8 @@ fn continued_poisson_log_logpdf(
 /// [`poisson_logpdf`] is on [`continued_poisson_logpdf`].
 fn poisson_log_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let eta = p.get(e, "eta")?;
-    let zero = e.scalar(0.0);
+    // Match the source product's integer support test before widening.
+    let zero = e.int_value_const(0);
     let in_support = e.compare("GE", v, &zero);
     let in_support = match whole_count(e, v) {
         Some(whole) => e.and(&in_support, &whole),
@@ -3210,8 +3211,7 @@ fn poisson_log_score(
         let inf = e.inf(MlirTy::Scalar);
         let neg_inf = e.neg(&inf);
         let zero_rate = e.compare("EQ", eta, &neg_inf);
-        let outside = e.not(in_support);
-        let rate_eta = e.select(&outside, &zero, eta);
+        let rate_eta = e.select(in_support, eta, &zero);
         let rate = e.exp(&rate_eta);
         let neg_rate = e.neg(&rate);
         let overflow = e.compare("EQ", &rate, &inf);

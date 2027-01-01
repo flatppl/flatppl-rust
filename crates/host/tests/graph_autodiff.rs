@@ -399,3 +399,52 @@ fn poisson_score_difference_omits_only_the_relative_log_factorial() {
     let both = absolute.compile(&EmitOptions::default()).unwrap();
     assert!(both.stablehlo.contains("chlo.lgamma"));
 }
+
+#[test]
+fn poisson_log_link_shares_the_masked_rate_only_with_a_live_score() {
+    let source = "x=elementof(cartpow(reals,17))\ny=external(cartpow(integers,17))\n\
+                  inputs=(x,y)\ns=logdensityof(Poisson.(exp.(x)),y)\n";
+    let query = Context::default()
+        .parse(&format!("{source}outputs=s"), None, None)
+        .unwrap();
+    for (target, mode) in [
+        (Target::Cpu, DerivativeMode::Gradient),
+        (Target::Gpu, DerivativeMode::Jvp),
+    ] {
+        let options = EmitOptions {
+            target,
+            ..Default::default()
+        };
+        let value = query.compile(&options).unwrap().stablehlo;
+        let joint = query
+            .compile_source(&options, None, true, &[(mode, vec!["x".into()])])
+            .unwrap()
+            .stablehlo;
+        let exponentials = |ir: &str| ir.matches("stablehlo.exponential ").count();
+        assert_eq!(exponentials(&joint), exponentials(&value), "{joint}");
+    }
+    let slope = Context::default()
+        .parse(&format!("{source}outputs=gradient(s,x).x"), None, None)
+        .unwrap();
+    let ir = slope.compile(&EmitOptions::default()).unwrap().stablehlo;
+    assert!(ir.contains("stablehlo.exponential %arg0 "), "{ir}");
+}
+
+#[test]
+fn log_softmax_products_reuse_normalized_weights() {
+    let source = "x=elementof(cartpow(reals,17))\ninputs=x\noutputs=sum(logsoftmax(x))\n";
+    let query = Context::default().parse(source, None, None).unwrap();
+    for mode in [DerivativeMode::Vjp, DerivativeMode::Jvp] {
+        let ir = query
+            .compile_source(
+                &EmitOptions::default(),
+                None,
+                true,
+                &[(mode, vec!["x".into()])],
+            )
+            .unwrap()
+            .stablehlo;
+        assert_eq!(ir.matches("stablehlo.exponential ").count(), 1, "{ir}");
+        assert_eq!(ir.matches("applies stablehlo.maximum").count(), 1, "{ir}");
+    }
+}

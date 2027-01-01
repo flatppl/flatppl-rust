@@ -411,3 +411,20 @@ fn shared_cotangent_reaches_every_branch_of_a_mapped_select() {
     result.collect_referenced_names(outputs, &mut names);
     assert!(!names.contains(&result.symbol("u").unwrap()));
 }
+
+#[test]
+fn guarded_rate_competes_with_another_live_exponential() {
+    let source = "x=external(reals)\ny=external(integers)\ninputs=(x,y)\n\
+        score=builtin_logdensityof(Poisson, record(rate=exp(x)), y)\n\
+        slope=ifelse(y .>= 0, 1.0 * (y - exp(x)), 0.0)\n";
+    for (outputs, masked) in [("(slope,score)", true), ("(score,slope,exp(x))", false)] {
+        let module = optimise_output(&format!("{source}outputs={outputs}")).unwrap();
+        let text = flatppl_flatpir::write(&module);
+        let output = text.split_once("(%bind outputs ").unwrap().1;
+        if masked {
+            assert_eq!(output.matches("(ifelse ").count(), 2, "{output}");
+        } else {
+            assert!(output.contains("(%ref self slope)"), "{output}");
+        }
+    }
+}
