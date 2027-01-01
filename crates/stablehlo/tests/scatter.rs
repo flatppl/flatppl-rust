@@ -97,6 +97,22 @@ fn a_fixed_point_is_a_select_under_a_fixed_mask() {
     }
 }
 
+#[test]
+fn repeated_point_updates_share_one_literal_mask() {
+    let source = "x = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\n\
+                  outputs = scatter(x, 5, 3) .+ scatter(y, 5, 3)\n";
+    for target in [Target::Cpu, Target::Gpu] {
+        let ir = emit_for(source, target).unwrap();
+        assert_eq!(
+            ir.matches("dense<[false, false, true, false, false]>")
+                .count(),
+            1,
+            "{ir}"
+        );
+        assert!(!ir.contains("stablehlo.iota"), "{ir}");
+    }
+}
+
 /// One value at a runtime point is a select under a coordinate mask.
 #[test]
 fn a_runtime_point_is_a_masked_select() {

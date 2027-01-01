@@ -4823,13 +4823,8 @@ impl<'m> Emitter<'m> {
         {
             return value;
         }
-        let ssa = self.fresh();
         let ty = render_i1(&a.ty);
-        self.push(&format!(
-            "{ssa} = stablehlo.and {}, {} : {ty}",
-            a.ssa, b.ssa
-        ));
-        self.remember_axes(&ssa, self.axes_of(&a));
+        let ssa = self.pure_like(format!("stablehlo.and {}, {} : {ty}", a.ssa, b.ssa), &a);
         if a.elem == ElemKind::Bool && b.elem == ElemKind::Bool {
             self.remember_pointwise(
                 &ssa,
