@@ -105,15 +105,10 @@ fn design(m: &mut Module, r: &Reducer, mu: NodeId, n: u32) -> Option<Design> {
                             && (size(m, x, ScalarType::Real) == Some(n)
                                 || size(m, x, ScalarType::Integer) == Some(n))
                     })?;
-                    let col = result
-                        .columns
-                        .iter()
-                        .position(|&id| r.data_key(m, id) == r.data_key(m, x))
-                        .unwrap_or_else(|| {
-                            result.columns.push(x);
-                            result.columns.len() - 1
-                        });
-                    stack.push((beta, col + 1, negative));
+                    // Keep separate products separate. Adding coefficients
+                    // before multiplying by a small column can overflow.
+                    result.columns.push(x);
+                    stack.push((beta, result.columns.len(), negative));
                 }
                 _ => return None,
             }
@@ -484,38 +479,49 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
         .into_iter()
         .map(|b| shared(m, map("sub", [b, next()])))
         .collect::<Vec<_>>();
-    let mut residual = |start: Expr, i: usize| {
+    let mut residual = |m: &mut Module, start: Expr, i: usize, center: bool| {
         let row = slopes[i..]
             .iter()
             .map(|b| map("mul", [b.clone(), next()]))
             .collect::<Vec<_>>();
-        let mut v = map("sub", [start, next()]);
+        let response = next();
+        let mut v = shared(m, map("sub", [start.clone(), response.clone()]));
+        // TwoDiff retains a small response while large intercept and slope
+        // terms cancel, and a small intercept in the opposite arrangement.
+        let correction = (center && !row.is_empty()).then(|| {
+            let part = shared(m, map("sub", [start.clone(), v.clone()]));
+            let a = map("sub", [start, map("add", [v.clone(), part.clone()])]);
+            let b = map("sub", [part, response]);
+            map("add", [a, b])
+        });
         for value in row {
             v = map("add", [v, value])
         }
-        v
+        if let Some(low) = correction {
+            map("add", [v, low])
+        } else {
+            v
+        }
     };
-    let mut square = |x| {
+    // Halve before accumulation. The log-density can be representable
+    // even when the unscaled sum of squares is not.
+    let half_square = |m: &mut Module, x| {
         let z = shared(m, map("divide", [x, Expr::Node(sigma)]));
-        map("mul", [z.clone(), z])
+        map("mul", [map("mul", [num(0.5), z.clone()]), z])
     };
-    let location = residual(intercept, 0);
+    let location = residual(m, intercept, 0, true);
+    let location = residual(m, location, 0, false);
     // Mask a shared intercept before dividing. Its empty-cell quotient can
     // overflow even when every occupied cell is an exact fit.
-    let mut loss = square(map("ifelse", [empty, num(0.), residual(location, 0)]));
+    let mut loss = half_square(m, map("ifelse", [empty, num(0.), location]));
     for i in 0..p {
-        loss = map("add", [loss, square(residual(num(0.), i))]);
+        let v = residual(m, num(0.), i, false);
+        loss = map("add", [loss, half_square(m, v)]);
     }
     let total = op("sum", [map("mul", [counts, loss])]);
     let zero = materialize(m, num(0.));
     let anchor = r.anchor(m, f, &[(mu_name, zero), (sigma_name, sigma)], num(0.));
-    let score = op(
-        "sub",
-        [
-            op("mul", [num(f64::from(n)), anchor]),
-            op("mul", [num(0.5), total]),
-        ],
-    );
+    let score = op("sub", [op("mul", [num(f64::from(n)), anchor]), total]);
     let score = op("ifelse", [valid, score, op("neg", [Expr::Constant("inf")])]);
     r.count += g.groups as usize;
     r.rule = Some(("sparse grouped Gaussian regression", cells.report));
