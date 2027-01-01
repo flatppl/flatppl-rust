@@ -151,6 +151,30 @@ fn sum_of_fixed_updates_keeps_repeated_additions_scalar_on_cpu() {
 }
 
 #[test]
+fn dense_updates_gather_a_shared_term_in_destination_order() {
+    let terms = (1..=128)
+        .map(|i| {
+            format!(
+                "scatter(x[{i}] + v[{}], 128, {})",
+                (5 * i) % 128 + 1,
+                (7 * i) % 128 + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!(
+        "x = elementof(cartpow(reals, 128))\nv = sin.(x)\n\
+        inputs = x\noutputs = fill(0.0,128) + {terms}\n"
+    );
+    for target in [Target::Cpu, Target::Gpu] {
+        let ir = emit_for(&source, target).unwrap();
+        assert_eq!(ir.matches("stablehlo.add").count(), 1);
+        assert!(ir.contains("\"stablehlo.gather\""));
+        assert_eq!(ir.matches("stablehlo.select").count(), 1);
+    }
+}
+
+#[test]
 fn sum_with_a_runtime_position_keeps_its_mask() {
     let ir = emit(&point_updates("i")).unwrap();
     assert!(ir.contains("stablehlo.iota"), "{ir}");

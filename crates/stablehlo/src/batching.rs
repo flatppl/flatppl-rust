@@ -1216,6 +1216,33 @@ impl Emitter<'_> {
         Some((source?, indices))
     }
 
+    /// A dense scatter sum can read a different cell of the same computed
+    /// tensor in each update. Gather those cells in destination order, keeping
+    /// the final addition on the original side of each scalar expression.
+    pub(crate) fn gather_point_sums(&mut self, values: &[Value]) -> Option<Value> {
+        let mut left = Vec::with_capacity(values.len());
+        let mut right = Vec::with_capacity(values.len());
+        for v in values {
+            let Pointwise::Binary(op, a, b) = &self.pointwise.get(&v.ssa)?.op else {
+                return None;
+            };
+            if op != "stablehlo.add" {
+                return None;
+            }
+            left.push(a.clone());
+            right.push(b.clone());
+        }
+        if let Some((source, indices)) = self.static_selections(&right, false) {
+            let b = self.gather_selection(&source, &indices)?;
+            let a = self.vector(&left);
+            return Some(self.add(&a, &b));
+        }
+        let (source, indices) = self.static_selections(&left, false)?;
+        let a = self.gather_selection(&source, &indices)?;
+        let b = self.vector(&right);
+        Some(self.add(&a, &b))
+    }
+
     /// Assemble input selections directly. Computed sources keep their concat
     /// boundary, with selection provenance available to explicit reductions.
     pub(super) fn gather_input_selection(
@@ -1244,12 +1271,16 @@ impl Emitter<'_> {
         {
             return None;
         }
+        let gathered = self.gather_selection(source, indices)?;
+        Some(self.axes_view(&gathered, axes))
+    }
+
+    fn gather_selection(&mut self, source: &Value, indices: &[u64]) -> Option<Value> {
         let index = self.folded_constant(
             indices.iter().map(|&i| Scalar::Int(i as i64)).collect(),
             tensor(vec![Some(indices.len() as u64)]),
             Axes::default(),
         )?;
-        let gathered = self.gather_axis(source, &index, 0, 0);
-        Some(self.axes_view(&gathered, axes))
+        Some(self.gather_axis(source, &index, 0, 0))
     }
 }

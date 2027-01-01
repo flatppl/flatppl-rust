@@ -202,11 +202,11 @@ pub(crate) fn lower_onehot(
 }
 
 /// At high update density, avoid a full mask per update and batch lane.
-/// A single point on a GPU still benefits from parallel masks.
+/// Keep parallel masks on a single GPU lane unless a vector gather replaces the updates.
 pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, EmitError>> {
     use flatppl_core::{Dim, ScalarType};
 
-    if e.restrict_enzyme_compatible() || (e.target() == crate::Target::Gpu && !e.host_batch) {
+    if e.restrict_enzyme_compatible() {
         return None;
     }
     let Type::Array { shape, elem } = e.type_of(id)? else {
@@ -220,11 +220,14 @@ pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, Emi
         return None;
     }
     let mut terms = Vec::new();
-    point_terms(e, id, n, &mut HashSet::new(), &mut terms)?;
+    let has_zero = point_terms(e, id, n, &mut HashSet::new(), &mut terms)?;
     // Each binary sum has one fewer join than updates. For short sums
     // the masks often fuse better than a concatenation under batching.
     let updates = terms.len().div_ceil(2);
     if updates < n || updates < 128 {
+        return None;
+    }
+    if e.target() == crate::Target::Gpu && !e.host_batch && !has_zero {
         return None;
     }
     // Merge only overlapping cells. The postorder traversal keeps the
@@ -247,16 +250,20 @@ pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, Emi
         }
     }
     let values = stack.pop()?;
-    let distinct = values.len() > 1;
+    let add_zero = has_zero || values.len() > 1;
     let zero = e.scalar(0.0);
     let mut entries = vec![zero.clone(); n];
     for (index, value) in values {
         entries[index] = value;
     }
-    // At distinct positions every cell also receives a positive zero.
-    // Keep its effect on negative zero without materializing every mask.
-    let result = e.vector(&entries);
-    Some(Ok(if distinct {
+    let result = match e.gather_point_sums(&entries) {
+        Some(sums) => sums,
+        None if e.target() == crate::Target::Gpu && !e.host_batch => return None,
+        None => e.vector(&entries),
+    };
+    // A zero initializer or a contribution to a different cell adds +0.
+    // Preserve its effect on negative zero without materializing every mask.
+    Some(Ok(if add_zero {
         let is_zero = e.compare("EQ", &result, &zero);
         e.select(&is_zero, &zero, &result)
     } else {
@@ -265,13 +272,14 @@ pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, Emi
 }
 
 /// Each point contributes one (index, scalar) pair. None joins two sums.
+/// Return whether a literal zero vector also contributed to the sum.
 fn point_terms(
     e: &Emitter,
     id: NodeId,
     n: usize,
     seen: &mut HashSet<NodeId>,
     terms: &mut Vec<Option<(usize, NodeId)>>,
-) -> Option<()> {
+) -> Option<bool> {
     if e.bound_tensor(id).is_some() {
         return None;
     }
@@ -281,6 +289,18 @@ fn point_terms(
     match (call.head.builtin()?, call.args.as_ref()) {
         // The normal memoized lowering handles shared subtrees.
         (BuiltinId::Add, &[a, b]) => {
+            // A pullback can start from an explicit zero cotangent.
+            for (zero, rest) in [(a, b), (b, a)] {
+                if let Some(Node::Call(c)) = e.unbound_node(zero)
+                    && c.head.builtin() == Some(BuiltinId::Fill)
+                    && let &[v, len] = c.args.as_ref()
+                    && matches!(e.unbound_node(v), Some(Node::Lit(Scalar::Real(r))) if r.to_bits() == 0)
+                    && matches!(e.unbound_node(len), Some(Node::Lit(Scalar::Int(l))) if *l == n as i64)
+                {
+                    point_terms(e, rest, n, seen, terms)?;
+                    return Some(true);
+                }
+            }
             // Reject ordinary chains of vector additions before walking
             // every prefix of the chain.
             if ![a, b].iter().all(|&child| {
@@ -290,9 +310,10 @@ fn point_terms(
             {
                 return None;
             }
-            point_terms(e, a, n, seen, terms)?;
-            point_terms(e, b, n, seen, terms)?;
+            let left = point_terms(e, a, n, seen, terms)?;
+            let right = point_terms(e, b, n, seen, terms)?;
             terms.push(None);
+            Some(left || right)
         }
         (op @ (BuiltinId::Scatter | BuiltinId::Scatter0), &[value, size, index]) => {
             let (Node::Lit(Scalar::Int(size)), Node::Lit(Scalar::Int(i))) =
@@ -306,10 +327,10 @@ fn point_terms(
                 return None;
             }
             terms.push(Some((index, value)));
+            Some(false)
         }
-        _ => return None,
+        _ => None,
     }
-    Some(())
 }
 
 /// `scatter(values, size, selectors...)`: add each value at its selected position
