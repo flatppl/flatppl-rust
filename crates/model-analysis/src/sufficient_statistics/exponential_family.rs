@@ -210,9 +210,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr
         None => num(n as f64),
     };
     let x = Expr::Node(y);
-    let center = if family == "Exponential" {
-        num(0.0)
-    } else {
+    let center = {
         // The centre must follow the mass. Zero-weight outliers would
         // otherwise force cancellation against a distant anchor.
         let mean = if let Some(w) = weights {
@@ -241,14 +239,14 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr
         };
         r.summary_for(m, &keys, kind, op("sum", [weighted]))
     };
+    let delta = map("sub", [x.clone(), center.clone()]);
     if family == "Exponential" {
         return Some(op(
             "sub",
-            [base, op("mul", [rate?, sum("family_total", x)])],
+            [base, op("mul", [rate?, sum("family_delta", delta)])],
         ));
     }
     let logs = sum("family_logs", relative_log(x.clone(), center.clone()));
-    let delta = map("sub", [x.clone(), center.clone()]);
     let linear = |a, stat| op("mul", [op("sub", [a, num(1.0)]), stat]);
     Some(match family.as_str() {
         "Gamma" => op(

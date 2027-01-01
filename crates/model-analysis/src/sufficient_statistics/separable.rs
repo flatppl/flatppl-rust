@@ -342,6 +342,41 @@ fn scaled(t: &Term, sum: Expr) -> Expr {
     if t.negative { op("neg", [v]) } else { v }
 }
 
+// Subtract columns sharing a coefficient before summing. Even shifted
+// totals can lose a small row difference if the columns vary together.
+fn common_slope(r: &mut Reducer, m: &mut Module, terms: &[Term], n: usize) -> Option<Expr> {
+    let &[slope] = terms[0].scalars.as_slice() else {
+        return None;
+    };
+    let key = r.data_key(m, slope.id);
+    for t in terms {
+        let ([x], [a]) = (t.columns.as_slice(), t.scalars.as_slice()) else {
+            return None;
+        };
+        if x.divisor || a.divisor || r.data_key(m, a.id) != key {
+            return None;
+        }
+    }
+    let columns = terms.iter().map(|t| {
+        let x = Expr::Node(t.columns[0].id);
+        if t.negative { map("neg", [x]) } else { x }
+    });
+    let contrast = columns.clone().reduce(|a, b| map("add", [a, b]))?;
+    let data = materialize(m, contrast);
+    let mut total = r.summary(m, data, "product_sum", op("sum", [Expr::Node(data)]));
+    if range(r, m, slope.id).is_none() {
+        // For an infinite slope every original product must have the
+        // same nonzero sign, including terms that cancelled in the sum.
+        let direction = columns.map(signs).reduce(|a, b| {
+            let agree = map("gt", [map("mul", [a, b.clone()]), num(0.0)]);
+            map("ifelse", [agree, b, num(0.0)])
+        })?;
+        let direction = r.summary(m, data, "common_slope_signs", op("sum", [direction]));
+        total = with_limits(total, direction, slope.id, n);
+    }
+    Some(op("mul", [total, Expr::Node(slope.id)]))
+}
+
 // X' w and X' diag(w) Z reduce one or two live matrix products without
 // creating an n × p × q tensor. Keep the two coefficient vectors intact.
 fn contract(
@@ -514,13 +549,10 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr
                     .chain(&t.scalars)
                     .any(|f| range(r, m, f.id).is_none_or(|(lo, _)| lo < 0.0))
         })
-        && terms.iter().all(|t| {
-            t.designs.is_empty()
-                && !t.check_signs
-                && t.scalars
-                    .iter()
-                    .all(|f| t.columns.is_empty() || range(r, m, f.id).is_some())
-        });
+        && terms.iter().all(|t| t.designs.is_empty());
+    if center && let Some(score) = common_slope(r, m, &terms, n) {
+        return Some(score);
+    }
     let mut refs = Vec::new();
     let mut totals = Vec::new();
     for term in &mut terms {
@@ -545,24 +577,33 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr
         let total = if !term.designs.is_empty() {
             contract(r, m, term, key, data, n)
         } else if let Some(data) = data {
+            let direction = term
+                .check_signs
+                .then(|| r.summary_for(m, &key, "product_signs", op("sum", [signs(data.clone())])));
+            let limit = |v| match direction {
+                Some(direction) => with_limits(v, direction, term.scalars[0].id, n),
+                None => v,
+            };
             if center {
                 let base = r.summary_for(m, &key, "product_base", first(data.clone(), shape.len()));
-                refs.push(scaled(term, base.clone()));
-                r.summary_for(
+                let shifted = r.summary_for(
                     m,
                     &key,
                     "shifted_product_sum",
-                    op("sum", [map("sub", [data, base])]),
-                )
-            } else {
-                let total = r.summary_for(m, &key, "product_sum", op("sum", [data.clone()]));
-                if term.check_signs {
-                    let direction =
-                        r.summary_for(m, &key, "product_signs", op("sum", [signs(data)]));
-                    with_limits(total, direction, term.scalars[0].id, n)
-                } else {
-                    total
+                    op("sum", [map("sub", [data, base.clone()])]),
+                );
+                refs.push(scaled(term, limit(base)));
+                // Only the original column determines the infinite limit.
+                // A zero or opposite-signed shift must not change it.
+                if let [s] = term.scalars.as_mut_slice()
+                    && range(r, m, s.id).is_none()
+                {
+                    let c = Expr::Node(s.id);
+                    s.id = materialize(m, op("ifelse", [op("isfinite", [c.clone()]), c, num(0.0)]));
                 }
+                shifted
+            } else {
+                limit(r.summary_for(m, &key, "product_sum", op("sum", [data])))
             }
         } else if center {
             refs.push(scaled(term, num(1.0)));

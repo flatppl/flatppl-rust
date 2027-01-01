@@ -1216,3 +1216,48 @@ fn a_handwritten_count_score_keeps_the_log_factorials() -> Result<(), Box<dyn st
     assert!(context.prepare_likelihood(&query, &data).is_err());
     Ok(())
 }
+
+#[test]
+fn signed_columns_cancel_before_rounding_the_totals() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let options = EmitOptions {
+        dtype: flatppl_host::Dtype::F32,
+        ..Default::default()
+    };
+    for (domain, expr, summaries) in [
+        // At k=q=10^6 except q[64]+=1, both raw f32 totals round to
+        // 64e6. Prepare the contrast and its infinite-coefficient sign.
+        ("nonnegintegers", "real.(k) .* t .- real.(q) .* t", 2),
+        // Independent slopes need a reference, shifted total and sign each.
+        ("interval(-1e7,1e7)", "k .* t .- q .* u", 6),
+        // At r=2 a point near log(2)/2 needs its centred residual.
+        (
+            "interval(0.0,2.0)",
+            "q .* logdensityof.(Exponential(r),k)",
+            3,
+        ),
+    ] {
+        let query = context.parse(
+            &format!(
+                "k=external(cartpow({domain},64))
+            q=external(cartpow({domain},64))
+            t=elementof(reals)
+            u=elementof(reals)
+            r=elementof(interval(0.5,2.0))
+            inputs=(k,q,t,u,r)
+            outputs=sum({expr})"
+            ),
+            None,
+            None,
+        )?;
+        let parts = context.prepare_likelihood(&query, &["k".into(), "q".into()])?;
+        let prep = parts.preparation.compile(&options)?;
+        let score = parts.score.compile(&options)?;
+        assert!(
+            matches!(prep.output,Schema::Tensor{shape,..} if shape == [summaries]),
+            "{expr}"
+        );
+        assert!(!score.stablehlo.contains("tensor<64x"), "{expr}");
+    }
+    Ok(())
+}
