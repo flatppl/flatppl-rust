@@ -376,6 +376,30 @@ fn batched_boolean_guards_do_not_loop_over_rows() -> Result<(), Box<dyn std::err
 }
 
 #[test]
+fn gpu_affine_scans_batch_the_solved_offset() -> Result<(), Box<dyn std::error::Error>> {
+    let query = Context::default().parse(
+        "xs = external(cartpow(reals, 128))\na = elementof(reals)\n\
+         step(s, x, r) = r*s + x\ninputs = (a, xs)\noutputs = scan(step, 0.3, reverse(xs), a)",
+        None,
+        None,
+    )?;
+    let export = query.compile_batched(
+        &EmitOptions {
+            target: flatppl_host::Target::Gpu,
+            restrict_enzyme_compatible: false,
+            ..Default::default()
+        },
+        &BatchSpec {
+            shape: vec![3],
+            input_axes: vec![vec![Some(0)], vec![None]],
+        },
+    )?;
+    assert!(!export.stablehlo.contains("stablehlo.while"));
+    assert!(export.stablehlo.contains("tensor<3x128xf32>"));
+    Ok(())
+}
+
+#[test]
 fn batched_scan_keeps_one_time_loop() -> Result<(), Box<dyn std::error::Error>> {
     let query = Context::default().parse(
         "alpha = 0.5\nxs = external(cartpow(reals, 8))\nupdate(s, x) = tanh(alpha*s+x)\nstates = scan(update, 0.2, xs)\ninputs = (alpha, xs)\noutputs = sum(states)",

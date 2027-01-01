@@ -31,15 +31,16 @@ impl Emitter<'_> {
         let mut replay = TensorBatch {
             source: self,
             out: self.scratch_emitter(),
-            // Constants and static coordinate iotas are independent of host inputs.
-            // Exact RHS text also preserves nonfinite constant values.
+            // Read top-level definitions directly. Affine scans deliberately
+            // hide their zero offsets from CSE while solving the recurrence.
             invariants: self
-                .pure_ops
-                .iter()
-                .filter(|((rhs, _), _)| {
+                .body
+                .lines()
+                .filter(|line| line.starts_with('%'))
+                .filter_map(|line| line.split_once(" = "))
+                .filter(|(_, rhs)| {
                     rhs.starts_with("stablehlo.constant ") || rhs.starts_with("stablehlo.iota ")
                 })
-                .map(|((rhs, _), ssa)| (ssa.as_str(), rhs.as_str()))
                 .collect(),
             values: HashMap::new(),
             visiting: HashSet::new(),
