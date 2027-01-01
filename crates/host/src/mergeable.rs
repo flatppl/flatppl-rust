@@ -19,7 +19,7 @@ impl Context {
     /// Prepare selected independent observation vectors for parallel reduction.
     /// Each selected input must be a direct observation vector for scalar iid
     /// factors. Supported reductions include Normal, LogNormal, Gamma, interior
-    /// Beta, Exponential, Poisson, Bernoulli, small fixed-trial Binomial and
+    /// Beta, Exponential, Uniform, Poisson, Bernoulli, small fixed-trial Binomial and
     /// Geometric under the usual likelihood preparation domain checks.
     /// Unselected terms (such as a prior) are evaluated once, in the score.
     ///
