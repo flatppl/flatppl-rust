@@ -161,6 +161,29 @@ pub fn emit_query(
             _ => None,
         })
         .collect();
+    // Fixed tables serve all lanes. Only count axes along which an input varies.
+    let batched;
+    let rules = if let Some(batch) = batch {
+        let calls = batch
+            .shape
+            .iter()
+            .enumerate()
+            .fold(rules.evaluations(), |n, (axis, &size)| {
+                if batch
+                    .input_axes
+                    .iter()
+                    .any(|row| matches!(row.get(axis), Some(Some(_))))
+                {
+                    n.saturating_mul(size)
+                } else {
+                    n
+                }
+            });
+        batched = rules.clone().with_evaluations(calls);
+        &batched
+    } else {
+        rules
+    };
     if let Some((optimised, rhs)) = optimise_query_with_rules(&module, options, rules) {
         module = optimised;
         output_node = rhs;
@@ -373,7 +396,8 @@ pub(crate) fn emit_prepared(
     rules: &RulePolicy,
     chart_density: bool,
 ) -> Result<Export, EmitError> {
-    let preparation = emit_query(prepared.preparation, None, options, None, rules, false, &[])?;
+    let once = rules.clone().with_evaluations(1);
+    let preparation = emit_query(prepared.preparation, None, options, None, &once, false, &[])?;
     let outputs = match &preparation.output {
         Schema::Tuple { items } => items.as_slice(),
         single => std::slice::from_ref(single),

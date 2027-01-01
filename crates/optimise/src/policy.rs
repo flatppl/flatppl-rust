@@ -1,4 +1,4 @@
-//! Opt-out policy for the embedded Egglog catalogues.
+//! Rule selection and extraction costs for the embedded Egglog catalogues.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -245,9 +245,21 @@ impl fmt::Display for RuleSelector {
     }
 }
 
-/// An emission-local opt-out policy. Its default keeps all eligible rules.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RulePolicy(Policy);
+/// Emission-local rule selection and expected reuse of fixed work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RulePolicy {
+    disabled: Policy,
+    pub(super) workload: crate::engine::Workload,
+}
+
+impl Default for RulePolicy {
+    fn default() -> Self {
+        Self {
+            disabled: Policy::Default,
+            workload: crate::engine::REPEATED_QUERY,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum Policy {
@@ -310,25 +322,50 @@ impl RulePolicy {
         {
             Self::default()
         } else {
-            Self(Policy::Filtered(Arc::new(disabled)))
+            Self {
+                disabled: Policy::Filtered(Arc::new(disabled)),
+                ..Self::default()
+            }
         }
     }
 
     pub const fn all_disabled() -> Self {
-        Self(Policy::AllDisabled)
+        Self {
+            disabled: Policy::AllDisabled,
+            workload: crate::engine::REPEATED_QUERY,
+        }
+    }
+
+    /// Set the expected number of evaluations per setup, with a minimum of one.
+    /// The default assumes the smallest repeated workload, two evaluations.
+    pub fn with_evaluations(mut self, count: u64) -> Self {
+        self.workload.evaluations = count.max(1);
+        self
+    }
+
+    /// Expected calls sharing one setup. Batch lanes count separately.
+    pub fn evaluations(&self) -> u64 {
+        self.workload.evaluations
+    }
+
+    /// Limit the total bytes in new precomputed lookup tables per extraction.
+    pub fn with_table_budget(mut self, bytes: u64) -> Self {
+        self.workload.storage_bytes = bytes;
+        self
     }
 
     pub const fn is_all_disabled(&self) -> bool {
-        matches!(self.0, Policy::AllDisabled)
+        matches!(self.disabled, Policy::AllDisabled)
     }
 
+    /// Whether the rule catalogue is unchanged. Costs affect extraction only.
     pub const fn is_default(&self) -> bool {
-        matches!(self.0, Policy::Default)
+        matches!(self.disabled, Policy::Default)
     }
 
     /// Whether an authored rule is disabled directly or by its ruleset.
     pub fn disables_rule(&self, name: &str) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => {
                 disabled.rules.contains(name)
@@ -341,7 +378,7 @@ impl RulePolicy {
     }
 
     fn disables_rule_in_set(&self, name: &str, ruleset: &str) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => {
                 disabled.rules.contains(name) || disabled.rulesets.contains(ruleset)
@@ -351,7 +388,7 @@ impl RulePolicy {
     }
 
     pub fn disables_ruleset(&self, name: &str) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => disabled.rulesets.contains(name),
             Policy::AllDisabled => true,
@@ -363,7 +400,7 @@ impl RulePolicy {
     }
 
     pub fn disables_pass(&self, name: &str) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => disabled.passes.contains(name),
             Policy::AllDisabled => true,
@@ -371,7 +408,7 @@ impl RulePolicy {
     }
 
     pub fn disables_stage(&self, stage: crate::Stage) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => disabled.stages.contains(stage_name(stage)),
             Policy::AllDisabled => true,

@@ -72,6 +72,30 @@ fn a_shared_exponential_remains_available_to_the_pullback() {
 }
 
 #[test]
+fn setup_pays_only_when_the_query_reuses_the_table_and_it_fits() {
+    let mut m = flatppl_syntax::parse(
+        "t=[0.1,0.2,0.3,0.4]\ni=external(integers)\ninputs=i\noutputs=log(t[i])",
+    )
+    .unwrap();
+    flatppl_infer::infer(&mut m);
+    let out = m.intern("outputs");
+    let planned = |uses, bytes| {
+        let profile = Profile::StableHlo {
+            target: Target::Cpu,
+            dtype: Dtype::F32,
+        };
+        let policy = RulePolicy::default()
+            .with_evaluations(uses)
+            .with_table_budget(bytes);
+        optimise_with_rules(&m, Some(&[out]), profile, &policy)
+            .is_some_and(|m| flatppl_flatpir::write(&m).contains("(broadcast log "))
+    };
+    assert!(!planned(1, 16));
+    assert!(planned(32, 16));
+    assert!(!planned(32, 15));
+}
+
+#[test]
 fn log_lookup_pays_for_a_baked_table_once_and_keeps_the_live_index() {
     let model = |width, inputs, output| {
         format!(

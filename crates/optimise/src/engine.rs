@@ -427,7 +427,8 @@ fn optimise_query(
     if !saturated? {
         return Ok(None);
     }
-    let choices = graph.read(|state| ExecutionDag::read(&state, terms, facts, config))?;
+    let choices =
+        graph.read(|state| ExecutionDag::read(&state, terms, facts, config, policy.workload))?;
     Ok(choices.and_then(|dag| dag.improve(terms, roots, MAX_TRIAL_VISITS)))
 }
 
@@ -685,11 +686,11 @@ fn decode_term<'a, 'db: 'a>(
 
 /// Model repeated evaluation independently of the memory available to
 /// hold precomputed values. Use the minimum reuse of a repeated query.
-#[derive(Clone, Copy)]
-struct Workload {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Workload {
     setup_weight: u64,
-    evaluations: u64,
-    storage_bytes: u64,
+    pub(super) evaluations: u64,
+    pub(super) storage_bytes: u64,
 }
 
 impl Workload {
@@ -702,7 +703,7 @@ impl Workload {
     }
 }
 
-const REPEATED_QUERY: Workload = Workload {
+pub(super) const REPEATED_QUERY: Workload = Workload {
     setup_weight: 1,
     evaluations: 2,
     storage_bytes: 256 * 1024 * 1024,
@@ -731,6 +732,7 @@ impl ExecutionDag {
         terms: &[Term],
         facts: &[Fact],
         config: Catalogue,
+        workload: Workload,
     ) -> Result<Option<Self>, Error> {
         let mut original_values = Vec::with_capacity(terms.len());
         for term in terms {
@@ -887,7 +889,7 @@ impl ExecutionDag {
                         })
                 }))
         {
-            dag.analyse(dtype, &costs.elements, &literals, REPEATED_QUERY);
+            dag.analyse(dtype, &costs.elements, &literals, workload);
         }
         Ok(Some(dag))
     }

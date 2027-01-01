@@ -355,18 +355,30 @@ impl LoadedModule {
         prepare_fixed_data: bool,
         derivatives: &[(DerivativeMode, Vec<String>)],
     ) -> Result<Export, Diagnostic> {
+        self.compile_source_with_rules(
+            options,
+            batch,
+            prepare_fixed_data,
+            derivatives,
+            &RulePolicy::default(),
+        )
+    }
+
+    /// Apply source derivatives and cost the resulting query for the requested workload.
+    pub fn compile_source_with_rules(
+        &self,
+        options: &EmitOptions,
+        batch: Option<&BatchSpec>,
+        prepare_fixed_data: bool,
+        derivatives: &[(DerivativeMode, Vec<String>)],
+        rules: &RulePolicy,
+    ) -> Result<Export, Diagnostic> {
         let options = EmitOptions {
             source_derivative: true,
             restrict_enzyme_compatible: false,
             ..*options
         };
-        self.compile_export(
-            &options,
-            batch,
-            prepare_fixed_data,
-            &RulePolicy::default(),
-            derivatives,
-        )
+        self.compile_export(&options, batch, prepare_fixed_data, rules, derivatives)
     }
 
     fn compile_export(

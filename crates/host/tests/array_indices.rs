@@ -1,6 +1,32 @@
 use flatppl_host::{BatchSpec, Context, EmitOptions};
 
 #[test]
+fn mapped_indices_reuse_a_single_fixed_table() -> Result<(), Box<dyn std::error::Error>> {
+    let query = Context::default().parse(
+        "i=external(integers)\nt=[0.1,0.2,0.3,0.4]\ninputs=i\noutputs=log(t[i])",
+        None,
+        None,
+    )?;
+    let options = EmitOptions::default();
+    let batch = BatchSpec {
+        shape: vec![32],
+        input_axes: vec![vec![Some(0)]],
+    };
+    let once = flatppl_host::RulePolicy::default().with_evaluations(1);
+    let scalar = query.compile_with_rules(&options, &once)?;
+    assert!(scalar.stablehlo.contains("stablehlo.log "));
+    let mapped = query.compile_batched_with_rules(&options, &batch, &once)?;
+    assert!(
+        !mapped.stablehlo.contains("stablehlo.log "),
+        "{}",
+        mapped.stablehlo
+    );
+    let live = query.compile_batched_with_rules(&options, &batch, &once.with_table_budget(0))?;
+    assert!(live.stablehlo.contains("stablehlo.log "));
+    Ok(())
+}
+
+#[test]
 fn onehot_has_a_static_length_with_a_runtime_index() -> Result<(), Box<dyn std::error::Error>> {
     let query = Context::default().parse(
         "k = external(integers)\ninputs = k\noutputs = onehot(k, 3)",
