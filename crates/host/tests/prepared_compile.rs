@@ -1,6 +1,21 @@
 use flatppl_host::{BatchSpec, Context, Dtype, EmitOptions, Export, Schema, Target};
 
 #[test]
+fn fixed_count_vectors_keep_their_constant_density_terms() -> Result<(), Box<dyn std::error::Error>>
+{
+    let query = Context::default().parse(
+        "p=elementof(cartpow(posreals,2))\ninputs=p\n\
+         y=[sum([1,2,3]),sum([4,5,6])]\noutputs=logdensityof(Poisson.(p),y)",
+        None,
+        None,
+    )?;
+    let score = query.compile_prepared(&EmitOptions::default())?;
+    assert!(score.preparation.is_none());
+    assert!(!score.stablehlo.contains("chlo.lgamma"));
+    Ok(())
+}
+
+#[test]
 fn grouped_normal_scale_follows_the_scoring_target_in_inline_and_prepared_queries()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();

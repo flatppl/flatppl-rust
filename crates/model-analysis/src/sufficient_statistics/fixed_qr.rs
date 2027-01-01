@@ -83,7 +83,7 @@ fn reduction(op: &str) -> bool {
 }
 
 // A callable, conditional, empty broadcast or projection can leave a producer unused.
-fn evaluated_children(m: &Module, id: NodeId, call: &Call) -> usize {
+fn evaluated_children(m: &Module, id: NodeId, call: &Call, explicit: bool) -> usize {
     if let CallHead::User(callee) = call.head
         && matches!(
             graph::callee_member(m, callee),
@@ -106,6 +106,9 @@ fn evaluated_children(m: &Module, id: NodeId, call: &Call) -> usize {
     match op {
         // Only the first operand is unconditional. A broadcast starts with its head.
         "ifelse" | "land" | "lor" => 1 + usize::from(broadcast),
+        // Fixed observations let the emitter fold their normalizers. Pulling
+        // them into a score argument repeats that work on every evaluation.
+        "builtin_logdensityof" if !explicit => 0,
         "add"
         | "sub"
         | "mul"
@@ -352,7 +355,7 @@ impl Cut<'_> {
                 if call.inputs.is_none()
                     && !m.is_guarded_likelihood(id)
                     && !m.is_sample_result(id)
-                    && let count @ 1.. = evaluated_children(m, id, call) =>
+                    && let count @ 1.. = evaluated_children(m, id, call, !self.data.is_empty()) =>
             {
                 let children = m.node(id).children();
                 let mut updated = children.clone();
