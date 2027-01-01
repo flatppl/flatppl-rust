@@ -99,6 +99,23 @@ outputs = [mapped[4, :, :], mapped[1, :, :], mapped[4, :, :]]
 }
 
 #[test]
+fn long_permutations_of_computed_scalars_pack_as_one_gather() {
+    let slices = (0..16)
+        .map(|i| format!("y[{}]", (i * 7) % 13 + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ir = emit(&format!(
+        "x = elementof(cartpow(reals, 13))\ny = exp.(x)\n\
+        inputs = x\noutputs = [{slices}]\n"
+    ));
+    assert_eq!(ir.matches("\"stablehlo.gather\"").count(), 1);
+    assert!(
+        ir.contains("dense<[0, 7, 1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 0, 7, 1]>"),
+        "{ir}"
+    );
+}
+
+#[test]
 fn batched_input_vector_uses_one_ordered_gather() {
     let ir = emit(
         r#"

@@ -1031,7 +1031,7 @@ impl Emitter<'_> {
         if let Some((source, indices)) = &selection {
             let mut axes = self.axes_of(&elems[0]);
             axes.layers.insert(0, 1);
-            if let Some(value) = self.gather_input_selection(source, indices, axes) {
+            if let Some(value) = self.assemble_selection(source, indices, axes) {
                 return value;
             }
         }
@@ -1104,7 +1104,7 @@ impl Emitter<'_> {
                 let block =
                     self.static_selections(&parts[..len], true)
                         .and_then(|(source, indices)| {
-                            self.gather_input_selection(&source, &indices, axes.clone())
+                            self.assemble_selection(&source, &indices, axes.clone())
                         });
                 (len, block)
             } else if self.target == crate::Target::Cpu
@@ -1243,14 +1243,24 @@ impl Emitter<'_> {
         Some(self.add(&a, &b))
     }
 
-    /// Assemble input selections directly. Computed sources keep their concat
-    /// boundary, with selection provenance available to explicit reductions.
-    pub(super) fn gather_input_selection(
+    /// Gather from inputs or long vectors of scalar views. Short computed
+    /// selections keep their concat boundary for reduction packing.
+    pub(super) fn assemble_selection(
         &mut self,
         source: &Value,
         indices: &[u64],
         axes: Axes,
     ) -> Option<Value> {
+        let long_vector =
+            !self.restrict_enzyme_compatible && axes.layers == [1] && indices.len() >= 16;
+        if !long_vector && !self.is_input_view(source) {
+            return None;
+        }
+        let gathered = self.gather_selection(source, indices)?;
+        Some(self.axes_view(&gathered, axes))
+    }
+
+    fn is_input_view(&self, source: &Value) -> bool {
         let mut root = source;
         while let Some(pointwise::Producer {
             op: Pointwise::Reshape(input),
@@ -1258,21 +1268,15 @@ impl Emitter<'_> {
         }) = self.pointwise.get(&root.ssa)
         {
             if input.ty != root.ty {
-                return None;
+                return false;
             }
             root = input;
         }
         // Mode builders reserve %argN for ABI inputs. Generated operations and
         // region arguments use numeric names, so bind() alone proves nothing.
-        if !root
-            .ssa
+        root.ssa
             .strip_prefix("%arg")
             .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
-        {
-            return None;
-        }
-        let gathered = self.gather_selection(source, indices)?;
-        Some(self.axes_view(&gathered, axes))
     }
 
     fn gather_selection(&mut self, source: &Value, indices: &[u64]) -> Option<Value> {
