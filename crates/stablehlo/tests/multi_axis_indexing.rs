@@ -95,6 +95,19 @@ fn matrix_selection_flows_through_batched_aggregation() {
 }
 
 #[test]
+fn mapped_indices_stay_separate_when_their_flat_offset_would_overflow() {
+    let ir = emit(
+        "matrix = external(cartpow(reals, [50000, 50000]))\n\
+         indices = external(cartpow(integers, 3))\n\
+         read(i) = matrix[i, i]\n\
+         inputs = (matrix, indices)\noutputs = read.(indices)\n",
+    )
+    .expect("each coordinate fits in i32");
+    assert!(!ir.contains("tensor<2500000000xf32>"), "{ir}");
+    assert_eq!(ir.matches("\"stablehlo.gather\"").count(), 2, "{ir}");
+}
+
+#[test]
 fn vector_selector_can_replace_a_later_axis() {
     let ir = emit(
         "flatppl_compat = \"0.1\"\n\
