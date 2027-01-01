@@ -151,6 +151,18 @@ fn sum_of_fixed_updates_keeps_repeated_additions_scalar_on_cpu() {
 }
 
 #[test]
+fn short_dense_updates_gather_direct_reads() {
+    let terms = (1..=64)
+        .map(|i| format!("scatter(x[{i}], 64, {})", (7 * i) % 64 + 1))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!("x = elementof(cartpow(reals, 64))\ninputs = x\noutputs = {terms}\n");
+    let ir = emit(&source).unwrap();
+    assert!(ir.contains("\"stablehlo.gather\""));
+    assert_eq!(ir.matches("stablehlo.select").count(), 1);
+}
+
+#[test]
 fn dense_updates_gather_a_shared_term_in_destination_order() {
     let terms = (1..=128)
         .map(|i| {

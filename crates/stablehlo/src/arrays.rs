@@ -221,10 +221,19 @@ pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, Emi
     }
     let mut terms = Vec::new();
     let has_zero = point_terms(e, id, n, &mut HashSet::new(), &mut terms)?;
-    // Each binary sum has one fewer join than updates. For short sums
-    // the masks often fuse better than a concatenation under batching.
+    // Each binary sum has one fewer join than updates. For short sums,
+    // a mask fuses better than a concatenation of computed expressions.
+    // Direct reads can instead become one gather.
     let updates = terms.len().div_ceil(2);
-    if updates < n || updates < 128 {
+    if updates < n || updates < 64 {
+        return None;
+    }
+    if updates < 128
+        && !terms.iter().flatten().all(|&(_, v)| {
+            matches!(e.unbound_node(v), Some(Node::Call(c))
+                if matches!(c.head.builtin(), Some(BuiltinId::Get | BuiltinId::Get0)))
+        })
+    {
         return None;
     }
     if e.target() == crate::Target::Gpu && !e.host_batch && !has_zero {
