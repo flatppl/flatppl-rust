@@ -8,18 +8,18 @@ use flatppl_core::{Module, NodeId, ScalarType};
 
 /// Sum over the original labels. Scatter has the same index origin and
 /// bounds checks as the gather in the score, including repeated labels.
-struct Groups {
-    groups: u32,
-    indices: NodeId,
-    origin: i64,
+pub(super) struct Groups {
+    pub groups: u32,
+    pub indices: NodeId,
+    pub origin: i64,
 }
 
 // The correction pass needs at least three reliable bits per f32
 // scatter. Beyond eight passes direct evaluation is preferable.
-const MAX_ROWS: u32 = 1 << 21;
+pub(super) const MAX_ROWS: u32 = 1 << 21;
 
 impl Groups {
-    fn sum(&self, x: Expr) -> Expr {
+    pub(super) fn sum(&self, x: Expr) -> Expr {
         op(
             if self.origin == 0 {
                 "scatter0"
@@ -34,14 +34,14 @@ impl Groups {
         )
     }
 
-    fn rows(&self, x: Expr) -> Expr {
+    pub(super) fn rows(&self, x: Expr) -> Expr {
         op(
             if self.origin == 0 { "get0" } else { "get" },
             [x, Expr::Node(self.indices)],
         )
     }
 
-    fn key(&self, m: &mut Module) -> [NodeId; 3] {
+    pub(super) fn key(&self, m: &mut Module) -> [NodeId; 3] {
         [
             self.indices,
             materialize(m, Expr::Integer(self.groups.into())),
@@ -49,7 +49,7 @@ impl Groups {
         ]
     }
 
-    fn counts(&self, m: &mut Module, r: &mut Reducer, n: u32) -> Expr {
+    pub(super) fn counts(&self, m: &mut Module, r: &mut Reducer, n: u32) -> Expr {
         let key = self.key(m);
         r.summary_for(
             m,
@@ -59,10 +59,8 @@ impl Groups {
         )
     }
 
-    /// Keep a residual mean relative to a representable centre. Computing
-    /// the second moment from raw squared data loses small within-group spreads.
-    /// Use a unit denominator for empty groups, including holes in the labels.
-    fn center(&self, m: &mut Module, data: Expr, counts: Expr, rows: u32) -> (Expr, Expr, Expr) {
+    // Use a unit denominator for empty groups, including holes in the labels.
+    pub(super) fn mean(&self, m: &mut Module, data: Expr, counts: Expr, rows: u32) -> (Expr, Expr) {
         // Divide after the scatter. Otherwise a backend can add each tiny
         // correction straight to the old centre and lose the entire update.
         let empty = map("iszero", [counts.clone()]);
@@ -77,8 +75,21 @@ impl Groups {
             let update = average(shift(center.clone()));
             center = shared(m, op("add", [center, update]));
         }
-        let residual = shared(m, shift(center.clone()));
-        let offset = shared(m, average(residual.clone()));
+        (center, n)
+    }
+
+    /// Keep a residual mean relative to a representable centre. Computing
+    /// the second moment from raw squared data loses small within-group spreads.
+    pub(super) fn center(
+        &self,
+        m: &mut Module,
+        data: Expr,
+        counts: Expr,
+        rows: u32,
+    ) -> (Expr, Expr, Expr) {
+        let (center, n) = self.mean(m, data.clone(), counts, rows);
+        let residual = shared(m, map("sub", [data, self.rows(center.clone())]));
+        let offset = shared(m, map("divide", [self.sum(residual.clone()), n]));
         let centered = shared(m, map("sub", [residual, self.rows(offset.clone())]));
         (center, offset, centered)
     }

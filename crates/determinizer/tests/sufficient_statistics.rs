@@ -381,7 +381,7 @@ fn runtime_positive_ranges_and_partition_identity_preserve_ordinary_fallbacks() 
             "interval(.01,10)",
             "g",
             64,
-            131072,
+            2097153,
         ),
     ] {
         let source = format!(
@@ -1455,6 +1455,31 @@ fn interchange_sums_only_the_prepared_matrix_axis() {
             "{text}"
         );
         assert!(prepare_likelihood(&query, &["b".into()]).is_err());
+    }
+}
+
+#[test]
+fn indicators_over_a_label_axis_scatter_only_independent_updates() {
+    let source = "x=external(cartpow(reals,16))\ng=external(cartpow(integers,16))\na=elementof(cartpow(reals,4))\ninputs=(x,g,a)\noutputs=";
+    for expr in [
+        "broadcast(j -> sum(ifelse.(g .== j,x,0.0)),indicesof(a))",
+        "broadcast(j -> sum(j .== g),indicesof0(a))",
+        "broadcast((j,w) -> sum(ifelse.(g .== j,w,0.0)),indicesof(a),[x])",
+    ] {
+        let query = lower(&format!("{source}{expr}"), true);
+        let text = flatppl_syntax::print(&query);
+        assert!(
+            text.contains("scatter") && text.contains("ifelse"),
+            "{text}"
+        );
+        assert_eq!(inputs(&query), ["x", "g", "a"]);
+    }
+    for expr in [
+        "broadcast(j -> sum(ifelse.(g .== j,x .+ j,0.0)),indicesof(a))",
+        "broadcast(j -> sum(g .== j),g)",
+    ] {
+        let mut query = lower(&format!("{source}{expr}"), false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut query), 0);
     }
 }
 

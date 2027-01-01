@@ -236,34 +236,16 @@ fn runtime_bernoulli(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
     if !r.preparing || m.resolve(f.constructor) != "Bernoulli" {
         return None;
     }
-    let [(name, probability)] = *f.parameters else {
+    let partition = super::runtime_partition::Partition::new(m, f, r, ScalarType::Boolean)?;
+    let [(name, array, true)] = *partition.parameters else {
         return None;
     };
-    let (array, indices, origin) = gather_parts(m, probability, r)?;
-    let vector_size = |id, kind| match m.type_of(id)? {
-        Type::Array { shape, elem } if **elem == Type::Scalar(kind) => match **shape {
-            [Dim::Static(size)] => Some(size),
-            _ => None,
-        },
-        _ => None,
-    };
-    let groups = vector_size(array, ScalarType::Real)?;
-    let count = vector_size(indices, ScalarType::Integer)?;
-    // Bound scoring code size and keep both counts and half-integer edges
-    // exact in the native integer and real types of either precision.
-    if !(1..=64).contains(&groups)
-        || count < 2
-        || groups >= count
-        || count > i32::MAX as u32
-        || vector_size(f.observed, ScalarType::Boolean)? != count
-        || !r.data_only(m, indices)
-        || !r.data_only(m, f.observed)
-        || fixed_indices(m, indices, r).is_some()
+    if partition.labels.groups >= partition.count
+        || (partition.labels.groups > 64 && 2 * partition.labels.groups >= partition.count)
     {
         return None;
     }
-    let size = materialize(m, Expr::Integer(i64::from(groups)));
-    let counts = runtime_bernoulli_counts(r, m, f.observed, indices, origin, groups);
+    let counts = runtime_bernoulli_counts(r, m, f.observed, &partition);
     let p = op("get", [Expr::Held(0), Expr::Local]);
     let index = op("mul", [Expr::Integer(2), Expr::Local]);
     let failures = op(
@@ -275,10 +257,7 @@ fn runtime_bernoulli(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
     let yes = super::weighted_bernoulli(m, name, p, successes, true);
     let terms = super::multivariate::held_cells(
         op("add", [no, yes]),
-        op(
-            "indicesof",
-            [op("fill", [Expr::Integer(0), Expr::Node(size)])],
-        ),
+        partition.axes(),
         [Expr::Node(array), counts],
     );
     r.count += 1;
@@ -290,44 +269,14 @@ pub(super) fn runtime_bernoulli_counts(
     r: &mut Reducer,
     m: &mut Module,
     observed: NodeId,
-    indices: NodeId,
-    origin: i64,
-    groups: u32,
+    partition: &super::runtime_partition::Partition,
 ) -> Expr {
-    let size = materialize(m, Expr::Integer(i64::from(groups)));
-    let base = materialize(m, Expr::Integer(origin));
-    // Validate before subtracting the origin, including extreme input labels.
-    let labels = op(
-        if origin == 0 {
-            "indicesof0"
-        } else {
-            "indicesof"
-        },
-        [op("fill", [Expr::Integer(0), Expr::Node(size)])],
-    );
-    let checked = op(
-        if origin == 0 { "get0" } else { "get" },
-        [labels, Expr::Node(indices)],
-    );
-    let code = map(
-        "add",
-        [
-            map(
-                "mul",
-                [map("sub", [checked, Expr::Node(base)]), Expr::Integer(2)],
-            ),
-            map("integer", [Expr::Node(observed)]),
-        ],
-    );
-    let edges = op(
-        "vector",
-        (0..=2 * groups).map(|i| Expr::Number(f64::from(i) - 0.5)),
-    );
+    let keys = partition.keys(m, observed);
     r.summary_for(
         m,
-        &[observed, indices, size, base],
+        &keys,
         "runtime_bernoulli_counts",
-        op("bincounts", [edges, code]),
+        partition.outcomes(2, map("integer", [Expr::Node(observed)])),
     )
 }
 

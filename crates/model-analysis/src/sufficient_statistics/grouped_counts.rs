@@ -26,7 +26,7 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
         return geometric(r, m, f, &partition);
     }
     let (counts, outcomes, trials) = binomial_counts(r, m, f, &partition)?;
-    let bins = partition.groups * outcomes;
+    let bins = partition.labels.groups * outcomes;
     let axes = op(
         "indicesof",
         [op(
@@ -106,10 +106,10 @@ pub(super) fn binomial_counts(
         return None;
     }
     let outcomes = trials as u32 + 2;
-    if partition.groups * outcomes > 256 {
+    let bins = partition.labels.groups.checked_mul(outcomes)?;
+    if bins > 256 && bins >= partition.count {
         return None;
     }
-    let checked = partition.checked(m);
     // One extra outcome holds every off-support integer. Clamp before adding
     // the group code, so i64 extremes never overflow integer arithmetic.
     let y = Expr::Node(f.observed);
@@ -121,33 +121,13 @@ pub(super) fn binomial_counts(
         ],
     );
     let outcome = map("ifelse", [supported, y, Expr::Integer(trials + 1)]);
-    let code = map(
-        "add",
-        [
-            map(
-                "mul",
-                [
-                    map("sub", [checked, Expr::Integer(1)]),
-                    Expr::Integer(i64::from(outcomes)),
-                ],
-            ),
-            outcome,
-        ],
-    );
     let mut keys = partition.keys(m, f.observed).to_vec();
     keys.push(materialize(m, Expr::Integer(trials)));
-    let bins = partition.groups * outcomes;
     let counts = r.summary_for(
         m,
         &keys,
         "runtime_binomial_outcomes",
-        op(
-            "bincounts",
-            [
-                op("vector", (0..=bins).map(|i| num(f64::from(i) - 0.5))),
-                code,
-            ],
-        ),
+        partition.outcomes(outcomes, outcome),
     );
     Some((counts, outcomes, trials))
 }
@@ -174,53 +154,16 @@ fn geometric(
         return None;
     }
     let keys = partition.keys(m, f.observed);
-    let checked = partition.checked(m);
-    let counts = partition.counts(r, m, checked.clone());
-    let valid = map("ge", [Expr::Node(f.observed), Expr::Integer(0)]);
-    let all_valid = r.summary(
-        m,
-        f.observed,
-        "count_nonnegative",
-        op("lall", [valid.clone()]),
-    );
-    let supported_counts = super::regression::setup(
-        m,
-        op(
-            "bincounts",
-            [
-                op(
-                    "vector",
-                    (0..=partition.groups).map(|i| num(f64::from(i) + 0.5)),
-                ),
-                map("ifelse", [valid.clone(), checked.clone(), Expr::Integer(0)]),
-            ],
-        ),
-    );
-    let safe = map(
-        "ifelse",
-        [valid.clone(), Expr::Node(f.observed), Expr::Integer(0)],
-    );
-    let mask = map("equal", [Expr::Held(0), Expr::Local]);
+    let counts = partition.counts(r, m);
+    let (all_valid, supported_counts, safe) = supported_rows(r, m, f, partition);
+    let totals = partition.sum(map("real", [safe]));
     let statistics = r.summary_for(
         m,
         &keys,
         "runtime_geometric_statistics",
         op(
-            "rowstack",
-            [held_cells(
-                vector([
-                    op("real", [op("get", [Expr::Held(3), Expr::Local])]),
-                    op(
-                        "sum",
-                        [map(
-                            "real",
-                            [map("ifelse", [mask, Expr::Held(2), Expr::Integer(0)])],
-                        )],
-                    ),
-                ]),
-                partition.axes(),
-                [checked, valid, safe, supported_counts],
-            )],
+            "colstack",
+            [vector([map("real", [supported_counts]), totals])],
         ),
     );
     let n = op("get", [Expr::Held(1), Expr::Local]);
@@ -256,4 +199,25 @@ fn geometric(
     r.count += 1;
     r.rule = Some(("runtime grouped Geometric statistics", None));
     Some(materialize(m, op("add", [result, penalty])))
+}
+
+pub(super) fn supported_rows(
+    r: &mut Reducer,
+    m: &mut Module,
+    f: &super::Factor,
+    partition: &Partition,
+) -> (Expr, Expr, Expr) {
+    let valid = shared(m, map("ge", [Expr::Node(f.observed), Expr::Integer(0)]));
+    let all_valid = r.summary(
+        m,
+        f.observed,
+        "count_nonnegative",
+        op("lall", [valid.clone()]),
+    );
+    let supported = shared(m, partition.labels.sum(map("integer", [valid.clone()])));
+    let safe = shared(
+        m,
+        map("ifelse", [valid, Expr::Node(f.observed), Expr::Integer(0)]),
+    );
+    (all_valid, supported, safe)
 }

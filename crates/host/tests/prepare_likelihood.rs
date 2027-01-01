@@ -1025,3 +1025,51 @@ fn gamma_moves_observation_support_checks_to_preparation() -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+#[test]
+fn runtime_groups_prepare_without_row_by_group_tensors() -> Result<(), Box<dyn std::error::Error>> {
+    for (law, support) in [
+        ("Gamma.(a[g],2.0)", "interval(.01,10)"),
+        ("Exponential.(a[g])", "interval(0,10)"),
+        ("Beta.(get0(a,g),2.0)", "interval(.01,.99)"),
+        ("Poisson.(get0(a,g))", "integers"),
+        ("Geometric.(a[g])", "integers"),
+        ("Bernoulli.(a[g])", "booleans"),
+        ("Binomial.(6,a[g])", "integers"),
+    ] {
+        let mut context = Context::default();
+        let query = context.parse(&format!(
+            "a=elementof(cartpow(interval(.1,.9),97))\ng=external(cartpow(integers,65536))\ny=external(cartpow({support},65536))\ninputs=(a,g,y)\noutputs=logdensityof({law},y)"
+        ),None,None)?;
+        let prepared = context.prepare_likelihood(&query, &["g".into(), "y".into()])?;
+        for dtype in [flatppl_host::Dtype::F32, flatppl_host::Dtype::F64] {
+            let options = EmitOptions {
+                dtype,
+                ..Default::default()
+            };
+            let prep = prepared.preparation.compile(&options)?;
+            let score = prepared.score.compile(&options)?;
+            check_summary_schemas(&prep, &score, &prepared.summaries)?;
+            assert!(prep.runtime_status.unwrap().codes.contains(&1), "{law}");
+            assert!(prep.stablehlo.contains("stablehlo.scatter"), "{law}");
+            assert!(!prep.stablehlo.contains("97x65536x"), "{law}");
+            assert!(!prep.stablehlo.contains("65536x97x"), "{law}");
+            assert!(!score.stablehlo.contains("65536x"), "{law}");
+            assert!(!score.stablehlo.contains("97x97x"), "{law}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_indicator_prepares_only_with_its_weights() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let query = context.parse("x=external(cartpow(reals,128))\ng=external(cartpow(integers,128))\na=elementof(cartpow(reals,4))\ninputs=(x,g,a)\noutputs=sum(a .* broadcast(j -> sum(ifelse.(g .== j,x,0.0)),indicesof(a)))",None,None)?;
+    assert!(context.prepare_likelihood(&query, &["g".into()]).is_err());
+    let parts = context.prepare_likelihood(&query, &["x".into(), "g".into()])?;
+    let prep = parts.preparation.compile(&EmitOptions::default())?;
+    let score = parts.score.compile(&EmitOptions::default())?;
+    assert!(prep.stablehlo.contains("stablehlo.scatter"));
+    assert!(!score.stablehlo.contains("128x"));
+    Ok(())
+}

@@ -2,7 +2,7 @@
 
 use super::grouped::factor;
 use super::multivariate::{held_cells, shared, vector};
-use super::regression::{bounds, setup};
+use super::regression::bounds;
 use super::runtime_partition::Partition;
 use super::{Expr, Reducer, map, materialize, num, op, relative_log};
 use flatppl_core::{Module, NodeId, ScalarType};
@@ -38,158 +38,64 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
         return None;
     }
     let keys = partition.keys(m, f.observed);
-    let checked = partition.checked(m);
-    let counts = partition.counts(r, m, checked.clone());
-    let valid = map("ge", [Expr::Node(f.observed), Expr::Integer(0)]);
-    let all_valid = r.summary(
-        m,
-        f.observed,
-        "count_nonnegative",
-        op("lall", [valid.clone()]),
-    );
-    let supported_counts = setup(
-        m,
-        op(
-            "bincounts",
-            [
-                op(
-                    "vector",
-                    (0..=partition.groups).map(|i| num(f64::from(i) + 0.5)),
-                ),
-                map("ifelse", [valid.clone(), checked.clone(), Expr::Integer(0)]),
-            ],
-        ),
-    );
-    let safe = setup(
-        m,
-        map(
-            "ifelse",
-            [valid.clone(), Expr::Node(f.observed), Expr::Integer(0)],
-        ),
-    );
-    let mask = map("equal", [Expr::Held(1), Expr::Local]);
-    let supported = map("land", [mask.clone(), Expr::Held(3)]);
-    let count = op("get", [Expr::Held(2), Expr::Local]);
-    let reference = op(
-        "max",
-        [
-            op(
-                "sum",
-                [map(
-                    "divide",
-                    [
-                        map(
-                            "real",
-                            [map(
-                                "ifelse",
-                                [supported.clone(), Expr::Held(0), Expr::Integer(0)],
-                            )],
-                        ),
-                        op("max", [count.clone(), Expr::Integer(1)]),
-                    ],
-                )],
-            ),
-            num(1.0),
-        ],
-    );
-    let references = setup(
-        m,
-        held_cells(
-            op("real", [reference]),
-            partition.axes(),
-            [
-                safe.clone(),
-                checked.clone(),
-                supported_counts.clone(),
-                valid.clone(),
-            ],
-        ),
-    );
-    let reference = op("get", [Expr::Held(4), Expr::Local]);
-    let distance = map(
-        "abs",
-        [map(
-            "sub",
-            [map("real", [Expr::Held(0)]), reference.clone()],
-        )],
-    );
-    let distance = map(
-        "ifelse",
-        [supported.clone(), distance, Expr::Constant("inf")],
-    );
-    let nearest = map(
-        "land",
-        [
-            supported.clone(),
-            map("le", [distance.clone(), op("minimum", [distance])]),
-        ],
-    );
+    let groups = &partition.labels;
+    let counts = partition.counts(r, m);
+    let (all_valid, supported, safe) = super::grouped_counts::supported_rows(r, m, f, &partition);
+    // Any integer anchor gives the same likelihood ratio. Round a refined
+    // mean to keep the residual small even for tightly clustered large counts.
+    let values = shared(m, map("real", [safe.clone()]));
+    let (mean, _) = groups.mean(m, values.clone(), counts.clone(), partition.count);
+    let reference = shared(m, map("max", [mean.clone(), num(1.)]));
+    // real(maxint) rounds up to an out-of-range power of two in either
+    // precision. Reuse the integer maximum before converting at this edge.
+    let maximum = shared(m, op("maximum", [values.clone()]));
+    let positions = map("real", [op("indicesof", [safe.clone()])]);
     let first = op(
         "minimum",
         [map(
             "ifelse",
             [
-                nearest,
-                map("real", [op("indicesof", [Expr::Held(0)])]),
-                num(f64::from(partition.count)),
+                map("ge", [values.clone(), maximum.clone()]),
+                positions,
+                num(partition.count.into()),
             ],
         )],
     );
-    let center = op(
-        "get",
-        [Expr::Held(0), op("integer", [op("round", [first])])],
-    );
+    let largest = op("get", [safe.clone(), op("integer", [op("round", [first])])]);
+    let rounded = shared(m, map("round", [map("max", [mean, num(0.)])]));
+    let upper = shared(m, map("ge", [rounded.clone(), maximum]));
+    let interior = map("ifelse", [upper.clone(), num(0.), rounded]);
     let centers = r.summary_for(
         m,
         &keys,
         "runtime_poisson_centers",
-        held_cells(
-            center,
-            partition.axes(),
-            [
-                safe.clone(),
-                checked.clone(),
-                supported_counts.clone(),
-                valid.clone(),
-                references.clone(),
-            ],
+        map(
+            "ifelse",
+            [upper, largest, map("integer", [map("round", [interior])])],
         ),
     );
-    let center = op("get", [Expr::Held(5), Expr::Local]);
-    let values = map("ifelse", [supported.clone(), Expr::Held(0), center.clone()]);
-    let reference_parameter = materialize(m, Expr::Held(0));
-    let inner_anchor = r.anchor(m, f, &[(name, reference_parameter)], Expr::Local);
-    let scores = held_cells(inner_anchor, values.clone(), [reference.clone()]);
-    let outer_reference = materialize(m, reference.clone());
-    let anchor = r.anchor(m, f, &[(name, outer_reference)], center.clone());
-    let correction = op("sum", [map("sub", [scores, anchor])]);
-    let residual = op(
-        "sum",
-        [map("sub", [map("real", [values]), op("real", [center])])],
-    );
+    let parameter = materialize(m, Expr::Held(0));
+    let anchor = r.anchor(m, f, &[(name, parameter)], Expr::Local);
+    let scores = |x, rate| Expr::Cells(Box::new(anchor.clone()), Box::new(x), vec![rate]);
+    let rows = scores(safe, groups.rows(reference.clone()));
+    let centered = groups.rows(scores(centers.clone(), reference.clone()));
+    let valid = shared(m, map("ge", [Expr::Node(f.observed), Expr::Integer(0)]));
+    let difference =
+        |x, y| partition.sum(map("ifelse", [valid.clone(), map("sub", [x, y]), num(0.)]));
+    let correction = difference(rows, centered);
+    let residual = difference(values, groups.rows(map("real", [centers.clone()])));
     let statistics = r.summary_for(
         m,
         &keys,
         "runtime_poisson_statistics",
         op(
-            "rowstack",
-            [held_cells(
-                vector([
-                    op("real", [reference]),
-                    op("real", [count]),
-                    correction,
-                    op("real", [residual]),
-                ]),
-                partition.axes(),
-                [
-                    safe,
-                    checked,
-                    supported_counts.clone(),
-                    valid,
-                    references,
-                    centers.clone(),
-                ],
-            )],
+            "colstack",
+            [vector([
+                reference,
+                map("real", [supported]),
+                correction,
+                residual,
+            ])],
         ),
     );
     let n = op("get", [Expr::Held(1), Expr::Local]);

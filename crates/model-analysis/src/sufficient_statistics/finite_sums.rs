@@ -3,7 +3,7 @@
 use super::histogram::fixed_scalar;
 use super::multivariate::{dot, real_shape, vector};
 use super::separable::range;
-use super::{Expr, Reducer, call, num, op, operation, resolve};
+use super::{Expr, Reducer, call, map, num, op, operation, resolve};
 use flatppl_core::{
     Axis, BuiltinId, ConstRef, Dim, Inputs, Module, Node, NodeId, Scalar, ScalarType, Type,
 };
@@ -104,7 +104,11 @@ fn telescope(m: &Module, r: &Reducer, a: NodeId, b: NodeId) -> Option<Expr> {
     })
 }
 
-fn indicator(m: &Module, r: &Reducer, id: NodeId) -> Option<Expr> {
+fn indicator_terms(
+    m: &Module,
+    r: &Reducer,
+    id: NodeId,
+) -> Option<(NodeId, NodeId, Option<NodeId>, Expr)> {
     let (test, value, zero) = match operation(m, id)? {
         ("ifelse", &[test, value, z])
             if matches!(fixed_scalar(m, z, r)?, Scalar::Int(0) | Scalar::Real(0.0)) =>
@@ -117,6 +121,85 @@ fn indicator(m: &Module, r: &Reducer, id: NodeId) -> Option<Expr> {
     let ("equal", &[a, b]) = operation(m, test)? else {
         return None;
     };
+    Some((a, b, value, zero))
+}
+
+// Sum over all labels at once. A label outside the output axis matches
+// no cell, so scatter a zero at a valid index in its place.
+fn grouped_indicator(m: &Module, r: &Reducer, id: NodeId) -> Option<Expr> {
+    use super::runtime_partition::size;
+    let [f, axis, rest @ ..] = &*call(m, id, "broadcast")?.args else {
+        return None;
+    };
+    let f = call(m, resolve(m, *f, &r.boundary), "functionof")?;
+    let (Some(Inputs::Spec(params)), [body]) = (&f.inputs, &*f.args) else {
+        return None;
+    };
+    let (_, j) = *params.first()?;
+    let [terms] = *call(m, *body, "sum")?.args else {
+        return None;
+    };
+    let (a, b, update, zero) = indicator_terms(m, r, terms)?;
+    let labels = if m.node(a) == &Node::Ref(j) {
+        b
+    } else if m.node(b) == &Node::Ref(j) {
+        a
+    } else {
+        return None;
+    };
+    let independent = |x| super::data_only(m, x, &r.boundary, &r.boundary);
+    let n = size(m, labels, ScalarType::Integer)?;
+    if n < 2 || n > i32::MAX as u32 || !independent(labels) {
+        return None;
+    }
+    let axis = resolve(m, *axis, &r.boundary);
+    let ("indicesof" | "indicesof0", &[source]) = operation(m, axis)? else {
+        return None;
+    };
+    if !matches!(m.node(source), Node::Ref(x) if x.ns == flatppl_core::RefNs::SelfMod && r.boundary.contains(&x.name))
+    {
+        return None;
+    }
+    let (lo, hi) = run(m, r, axis)?;
+    let labels = Expr::Node(labels);
+    let valid = map(
+        "land",
+        [
+            map("ge", [labels.clone(), Expr::Integer(lo)]),
+            map("le", [labels.clone(), Expr::Integer(hi)]),
+        ],
+    );
+    let update = match (&**params, rest, update) {
+        ([_], [], x) => x,
+        ([_, (_, v)], [held], Some(x)) if m.node(x) == &Node::Ref(*v) => {
+            let [x] = *call(m, resolve(m, *held, &r.boundary), "vector")?.args else {
+                return None;
+            };
+            Some(x)
+        }
+        _ => return None,
+    };
+    let values = if let Some(x) = update {
+        if !independent(x)
+            || ![ScalarType::Integer, ScalarType::Real]
+                .iter()
+                .any(|&t| size(m, x, t) == Some(n))
+        {
+            return None;
+        }
+        map("ifelse", [valid.clone(), Expr::Node(x), zero])
+    } else {
+        map("integer", [valid.clone()])
+    };
+    let safe = map("ifelse", [valid, labels, Expr::Integer(lo)]);
+    Some(op(
+        if lo == 0 { "scatter0" } else { "scatter" },
+        [values, Expr::Integer(hi - lo + 1), safe],
+    ))
+}
+
+fn indicator(m: &Module, r: &Reducer, id: NodeId) -> Option<Expr> {
+    let (a, b, value, zero) = indicator_terms(m, r, id)?;
     let (indices, j) = if m.type_of(b) == Some(&Type::Scalar(ScalarType::Integer)) {
         (a, b)
     } else if m.type_of(a) == Some(&Type::Scalar(ScalarType::Integer)) {
@@ -384,6 +467,9 @@ fn contract(r: &mut Reducer, m: &mut Module, product: Product) -> Option<Expr> {
 }
 
 pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> {
+    if call(m, id, "broadcast").is_some() {
+        return grouped_indicator(m, r, id);
+    }
     if call(m, id, "aggregate").is_some() {
         return contract(r, m, indexed(m, id, false)?);
     }
