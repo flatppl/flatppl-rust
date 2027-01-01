@@ -41,6 +41,29 @@ fn dense_point_updates_share_one_selection_across_gpu_lanes()
 }
 
 #[test]
+fn gpu_batch_keeps_ordered_product_histories_in_one_program()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = "seed = elementof(cartpow(reals, 2))\n\
+                  xs = elementof(cartpow(reals, 96))\n\
+                  states = scan((s, x) -> s .* fill(x, 2), seed, xs)\n\
+                  inputs = (seed, xs)\noutputs = states";
+    let options = EmitOptions {
+        target: Target::Gpu,
+        restrict_enzyme_compatible: false,
+        ..Default::default()
+    };
+    assert_tensorized(&batched(source, &options)?, "stablehlo.multiply");
+    let query = Context::default().parse(source, None, None)?;
+    assert!(
+        query
+            .compile(&options)?
+            .stablehlo
+            .contains("stablehlo.while")
+    );
+    Ok(())
+}
+
+#[test]
 fn poisson_exponent_split_bitcasts_every_lane() -> Result<(), Box<dyn std::error::Error>> {
     let module = batched(
         "rate = elementof(posreals)\ninputs = (rate)\noutputs = logdensityof(Poisson(rate), 100)\n",

@@ -181,8 +181,11 @@ impl Emitter<'_> {
         let [init] = scan.state.values.as_slice() else {
             return None;
         };
+        // In a host batch one serial scan forces the whole query into a
+        // per-lane loop. Allow a longer ordered chain in that case.
+        let limit = if self.host_batch { 128 } else { 64 };
         if self.restrict_enzyme_compatible
-            || scan.n > 64
+            || scan.n > limit
             || !matches!(scan.types[0], Type::Array { .. })
             || init.elem != ElemKind::Real
             || self.axes_of(init).layers.len() != 1
