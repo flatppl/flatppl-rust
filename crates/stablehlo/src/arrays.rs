@@ -263,14 +263,19 @@ pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, Emi
     }
     let values = stack.pop()?;
     let add_zero = has_zero || values.len() > 1;
+    let contiguous = values.keys().next_back()? + 1 - values.keys().next()? == values.len();
     let zero = e.scalar(0.0);
     let mut entries = vec![zero.clone(); n];
     for (index, value) in values {
         entries[index] = value;
     }
-    let result = e
-        .gather_point_sums(&entries)
-        .unwrap_or_else(|| e.vector(&entries));
+    let result = match e.gather_point_sums(&entries) {
+        Some(sums) => sums,
+        // On one GPU lane, gaps between runs make the fused concatenation
+        // more expensive than independent masks.
+        None if e.target() == crate::Target::Gpu && !e.host_batch && !contiguous => return None,
+        None => e.vector(&entries),
+    };
     // A zero initializer or a contribution to a different cell adds +0.
     // Preserve its effect on negative zero without materializing every mask.
     Some(Ok(if add_zero {

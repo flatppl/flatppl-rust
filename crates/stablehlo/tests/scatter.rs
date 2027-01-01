@@ -171,18 +171,20 @@ fn sum_of_fixed_updates_keeps_repeated_additions_scalar_on_cpu() {
 
 #[test]
 fn clustered_updates_need_only_one_output_mask() {
-    let terms = (1..=96)
-        .map(|i| format!("scatter(x[{i}], 128, {})", (i - 1) / 8 + 1))
-        .collect::<Vec<_>>()
-        .join(" + ");
-    let source = format!(
-        "x = elementof(cartpow(reals, 128))\ninputs = x\n\
-         outputs = {terms}\n"
-    );
+    let updates = |stride: usize| {
+        let terms = (1..=96)
+            .map(|i| format!("scatter(x[{i}], 128, {})", stride * ((i - 1) / 8) + 1))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        format!("x = elementof(cartpow(reals, 128))\ninputs = x\noutputs = {terms}\n")
+    };
     for target in [Target::Cpu, Target::Gpu] {
-        let ir = emit_for(&source, target).unwrap();
+        let ir = emit_for(&updates(1), target).unwrap();
         assert_eq!(ir.matches("stablehlo.select").count(), 1);
     }
+    // On a single GPU lane, gaps between the groups favour separate masks.
+    let sparse = emit_for(&updates(10), Target::Gpu).unwrap();
+    assert!(sparse.matches("stablehlo.select").count() > 1);
 }
 
 #[test]
