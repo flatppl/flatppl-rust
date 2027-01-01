@@ -42,10 +42,18 @@ impl Emitter<'_> {
     /// The scan outputs, one `[frame..., n]` sequence per carry leaf, or
     /// `None` with the emitter unchanged when the step is not proven affine.
     pub(super) fn try_affine_scan(&mut self, scan: &AffineScan<'_>) -> Option<Vec<Value>> {
+        // Expression inference borrows a scratch module. Move it through
+        // the trial instead of copying the whole program for each scan.
+        let scratch = self.inference_module.take();
         let mut trial = self.clone();
-        let values = trial.affine_scan(scan).ok().flatten()?;
-        *self = trial;
-        Some(values)
+        trial.inference_module = scratch;
+        let values = trial.affine_scan(scan).ok().flatten();
+        if values.is_some() {
+            *self = trial;
+        } else {
+            self.inference_module = trial.inference_module;
+        }
+        values
     }
 
     fn affine_scan(&mut self, scan: &AffineScan<'_>) -> Result<Option<Vec<Value>>, EmitError> {
