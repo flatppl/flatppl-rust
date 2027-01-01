@@ -711,7 +711,10 @@ impl Emitter<'_> {
         let use_wide_temme = self.and(&very_large, &wide);
         let use_temme = self.or(&use_temme, &use_wide_temme);
         let small_shape = self.compare("LT", &actual_a, &half);
-        let small_argument = self.compare("LE", &actual_x, &one);
+        // Just above one the upper fraction can exhaust its budget for small shapes.
+        // At x = 1.5 the first omitted term of the alternating sum is below 2.3e-33.
+        let small_limit = self.scalar(1.5);
+        let small_argument = self.compare("LE", &actual_x, &small_limit);
         let positive_argument = self.compare("GT", &actual_x, &zero);
         let use_small = self.and(&small_shape, &small_argument);
         let use_small = self.and(&use_small, &positive_argument);
