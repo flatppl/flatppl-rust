@@ -405,7 +405,7 @@ fn gpu_scans_check_vector_support_per_point() -> Result<(), Box<dyn std::error::
         r#"
         sf = standard_module("special-functions", "0.1")
         p = external(cartpow(reals, 2))
-        xs = external(cartpow(reals, 24))
+        xs = external(cartpow(reals, 67))
         step(s, x, rates) = tanh(s * rates[1] + x * rates[2])
         states = scan(step, 0.1, reverse(xs), p)
         inputs = (p, xs)
@@ -428,7 +428,8 @@ fn gpu_scans_check_vector_support_per_point() -> Result<(), Box<dyn std::error::
     )?;
     let ir = export.stablehlo;
     assert_eq!(ir.matches("stablehlo.while").count(), 1, "{ir}");
-    assert!(ir.contains("tensor<3x5x24xf32>"), "{ir}");
+    assert!(ir.contains("tensor<3x5x67xf32>"), "{ir}");
+    assert!(ir.contains("tensor<3x5x3xf32>"), "{ir}");
     assert!(ir.contains("tensor<3x5xi1>"), "{ir}");
     assert!(ir.contains("chlo.digamma"), "{ir}");
     Ok(())

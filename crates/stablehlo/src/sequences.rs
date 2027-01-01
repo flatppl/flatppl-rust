@@ -1352,6 +1352,16 @@ impl Emitter<'_> {
         Ok(result)
     }
 
+    // Independent host lanes advance together. The scan cost model uses the
+    // shape of a single carry or input, excluding those batch axes.
+    fn scan_cell<'v>(&self, v: &'v Value) -> Option<&'v [Option<u64>]> {
+        match &v.ty {
+            MlirTy::Scalar => Some(&[]),
+            MlirTy::Ranked(dims) => Some(&dims[self.batch_rank(v)..]),
+            _ => None,
+        }
+    }
+
     /// Small real carries have little device parallelism. Group ordered steps
     /// per GPU loop to amortize launch overhead without reassociating them.
     /// A step with fixed scatter updates also benefits from keeping its row
@@ -1366,7 +1376,8 @@ impl Emitter<'_> {
     ) -> (u64, bool) {
         if self.target.serial_scans()
             || length < 32
-            || !self.call_frame.is_empty()
+            || self.call_frame.len() != self.runtime_batch_rank
+            || (self.runtime_batch_rank != 0 && self.restrict_enzyme_compatible)
             || self.region_depth != 0
         {
             return (1, false);
@@ -1374,14 +1385,13 @@ impl Emitter<'_> {
         // A vector pullback also carries the accumulated parameter derivatives.
         // Keep scalar scans on their existing schedule.
         const COMPACT_VECTOR: u64 = 16;
-        let vector = state.values.iter().any(|v| v.ty != MlirTy::Scalar);
+        let vector = state.values.iter().any(|v| self.scan_cell(v) != Some(&[]));
         let (max_fields, max_nodes) = if vector { (8, 512) } else { (4, 48) };
         let compact_state = |v: &Value| {
             v.elem == ElemKind::Real
-                && (v.ty == MlirTy::Scalar
-                    || matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [Some(1..=COMPACT_VECTOR)])))
+                && matches!(self.scan_cell(v), Some([] | [Some(1..=COMPACT_VECTOR)]))
         };
-        let compact_items = |v: &Value| matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [_] | [_, Some(1..=8)]));
+        let compact_items = |v: &Value| matches!(self.scan_cell(v), Some([_] | [_, Some(1..=8)]));
         if (!vector && terminal)
             || state.values.len() > max_fields
             || xs.values.len() > 4
@@ -1395,7 +1405,7 @@ impl Emitter<'_> {
             && xs.fields.is_none()
             && matches!(xs.values.as_slice(), [value]
                 if value.elem == ElemKind::Real
-                    && matches!(&value.ty, MlirTy::Ranked(dims) if dims.len() == 1)))
+                    && matches!(self.scan_cell(value), Some([_]))))
         .then_some(0);
         // Bound repeated code and skip nested loops. Already-bound operands
         // are captured once in the enclosing function.
@@ -1415,6 +1425,7 @@ impl Emitter<'_> {
                     return (1, false);
                 }
                 if vector
+                    && self.runtime_batch_rank == 0
                     && matches!(
                         call.head.builtin(),
                         Some(BuiltinId::Scatter | BuiltinId::Scatter0)
