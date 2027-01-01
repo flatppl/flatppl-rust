@@ -478,7 +478,7 @@ impl Emitter<'_> {
             let index = self.broadcast_in_dim(index, &[], zero.ty.clone());
             let hit = self.compare("EQ", &positions, &index);
             mask = Some(match mask {
-                Some(previous) => self.and(&previous, &hit),
+                Some(previous) => self.emit_binary("stablehlo.and", &previous, &hit),
                 None => hit,
             });
         }
