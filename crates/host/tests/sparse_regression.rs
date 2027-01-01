@@ -44,6 +44,12 @@ fn runtime_groups_prepare_multiple_slopes_and_validate_each_selector()
     let query = context.parse(source, None, None)?;
     let data = ["g", "h", "x", "z", "y"].map(String::from);
     assert!(context.prepare_likelihood(&query, &data[1..]).is_err());
+    // Selecting the first component must not validate the unused group's indices.
+    for (open, close) in [("(d,", ")[1]"), ("(live=d, unused=", ").live")] {
+        let projected = source.replace("outputs=", &format!("outputs={open}")) + close;
+        let projected = context.parse(&projected, None, None)?;
+        assert!(context.prepare_likelihood(&projected, &data).is_err());
+    }
     let prepared = context.prepare_likelihood(&query, &data)?;
     for dtype in [Dtype::F32, Dtype::F64] {
         let options = EmitOptions {

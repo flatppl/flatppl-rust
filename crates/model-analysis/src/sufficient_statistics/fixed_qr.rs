@@ -164,27 +164,6 @@ impl Cut<'_> {
         }
     }
 
-    fn selected_component(&self, m: &Module, id: NodeId) -> Option<NodeId> {
-        let (base, part) = query::component(m, id)?;
-        let Node::Call(call) = m.node(resolve(m, base, self.inputs)) else {
-            return None;
-        };
-        match (call.head, part) {
-            (
-                CallHead::Builtin(BuiltinId::Record | BuiltinId::Table),
-                query::Component::Field(name),
-            ) => call
-                .named
-                .iter()
-                .find(|field| m.resolve(field.name) == name)
-                .map(|field| field.value),
-            (CallHead::Builtin(BuiltinId::Tuple), query::Component::Index(index)) => {
-                call.args.get(index).copied()
-            }
-            _ => None,
-        }
-    }
-
     fn dependencies(&mut self, m: &Module, id: NodeId) -> Dependencies {
         if let Some(result) = self.dependencies[id.index()] {
             return result;
@@ -209,7 +188,7 @@ impl Cut<'_> {
                     }
                 }
             }
-            Node::Call(_) if let Some(selected) = self.selected_component(m, id) => {
+            Node::Call(_) if let Some(selected) = super::selected_component(m, id, self.inputs) => {
                 result = self.dependencies(m, selected);
             }
             Node::Call(call) => {
@@ -365,7 +344,7 @@ impl Cut<'_> {
                 if result == rhs { id } else { result }
             }
             Node::Call(_) if exportable => self.summary(m, id),
-            Node::Call(_) if let Some(selected) = self.selected_component(m, id) => {
+            Node::Call(_) if let Some(selected) = super::selected_component(m, id, self.inputs) => {
                 let result = self.rewrite(m, selected);
                 if result == selected { id } else { result }
             }

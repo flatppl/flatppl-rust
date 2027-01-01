@@ -404,6 +404,27 @@ fn resolve(m: &Module, mut id: NodeId, boundary: &HashSet<Symbol>) -> NodeId {
     id
 }
 
+fn selected_component(m: &Module, id: NodeId, inputs: &HashSet<Symbol>) -> Option<NodeId> {
+    let (base, part) = query::component(m, id)?;
+    let Node::Call(call) = m.node(resolve(m, base, inputs)) else {
+        return None;
+    };
+    match (call.head, part) {
+        (
+            CallHead::Builtin(BuiltinId::Record | BuiltinId::Table),
+            query::Component::Field(name),
+        ) => call
+            .named
+            .iter()
+            .find(|field| m.resolve(field.name) == name)
+            .map(|field| field.value),
+        (CallHead::Builtin(BuiltinId::Tuple), query::Component::Index(index)) => {
+            call.args.get(index).copied()
+        }
+        _ => None,
+    }
+}
+
 /// Resolve a field of a constructed record or table, including nested projections.
 /// A promoted record or field stays live even when its source RHS is literal.
 pub(crate) fn resolve_record_field(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> NodeId {
@@ -1712,6 +1733,15 @@ impl Reducer {
         }
         if let Some(&id) = mapped.get(&root) {
             return id;
+        }
+        // A projection may discard a whole factor. Preparing that factor
+        // would also evaluate its unused index and parameter checks.
+        if self.preparing
+            && let Some(part) = selected_component(m, root, &self.boundary)
+        {
+            let selected = self.walk(m, part, mapped);
+            mapped.insert(root, selected);
+            return selected;
         }
         let children = m.node(root).children();
         let replacements: Vec<_> = children
