@@ -136,7 +136,7 @@ pub fn prepare_mergeable_likelihood(
                 | "poisson_count_valid"
                 | "bernoulli_valid" => op("land", [Expr::Node(left), Expr::Node(right)]),
                 "rows"
-                | "nonnegative_sum"
+                | "poisson_rows"
                 | "safe_log_sum"
                 | "sum"
                 | "factorials"
@@ -183,14 +183,11 @@ fn div(a: Expr, b: Expr) -> Expr {
 
 fn merge(m: &mut Module, group: &Group) -> HashMap<&'static str, Expr> {
     let mut merged = HashMap::new();
-    let Some(rows) = group.get("rows") else {
-        return merged;
-    };
-    let n = |i: usize| Expr::Node(rows[i]);
-    let total = add(n(0), n(1));
-    let weight = |i| div(n(i), total.clone());
     let get = |kind: &str, i: usize| Expr::Node(group[kind][i]);
-    if group.contains_key("poisson_count_center") {
+    if let Some(rows) = group.get("poisson_rows") {
+        let n = |i: usize| Expr::Node(rows[i]);
+        let total = op("max", [add(n(0), n(1)), num(1.)]);
+        let weight = |i| div(n(i), total.clone());
         let count = |i| get("poisson_count_center", i);
         let residual = |i| get("poisson_count_residual", i);
         let mean = |i| {
@@ -200,7 +197,10 @@ fn merge(m: &mut Module, group: &Group) -> HashMap<&'static str, Expr> {
             )
         };
         let rate = setup(m, op("max", [num(1.), add(mean(0), mean(1))]));
-        let distance = |i| op("abs", [sub(op("real", [count(i)]), rate.clone())]);
+        let distance = |i| {
+            let d = op("abs", [sub(op("real", [count(i)]), rate.clone())]);
+            op("ifelse", [op("iszero", [n(i)]), Expr::Constant("inf"), d])
+        };
         let center = setup(
             m,
             op(
@@ -249,6 +249,12 @@ fn merge(m: &mut Module, group: &Group) -> HashMap<&'static str, Expr> {
         merged.insert("poisson_reference_rate", rate);
         merged.insert("poisson_count_center", center);
     }
+    let Some(rows) = group.get("rows") else {
+        return merged;
+    };
+    let n = |i: usize| Expr::Node(rows[i]);
+    let total = add(n(0), n(1));
+    let weight = |i| div(n(i), total.clone());
     let origin = |m: &mut Module, center| {
         let a = get(center, 0);
         let b = get(center, 1);
@@ -268,6 +274,9 @@ fn merge(m: &mut Module, group: &Group) -> HashMap<&'static str, Expr> {
             op("ifelse", [op("isfinite", [diff]), midpoint, num(0.0)]),
         )
     };
+    if group.contains_key("nonnegative_mean") {
+        merged.insert("nonnegative_mean", origin(m, "nonnegative_mean"));
+    }
     // Rebase log ratios (and, for Gamma, the linear residual) before
     // adding the corrections at the common anchor.
     for (center, logs) in [
@@ -284,10 +293,11 @@ fn merge(m: &mut Module, group: &Group) -> HashMap<&'static str, Expr> {
         };
         merged.insert(logs, rebase(logs, relative_log));
         if center == "positive_center" {
-            merged.insert(
-                "positive_residual_sum",
-                rebase("positive_residual_sum", sub),
-            );
+            // Rebase each mean before weighting. Multiplying the centre shift
+            // by the count first can overflow for valid finite observations.
+            let key = "positive_residual_mean";
+            let shifted = |i| mul(weight(i), add(get(key, i), sub(get(center, i), c.clone())));
+            merged.insert(key, add(shifted(0), shifted(1)));
         } else {
             let key = "unit_complement_relative_log_sum";
             merged.insert(key, rebase(key, complement_relative_log));

@@ -333,8 +333,9 @@ fn observations(r: &Reducer, m: &Module, f: &Factor) -> Option<u32> {
 }
 
 pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<NodeId> {
+    use super::{multivariate::shared, operation, resolve};
+
     let count = observations(r, m, f)?;
-    let n = r.observation_count(m, f.observed, count);
     let parameter = f
         .parameters
         .iter()
@@ -343,22 +344,36 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
     let parameters = [(parameter.0, rate)];
     let observed = f.observed;
     let x = Expr::Node(observed);
-    let flags = map("ge", [x.clone(), Expr::Integer(0)]);
+    let flags = shared(m, map("ge", [x.clone(), Expr::Integer(0)]));
+    let n = r.summary(
+        m,
+        observed,
+        "poisson_rows",
+        op("real", [op("sum", [flags.clone()])]),
+    );
+    let denominator = op("max", [n.clone(), num(1.)]);
     let valid = r.summary(
         m,
         observed,
         "poisson_count_valid",
         op("lall", [flags.clone()]),
     );
-    let safe = Expr::Node(materialize(m, map("ifelse", [flags, x, Expr::Integer(0)])));
+    let safe = shared(m, map("ifelse", [flags.clone(), x, Expr::Integer(0)]));
     let real = map("real", [safe.clone()]);
     let reference = r.summary(
         m,
         observed,
         "poisson_reference_rate",
-        op("max", [op("mean", [real.clone()]), num(1.0)]),
+        op(
+            "max",
+            [
+                op("divide", [op("sum", [real.clone()]), denominator.clone()]),
+                num(1.0),
+            ],
+        ),
     );
     let distance = map("abs", [map("sub", [real.clone(), reference.clone()])]);
+    let distance = map("ifelse", [flags.clone(), distance, Expr::Constant("inf")]);
     let nearest = map("le", [distance.clone(), op("minimum", [distance])]);
     let index = op(
         "integer",
@@ -387,10 +402,14 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
         op("get", [safe.clone(), index]),
     );
     let reference_id = materialize(m, reference.clone());
+    // At the anchor both residuals vanish. Unsupported rows contribute only
+    // their additive zero-mass penalty, leaving supported derivatives live.
+    let supported = shared(m, map("ifelse", [flags, safe, center.clone()]));
+    let real = map("real", [supported.clone()]);
     let reference_parameters = [(parameter.0, reference_id)];
     let held = materialize(m, Expr::Held(0));
     let body = r.anchor(m, f, &[(parameter.0, held)], Expr::Local);
-    let scores = super::multivariate::held_cells(body, safe, [reference]);
+    let scores = super::multivariate::held_cells(body, supported, [reference]);
     let anchor = r.anchor(m, f, &reference_parameters, center.clone());
     let correction = r.summary(
         m,
@@ -404,7 +423,10 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
         "poisson_count_residual",
         op("sum", [map("sub", [real, op("real", [center.clone()])])]),
     );
-    let anchor = r.anchor(m, f, &parameters, center);
+    // Even an entirely unsupported chunk must validate the live rate. Use
+    // the native off-support derivative and avoid multiplying zero by -inf.
+    let point = op("ifelse", [op("iszero", [n]), Expr::Integer(-1), center]);
+    let anchor = r.anchor(m, f, &parameters, point);
     let anchor = Expr::Node(materialize(m, anchor));
     let finite = op("isfinite", [anchor.clone()]);
     let active = op(
@@ -414,23 +436,37 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
             op("lnot", [op("iszero", [residual.clone()])]),
         ],
     );
-    let safe_rate = op(
+    let reference = Expr::Node(reference_id);
+    let slope = if let Some(("exp", &[eta])) = operation(m, resolve(m, rate, &r.boundary)) {
+        // In the tails exp(eta) can round to zero or infinity. Near the
+        // reference keep the relative displacement for large counts.
+        let log_ref = op("log", [reference.clone()]);
+        let delta = op("sub", [Expr::Node(eta), log_ref.clone()]);
+        let near = op(
+            "land",
+            [
+                active.clone(),
+                op("lt", [op("abs", [delta.clone()]), num(0.5)]),
+            ],
+        );
+        let safe_eta = op("ifelse", [near.clone(), Expr::Node(eta), log_ref]);
+        let offset = op("sub", [op("exp", [safe_eta]), reference.clone()]);
+        let close = op("log1p", [op("divide", [offset, reference])]);
+        op(
+            "ifelse",
+            [near, close, op("ifelse", [active, delta, num(0.)])],
+        )
+    } else {
+        let safe_rate = op("ifelse", [active, Expr::Node(rate), reference.clone()]);
+        relative_log(safe_rate, reference)
+    };
+    let base = op("mul", [denominator, anchor]);
+    let adjustment = op("add", [correction, op("mul", [residual, slope])]);
+    let score = op("add", [base, op("ifelse", [finite, adjustment, num(0.)])]);
+    let penalty = op(
         "ifelse",
-        [active, Expr::Node(rate), Expr::Node(reference_id)],
+        [valid, num(0.), op("neg", [Expr::Constant("inf")])],
     );
-    let slope = relative_log(safe_rate, Expr::Node(reference_id));
-    let base = op("mul", [n, anchor]);
-    let corrected = op(
-        "add",
-        [
-            base.clone(),
-            op("add", [correction, op("mul", [residual, slope])]),
-        ],
-    );
-    let score = op("ifelse", [finite, corrected, base]);
     r.count += 1;
-    Some(materialize(
-        m,
-        op("ifelse", [valid, score, op("neg", [Expr::Constant("inf")])]),
-    ))
+    Some(materialize(m, op("add", [score, penalty])))
 }

@@ -1358,8 +1358,14 @@ impl Reducer {
                 let residual = self.summary(
                     m,
                     observed,
-                    "positive_residual_sum",
-                    op("sum", [map("sub", [x.clone(), center.clone()])]),
+                    "positive_residual_mean",
+                    op(
+                        "sum",
+                        [map(
+                            "divide",
+                            [map("sub", [x.clone(), center.clone()]), n.clone()],
+                        )],
+                    ),
                 );
                 let logs = self.summary(
                     m,
@@ -1372,8 +1378,8 @@ impl Reducer {
                 let value = op(
                     "sub",
                     [
-                        op("add", [op("mul", [n, anchor]), linear]),
-                        op("mul", [rate, residual]),
+                        op("add", [op("mul", [n.clone(), anchor]), linear]),
+                        op("mul", [n, op("mul", [rate, residual])]),
                     ],
                 );
                 match valid {
@@ -1420,19 +1426,21 @@ impl Reducer {
             "Exponential" if real => {
                 let minimum = self.summary(m, observed, "minimum", op("minimum", [x.clone()]));
                 let valid = op("ge", [minimum.clone(), num(0.0)]);
-                let total = self.summary(
+                // The total may overflow even when the mean and log likelihood fit.
+                let mean = self.summary(
                     m,
                     observed,
-                    "nonnegative_sum",
-                    op("ifelse", [valid.clone(), op("sum", [x]), num(0.0)]),
+                    "nonnegative_mean",
+                    op(
+                        "ifelse",
+                        [
+                            valid.clone(),
+                            op("sum", [map("divide", [x, n.clone()])]),
+                            num(0.0),
+                        ],
+                    ),
                 );
-                let score = op(
-                    "sub",
-                    [
-                        op("mul", [n, self.anchor(m, f, &parameters, num(0.0))]),
-                        op("mul", [rate?, total]),
-                    ],
-                );
+                let score = op("mul", [n, self.anchor(m, f, &parameters, mean)]);
                 op(
                     "ifelse",
                     [
