@@ -23,6 +23,23 @@ fn weighted_scalar_constructor_broadcasts_compile_before_and_after_preparation()
 }
 
 #[test]
+fn iid_poisson_observations_keep_the_shared_log_rate() -> Result<(), Box<dyn std::error::Error>> {
+    let query = Context::default().parse(
+        "t=elementof(reals)\ny=external(cartpow(integers,4))\ninputs=(y,t)\n\
+         outputs=logdensityof(iid(Poisson(exp(t)),4),y)",
+        None,
+        None,
+    )?;
+    let ir = query.compile(&EmitOptions::default())?.stablehlo;
+    // Computing log([exp(t)]) loses t when exp underflows.
+    assert!(
+        !ir.lines()
+            .any(|s| s.contains("stablehlo.log ") && s.contains("tensor<1xf32>"))
+    );
+    Ok(())
+}
+
+#[test]
 fn broadcast_scores_with_a_fixed_parameter_prepare_like_iid()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();

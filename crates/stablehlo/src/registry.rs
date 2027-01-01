@@ -3109,7 +3109,20 @@ fn poisson_score(
     let in_support = e.compare("GE", v, &zero);
     // A mapped body or opaque container need not have reached link extraction.
     // Score the log rate directly before exp can round it to zero.
-    if let Some(eta) = link_argument(e, p.field_id(e, "rate")?, BuiltinId::Exp) {
+    let mut field = p.field_id(e, "rate")?;
+    // iid wraps each shared parameter once per observation axis.
+    if let MlirTy::Ranked(axes) = &v.ty {
+        for _ in axes {
+            let Some(Node::Call(c)) = e.definition(field) else {
+                break;
+            };
+            let (CallHead::Builtin(BuiltinId::Vector), &[cell]) = (c.head, &*c.args) else {
+                break;
+            };
+            field = cell;
+        }
+    }
+    if let Some(eta) = link_argument(e, field, BuiltinId::Exp) {
         let eta = e.lower_node(eta)?;
         return poisson_log_score(e, &eta, v, &in_support, relative);
     }
