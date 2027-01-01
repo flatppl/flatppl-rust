@@ -291,6 +291,8 @@ pub struct Emitter<'m> {
     scan_terminals: HashMap<NodeId, sequences::Components>,
     /// The scalar item and its inclusive bounds during a scan callback.
     scan_index: Option<(String, i64, i64)>,
+    /// A step with sparse updates can consume short rows by component.
+    step_point_updates: bool,
     /// The fan-out batch shape, set by [`crate::registry::lower_sample`] around
     /// a batched `builtin_sample(rng, ctor, input, n)` (spec §07 size dims).
     /// When `Some`, [`Emitter::rng`] OVERRIDES the per-element `out_ty` the
@@ -358,6 +360,7 @@ impl<'m> Emitter<'m> {
             scan_demand: None,
             scan_terminals: HashMap::new(),
             scan_index: None,
+            step_point_updates: false,
             batch_shape: None,
             columns: HashMap::new(),
             tuple_inputs: HashMap::new(),
@@ -830,8 +833,8 @@ impl<'m> Emitter<'m> {
             )
             && self.batch_rank(a) == 0
             && self.batch_rank(b) == 0
-            && ((self.known_rows.contains_key(&a.ssa) && self.simple_step_operand(b))
-                || (self.known_rows.contains_key(&b.ssa) && self.simple_step_operand(a)))
+            && ((self.component_step_operand(a) && self.simple_step_operand(b))
+                || (self.component_step_operand(b) && self.simple_step_operand(a)))
         {
             let rows = (0..width)
                 .map(|i| {
@@ -2406,6 +2409,8 @@ impl<'m> Emitter<'m> {
         value
     }
 
+    const STEP_WIDTHS: std::ops::RangeInclusive<u64> = 2..=4;
+
     fn step_width(&self, v: &Value) -> Option<u64> {
         if self.region_depth == 0
             || self.target != crate::Target::Gpu
@@ -2414,17 +2419,33 @@ impl<'m> Emitter<'m> {
             return None;
         }
         match shape(&v.ty) {
-            [Some(n @ 2..=4)] if v.elem == ElemKind::Real => Some(*n),
+            [Some(n)] if v.elem == ElemKind::Real && Self::STEP_WIDTHS.contains(n) => Some(*n),
             _ => None,
         }
     }
 
-    fn simple_step_operand(&self, v: &Value) -> bool {
+    pub(crate) fn step_update_width(&self, v: &Value) -> Option<u64> {
+        self.step_width(v).filter(|_| self.step_point_updates)
+    }
+
+    fn component_step_operand(&self, v: &Value) -> bool {
         self.known_rows.contains_key(&v.ssa)
-            || matches!(
-                self.pointwise.get(&v.ssa).map(|p| &p.op),
-                None | Some(Pointwise::Broadcast(..))
-            )
+            || (self.step_point_updates
+                && matches!(
+                    self.pointwise.get(&v.ssa).map(|p| &p.op),
+                    Some(Pointwise::DynamicGather(..))
+                ))
+    }
+
+    fn simple_step_operand(&self, v: &Value) -> bool {
+        if self.component_step_operand(v) {
+            return true;
+        }
+        match self.pointwise.get(&v.ssa).map(|p| &p.op) {
+            None | Some(Pointwise::Broadcast(..)) => true,
+            Some(Pointwise::Select(c, _, _)) => self.step_point_updates && c.ty == MlirTy::Scalar,
+            _ => false,
+        }
     }
 
     fn step_component(&mut self, v: &Value, i: u64) -> Value {

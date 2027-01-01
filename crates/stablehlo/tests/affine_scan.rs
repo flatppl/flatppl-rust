@@ -350,6 +350,29 @@ outputs = sum(states[128])";
 }
 
 #[test]
+fn gpu_steps_keep_fixed_point_updates_in_components() {
+    let source = "init = elementof(cartpow(reals,3))
+rows = elementof(cartpow(cartpow(reals,3),64))
+step(s,i,p) = (s .+ p[i]) .+ (scatter(s[1],3,2) .+ scatter0(s[2],3,0))
+states = scan(step,init,indicesof(rows),rows)
+inputs = (init,rows)
+outputs = sum(states[64])";
+    for (target, enzyme, masks) in [
+        (Target::Gpu, false, false),
+        (Target::Gpu, true, true),
+        (Target::Cpu, false, true),
+    ] {
+        let ir = emit_scan(source, target, Dtype::F64, enzyme);
+        assert!(ir.contains("stablehlo.while"));
+        assert_eq!(ir.contains("stablehlo.select"), masks, "{ir}");
+        let vector_add = ir
+            .lines()
+            .any(|line| line.contains(" = stablehlo.add ") && line.contains("tensor<3xf64>"));
+        assert_eq!(vector_add, masks);
+    }
+}
+
+#[test]
 fn empty_and_large_state_scans_keep_their_existing_lowering() {
     let empty = "seed = elementof(reals)\n\
                  xs = filter(x -> x > 10.0, [1.0,2.0])\n\

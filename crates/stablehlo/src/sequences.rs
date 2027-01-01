@@ -998,10 +998,10 @@ impl Emitter<'_> {
             debug_assert!(!terminal && selected.is_none());
             buffers = values;
         } else if n > first {
-            let width = if reduce {
-                1
+            let (width, point_updates) = if reduce {
+                (1, false)
             } else {
-                self.scan_block_width(body, &state, xs, n, terminal)
+                self.scan_block_plan(body, &state, xs, n, terminal)
             };
             // Serial loops also save a position read, but short scans rarely
             // recover the cost of planning the integer range.
@@ -1138,7 +1138,9 @@ impl Emitter<'_> {
                     types.push(ty.clone());
                 }
                 let previous_index = std::mem::replace(&mut e.scan_index, scan_index);
+                let previous_updates = std::mem::replace(&mut e.step_point_updates, point_updates);
                 let output = e.call_components(body, &entries, &arguments, &types);
+                e.step_point_updates = previous_updates;
                 e.scan_index = previous_index;
                 let output = output?.align(&state, id)?;
                 let mut next = Vec::with_capacity(args.len());
@@ -1352,20 +1354,22 @@ impl Emitter<'_> {
 
     /// Small real carries have little device parallelism. Group ordered steps
     /// per GPU loop to amortize launch overhead without reassociating them.
-    fn scan_block_width(
+    /// A step with fixed scatter updates also benefits from keeping its row
+    /// loads in components. Doing this for dense steps adds GPU launches.
+    fn scan_block_plan(
         &self,
         body: NodeId,
         state: &Components,
         xs: &Components,
         length: u64,
         terminal: bool,
-    ) -> u64 {
+    ) -> (u64, bool) {
         if self.target.serial_scans()
             || length < 32
             || !self.call_frame.is_empty()
             || self.region_depth != 0
         {
-            return 1;
+            return (1, false);
         }
         // A vector pullback also carries the accumulated parameter derivatives.
         // Keep scalar scans on their existing schedule.
@@ -1384,7 +1388,7 @@ impl Emitter<'_> {
             || !state.values.iter().all(compact_state)
             || !xs.values.iter().all(compact_items)
         {
-            return 1;
+            return (1, false);
         }
         let mut math_cost = (length >= 64
             && !vector
@@ -1395,6 +1399,7 @@ impl Emitter<'_> {
         .then_some(0);
         // Bound repeated code and skip nested loops. Already-bound operands
         // are captured once in the enclosing function.
+        let mut point_updates = false;
         let mut pending = vec![body];
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -1402,12 +1407,24 @@ impl Emitter<'_> {
                 continue;
             }
             if seen.len() > max_nodes {
-                return 1;
+                return (1, false);
             }
             let node = self.m.node(id);
             if let Node::Call(call) = node {
                 if call.args.len() + call.named.len() > max_nodes {
-                    return 1;
+                    return (1, false);
+                }
+                if vector
+                    && matches!(
+                        call.head.builtin(),
+                        Some(BuiltinId::Scatter | BuiltinId::Scatter0)
+                    )
+                    && let [_, size, index] = call.args.as_ref()
+                    && matches!(self.m.node(*index), Node::Lit(Scalar::Int(_)))
+                    && let Node::Lit(Scalar::Int(n)) = self.m.node(*size)
+                    && u64::try_from(*n).is_ok_and(|n| Self::STEP_WIDTHS.contains(&n))
+                {
+                    point_updates = true;
                 }
                 // A short carry can still gather a long vector or a matrix
                 // each step. Such gathers already have parallel work and
@@ -1419,13 +1436,13 @@ impl Emitter<'_> {
                             if matches!(shape.as_ref(), [Dim::Static(n)] if u64::from(*n) > COMPACT_VECTOR))
                     })
                 {
-                    return 1;
+                    return (1, false);
                 }
                 if matches!(
                     call.head.bare_name(self.m),
                     Some("scan" | "reduce" | "builtin_sample" | "integral")
                 ) {
-                    return 1;
+                    return (1, false);
                 }
                 if let Some(cost) = math_cost {
                     math_cost = self.scalar_scan_cost(call).map(|extra| cost + extra);
@@ -1437,7 +1454,7 @@ impl Emitter<'_> {
                 pending.push(target);
             }
         }
-        if vector {
+        let width = if vector {
             flatppl_optimise::ordered_vector_width_with_rules(length, seen.len(), &self.rules)
         } else if let Some(math_cost) = math_cost {
             flatppl_optimise::ordered_scalar_width_with_rules(
@@ -1448,7 +1465,8 @@ impl Emitter<'_> {
             )
         } else {
             4
-        }
+        };
+        (width, point_updates)
     }
 
     /// Only widen elementary scalar steps. Dynamic indexing, control flow and

@@ -384,8 +384,19 @@ pub(crate) fn lower_scatter(
     // One update per call is a select under a coordinate mask: elementwise, no scatter.
     if point.is_empty() {
         let shape = tensor(&size);
-        let zero = e.scatter_zero(values.elem);
-        let zero = e.broadcast_in_dim(&zero, &[], shape.clone());
+        let scalar = e.scatter_zero(values.elem);
+        let zero = e.broadcast_in_dim(&scalar, &[], shape.clone());
+        // Keep a fixed one-point update as scalar components in short GPU
+        // recurrences. The next step can use them without a vector mask.
+        if let Some(width) = e.step_update_width(&zero)
+            && let [(index, None)] = coordinates.as_slice()
+            && let Some(i) = e.constant_int(index)
+            && (0..width as i64).contains(&i)
+        {
+            let mut rows = vec![scalar; width as usize];
+            rows[i as usize] = values;
+            return Ok(e.vector(&rows));
+        }
         let mask = e.one_point_mask(&size, &selected, &coordinates, &zero);
         let others: Vec<u64> = (0..size.len() as u64)
             .filter(|axis| !selected.contains(&(*axis as usize)))
