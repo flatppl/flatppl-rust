@@ -33,6 +33,7 @@ mod grouped_positive;
 mod grouped_predictors;
 mod histogram;
 mod logistic;
+mod mergeable;
 mod metric;
 mod multivariate;
 mod packing;
@@ -47,6 +48,7 @@ mod sorted;
 mod structural;
 mod vectorize;
 use flatppl_core::graph::{build_call, build_record};
+pub use mergeable::prepare_mergeable_likelihood;
 pub use metric::{
     GaussianProjection, gaussian_blocks, gaussian_projection, geometric_projection,
     likelihood_projection,
@@ -751,6 +753,7 @@ struct Reducer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReductionPolicy {
     Disabled,
+    Mergeable,
     Portable,
     BrowserRegression,
     BeforeAd,
@@ -886,6 +889,9 @@ impl Reducer {
     }
 
     fn reduce(&mut self, m: &mut Module, id: NodeId) -> Option<NodeId> {
+        if self.policy == ReductionPolicy::Mergeable {
+            return mergeable::reduce(self, m, id);
+        }
         if self.browser() {
             return self.reduce_regression(m, id);
         }
@@ -1021,7 +1027,7 @@ impl Reducer {
         let [Dim::Static(size)] = shape.as_ref() else {
             return None;
         };
-        if *size < 2 || !matches!(*elem, Type::Scalar(_)) {
+        if !self.enough_rows(*size) || !matches!(*elem, Type::Scalar(_)) {
             return None;
         }
         let name = m.resolve(f.constructor).to_string();
@@ -1063,7 +1069,7 @@ impl Reducer {
             .map(|(_, id)| *id);
         let observed = f.observed;
         let x = Expr::Node(observed);
-        let n = num(*size as f64);
+        let n = self.observation_count(m, observed, *size);
         let real = matches!(*elem, Type::Scalar(ScalarType::Real));
         let scalar_support = match m.valueset_of(observed) {
             Some(ValueSet::CartPow(set, _)) => Some(set.as_ref()),
@@ -1498,6 +1504,11 @@ impl Reducer {
                         Expr::Integer(i64::from(*size)),
                     ],
                 );
+                let supported = if self.policy == ReductionPolicy::Mergeable {
+                    self.summary(m, observed, "bernoulli_valid", supported)
+                } else {
+                    supported
+                };
                 let outside = self.anchor(m, f, &parameters, Expr::Integer(2));
                 let p = p?;
                 let p_name = parameters[0].0;
@@ -1732,7 +1743,7 @@ fn reduce(
     precision: Option<RealPrecision>,
     report: Option<&mut ReductionReport>,
     policy: ReductionPolicy,
-) -> (usize, Vec<Symbol>, HashMap<NodeId, NodeId>) {
+) -> Reducer {
     let boundary = query::promoted_input_names(m);
     let summaries: Vec<_> = summary_bindings(m)
         .filter(|_| policy != ReductionPolicy::Disabled)
@@ -1779,13 +1790,11 @@ fn reduce(
         let _ = flatppl_infer::infer(m);
     }
     if let Some(report) = report {
-        report.decisions.extend(reducer.report.unwrap().decisions);
+        report
+            .decisions
+            .extend(reducer.report.take().unwrap().decisions);
     }
-    (
-        reducer.count,
-        reducer.summaries,
-        reducer.shared_normal_scale,
-    )
+    reducer
 }
 
 /// Combine fixed counts before source AD constructs one adjoint per observation.
@@ -1824,7 +1833,7 @@ pub fn sufficient_statistics_for_target(
     } else {
         ReductionPolicy::Portable
     };
-    reduce(m, allowed, None, report, policy).0
+    reduce(m, allowed, None, report, policy).count
 }
 
 /// Split a FlatPDL query into preparation and scoring without changing ordinary
@@ -1911,31 +1920,12 @@ fn try_prepare_likelihood(
         node: output,
         reason: reason.into(),
     };
-    let input_nodes = signature(m, "inputs");
-    let input_names: HashSet<_> = input_nodes
-        .iter()
-        .filter_map(|id| match m.node(*id) {
-            Node::Ref(r) if r.ns == RefNs::SelfMod => Some(m.resolve(r.name).to_string()),
-            _ => None,
-        })
-        .collect();
-    if data_inputs.iter().any(|name| !input_names.contains(name))
-        || data_inputs.iter().collect::<HashSet<_>>().len() != data_inputs.len()
-    {
-        return Err(refuse(
-            "data inputs must name distinct declared query inputs",
-        ));
-    }
-    let mut score = m.clone();
-    let roots = [score.intern("inputs"), score.intern("outputs")];
-    graph::retain_reachable(&mut score, &roots);
-    let declared: Vec<_> = data_inputs.iter().map(|name| score.intern(name)).collect();
-    let allowed: HashSet<_> = declared
-        .into_iter()
-        .flat_map(|name| score.alias_chain(name))
-        .collect();
-    let (_, added, shared_normal_scale) =
-        reduce(&mut score, allowed.clone(), Some(precision), report, policy);
+    let (mut score, allowed) = preparation_inputs(m, output, data_inputs)?;
+    let Reducer {
+        summaries: added,
+        shared_normal_scale,
+        ..
+    } = reduce(&mut score, allowed.clone(), Some(precision), report, policy);
     let boundary = query::promoted_input_names(&score);
     let mut proofs = HashMap::new();
     let fixed = fixed_qr::prepare(&mut score, &boundary, &allowed, &mut proofs);
@@ -1976,6 +1966,55 @@ fn try_prepare_likelihood(
         (packed.summaries, packed.projections)
     } else {
         (summaries, Vec::new())
+    };
+    split_summaries(score, allowed, summaries, projections, shared_normal_scale).map(Some)
+}
+
+fn preparation_inputs(
+    m: &Module,
+    output: NodeId,
+    data_inputs: &[String],
+) -> Result<(Module, HashSet<Symbol>), PreparationError> {
+    let input_nodes = signature(m, "inputs");
+    let input_names: HashSet<_> = input_nodes
+        .iter()
+        .filter_map(|id| match m.node(*id) {
+            Node::Ref(r) if r.ns == RefNs::SelfMod => Some(m.resolve(r.name).to_string()),
+            _ => None,
+        })
+        .collect();
+    if data_inputs.iter().any(|name| !input_names.contains(name))
+        || data_inputs.iter().collect::<HashSet<_>>().len() != data_inputs.len()
+    {
+        return Err(PreparationError {
+            node: output,
+            reason: "data inputs must name distinct declared query inputs".into(),
+        });
+    }
+    let mut score = m.clone();
+    let roots = [score.intern("inputs"), score.intern("outputs")];
+    graph::retain_reachable(&mut score, &roots);
+    let declared: Vec<_> = data_inputs.iter().map(|name| score.intern(name)).collect();
+    let allowed: HashSet<_> = declared
+        .into_iter()
+        .flat_map(|name| score.alias_chain(name))
+        .collect();
+    Ok((score, allowed))
+}
+
+fn split_summaries(
+    mut score: Module,
+    allowed: HashSet<Symbol>,
+    summaries: Vec<Symbol>,
+    projections: Vec<(Symbol, NodeId)>,
+    shared_normal_scale: HashMap<NodeId, NodeId>,
+) -> Result<PreparedLikelihood, PreparationError> {
+    let input_nodes = signature(&score, "inputs");
+    let boundary = query::promoted_input_names(&score);
+    let score_output = binding(&score, "outputs").unwrap();
+    let refuse = |reason: &str| PreparationError {
+        node: score_output,
+        reason: reason.into(),
     };
     let mut preparation = score.clone();
     let outputs: Vec<_> = summaries
@@ -2033,26 +2072,32 @@ fn try_prepare_likelihood(
     for module in [&mut preparation, &mut score] {
         let roots = [module.intern("inputs"), module.intern("outputs")];
         graph::retain_reachable(module, &roots);
-        let diagnostics = flatppl_infer::infer(module);
-        if diagnostics
-            .iter()
-            .any(|d| matches!(d.severity, flatppl_infer::Severity::Error))
-        {
-            return Err(refuse(&format!(
-                "summary inference failed: {diagnostics:?}"
-            )));
-        }
+        infer_summary_query(module, score_output)?;
     }
     let summaries = summaries
         .iter()
         .map(|name| score.resolve(*name).to_string())
         .collect();
-    Ok(Some(PreparedLikelihood {
+    Ok(PreparedLikelihood {
         preparation,
         score,
         summaries,
         shared_normal_scale,
-    }))
+    })
+}
+
+fn infer_summary_query(module: &mut Module, node: NodeId) -> Result<(), PreparationError> {
+    let diagnostics = flatppl_infer::infer(module);
+    if diagnostics
+        .iter()
+        .any(|d| matches!(d.severity, flatppl_infer::Severity::Error))
+    {
+        return Err(PreparationError {
+            node,
+            reason: format!("summary inference failed: {diagnostics:?}"),
+        });
+    }
+    Ok(())
 }
 
 fn summary_set(m: &mut Module, ty: &Type) -> Option<NodeId> {

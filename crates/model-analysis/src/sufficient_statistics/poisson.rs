@@ -323,7 +323,9 @@ fn observations(r: &Reducer, m: &Module, f: &Factor) -> Option<u32> {
     let [Dim::Static(count)] = shape.as_ref() else {
         return None;
     };
-    if *count < 2 || *count > 1 << 24 || !matches!(elem.as_ref(), Type::Scalar(ScalarType::Integer))
+    if !r.enough_rows(*count)
+        || *count > 1 << 24
+        || !matches!(elem.as_ref(), Type::Scalar(ScalarType::Integer))
     {
         return None;
     }
@@ -332,7 +334,7 @@ fn observations(r: &Reducer, m: &Module, f: &Factor) -> Option<u32> {
 
 pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<NodeId> {
     let count = observations(r, m, f)?;
-    let n = num(count as f64);
+    let n = r.observation_count(m, f.observed, count);
     let parameter = f
         .parameters
         .iter()

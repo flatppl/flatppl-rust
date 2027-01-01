@@ -1094,7 +1094,7 @@ impl Context {
         })
     }
 
-    fn prepared_query(
+    pub(crate) fn prepared_query(
         &mut self,
         original: &LoadedModule,
         mut module: Module,
