@@ -7,6 +7,8 @@
 //! An array of arrays (§03 "Vectors of vectors are not interpreted as matrices")
 //! lowers to the same tensor as a matrix, so its nesting is read from the inferred type.
 
+use std::collections::{BTreeMap, HashSet};
+
 use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, Node, NodeId, Scalar, Type};
 
@@ -197,6 +199,117 @@ pub(crate) fn lower_onehot(
     let idx = e.index_vector(n, false);
     let hit = e.compare("EQ", &idx, &i);
     Ok(e.convert(&hit, ElemKind::Real))
+}
+
+/// On CPU, avoid a full mask per scalar update once there are at least
+/// as many updates as cells. GPUs do better with the parallel masks.
+pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, EmitError>> {
+    use flatppl_core::{Dim, ScalarType};
+
+    if e.target() != crate::Target::Cpu || e.restrict_enzyme_compatible() {
+        return None;
+    }
+    let Type::Array { shape, elem } = e.type_of(id)? else {
+        return None;
+    };
+    let [Dim::Static(n)] = **shape else {
+        return None;
+    };
+    let n = n as usize;
+    if n == 0 || **elem != Type::Scalar(ScalarType::Real) {
+        return None;
+    }
+    let mut terms = Vec::new();
+    point_terms(e, id, n, &mut HashSet::new(), &mut terms)?;
+    // Each binary sum has one fewer join than updates. For short sums
+    // the masks often fuse better than a concatenation under batching.
+    let updates = terms.len().div_ceil(2);
+    if updates < n || updates < 128 {
+        return None;
+    }
+    // Merge only overlapping cells. The postorder traversal keeps the
+    // original grouping of additions even when several reads share a cell.
+    let mut stack = Vec::new();
+    for term in terms {
+        if let Some((index, value)) = term {
+            let v = match e.lower_node(value) {
+                Ok(v) if v.elem == ElemKind::Real && v.ty == MlirTy::Scalar => v,
+                Ok(_) => return None,
+                Err(err) => return Some(Err(err)),
+            };
+            stack.push(BTreeMap::from([(index, v)]));
+        } else {
+            let rhs = stack.pop()?;
+            let lhs = stack.last_mut()?;
+            for (i, b) in rhs {
+                lhs.entry(i).and_modify(|a| *a = e.add(a, &b)).or_insert(b);
+            }
+        }
+    }
+    let values = stack.pop()?;
+    let distinct = values.len() > 1;
+    let zero = e.scalar(0.0);
+    let mut entries = vec![zero.clone(); n];
+    for (index, value) in values {
+        entries[index] = value;
+    }
+    // At distinct positions every cell also receives a positive zero.
+    // Keep its effect on negative zero without materializing every mask.
+    let result = e.vector(&entries);
+    Some(Ok(if distinct {
+        let is_zero = e.compare("EQ", &result, &zero);
+        e.select(&is_zero, &zero, &result)
+    } else {
+        result
+    }))
+}
+
+/// Each point contributes one (index, scalar) pair. None joins two sums.
+fn point_terms(
+    e: &Emitter,
+    id: NodeId,
+    n: usize,
+    seen: &mut HashSet<NodeId>,
+    terms: &mut Vec<Option<(usize, NodeId)>>,
+) -> Option<()> {
+    if e.bound_tensor(id).is_some() {
+        return None;
+    }
+    let Node::Call(call) = e.node(id) else {
+        return None;
+    };
+    match (call.head.builtin()?, call.args.as_ref()) {
+        // The normal memoized lowering handles shared subtrees.
+        (BuiltinId::Add, &[a, b]) => {
+            // Reject ordinary chains of vector additions before walking
+            // every prefix of the chain.
+            if ![a, b].iter().all(|&child| {
+                matches!(e.node(child), Node::Call(c) if matches!(c.head.builtin(),
+                    Some(BuiltinId::Add | BuiltinId::Scatter | BuiltinId::Scatter0)))
+            }) || !seen.insert(id)
+            {
+                return None;
+            }
+            point_terms(e, a, n, seen, terms)?;
+            point_terms(e, b, n, seen, terms)?;
+            terms.push(None);
+        }
+        (op @ (BuiltinId::Scatter | BuiltinId::Scatter0), &[value, size, index]) => {
+            let (Node::Lit(Scalar::Int(size)), Node::Lit(Scalar::Int(i))) =
+                (e.unbound_node(size)?, e.unbound_node(index)?)
+            else {
+                return None;
+            };
+            let index =
+                usize::try_from(i.checked_sub(i64::from(op == BuiltinId::Scatter))?).ok()?;
+            if *size != n as i64 || index >= n {
+                return None;
+            }
+            terms.push(Some((index, value)));
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 /// `scatter(values, size, selectors...)`: add each value at its selected position

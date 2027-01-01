@@ -113,6 +113,35 @@ fn repeated_point_updates_share_one_literal_mask() {
     }
 }
 
+fn point_updates(last: &str) -> String {
+    let terms = (1..128)
+        .map(|i| format!("scatter(x[{i}], 128, {i})"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    format!(
+        "x = elementof(cartpow(reals, 128))\ni = elementof(integers)\n\
+             inputs = (x, i)\noutputs = {terms} + scatter0(x[128], 128, {last})\n"
+    )
+}
+
+#[test]
+fn sum_of_fixed_updates_keeps_repeated_additions_scalar_on_cpu() {
+    let source = point_updates("1");
+    let ir = emit(&source).unwrap();
+    assert!(!ir.contains("stablehlo.iota"), "{ir}");
+    // One scalar addition at cell 2 and one vector select to preserve signed zero.
+    assert_eq!(ir.matches("stablehlo.add").count(), 1, "{ir}");
+    assert_eq!(ir.matches("stablehlo.select").count(), 1, "{ir}");
+    assert!(ir.contains("stablehlo.concatenate"), "{ir}");
+}
+
+#[test]
+fn sum_with_a_runtime_position_keeps_its_mask() {
+    let ir = emit(&point_updates("i")).unwrap();
+    assert!(ir.contains("stablehlo.iota"), "{ir}");
+    assert!(ir.contains("stablehlo.compare"), "{ir}");
+}
+
 /// One value at a runtime point is a select under a coordinate mask.
 #[test]
 fn a_runtime_point_is_a_masked_select() {

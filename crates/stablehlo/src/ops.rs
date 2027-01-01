@@ -1754,6 +1754,11 @@ pub(crate) fn lower_bare_arith<'m>(
     {
         return result;
     }
+    if head == "add"
+        && let Some(result) = crate::arrays::point_sum(e, id)
+    {
+        return result;
+    }
     if head == "sub"
         && e.sufficient_statistics
         && let Some(score) = crate::registry::relative_score(e, a, b)?
