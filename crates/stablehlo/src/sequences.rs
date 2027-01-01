@@ -857,11 +857,16 @@ impl Emitter<'_> {
             }
             _ => None,
         };
+        // A terminal reader can take the loop carry directly. Keep Enzyme's
+        // one-row write for its cotangent path.
+        let final_carry =
+            terminal && self.target == crate::Target::Gpu && !self.restrict_enzyme_compatible;
         let histories: Vec<_> = keys
             .iter()
             .enumerate()
             .filter_map(|(i, &key)| {
                 (!reduce
+                    && !final_carry
                     && !key
                     && selected.is_none_or(|(names, fields)| fields.contains(&names[i])))
                 .then_some(i)
@@ -1232,10 +1237,18 @@ impl Emitter<'_> {
                 self.scan_blocks(&inits, &types, 0..steps, width, &block)?
             };
             if terminal {
-                let values = results[out_start..]
+                let final_values = if final_carry {
+                    &results[start..out_start]
+                } else {
+                    &results[out_start..]
+                };
+                let values = final_values
                     .iter()
                     .zip(&state.values)
                     .map(|(buffer, carry)| {
+                        if final_carry {
+                            return self.axes_view(buffer, self.axes_of(carry));
+                        }
                         let limits: Vec<_> =
                             shape(&buffer.ty).iter().map(|dim| dim.unwrap()).collect();
                         let row = self.slice(
