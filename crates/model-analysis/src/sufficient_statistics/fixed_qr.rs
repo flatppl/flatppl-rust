@@ -1,4 +1,4 @@
-//! Move fixed reductions and QR results across the declared preparation boundary.
+//! Move reductions and slow parameter blocks across the declared preparation boundary.
 
 use super::{
     PREFIX, ProofCache, bind_summary, binding, data_only_cached, operation, resolve, summary_set,
@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Default)]
 struct Dependencies {
-    qr: bool,
+    block: bool,
     reduction: bool,
     input: bool,
 }
@@ -23,7 +23,39 @@ struct Cut<'a> {
     dependencies: Vec<Option<Dependencies>>,
     rewritten: HashMap<(NodeId, Option<query::Component>), NodeId>,
     summaries: HashSet<Symbol>,
+    gaussians: HashMap<NodeId, (NodeId, NodeId)>,
     serial: usize,
+}
+
+// The explicit split lets callers choose the lifetime of costly parameter
+// blocks. Keep automatic preparation limited to its fixed-data policy.
+fn block(m: &Module, call: &Call, explicit: bool) -> bool {
+    if call.head == CallHead::Builtin(BuiltinId::Qr) {
+        return true;
+    }
+    explicit && match call.head {
+        CallHead::Builtin(BuiltinId::Mul) => call.args.len() == 2
+            && call.args.iter().all(
+                |&x| matches!(m.type_of(x), Some(Type::Array { shape, .. }) if shape.len() == 2),
+            ),
+        CallHead::Builtin(BuiltinId::BuiltinLogdensityof) => {
+            matches!(call.args.first().map(|&k| m.node(k)), Some(Node::Const(name)) if m.resolve(*name) == "MvNormal")
+        }
+        CallHead::Builtin(
+            BuiltinId::Inv
+            | BuiltinId::LowerCholesky
+            | BuiltinId::Linsolve
+            | BuiltinId::Det
+            | BuiltinId::Logabsdet
+            | BuiltinId::Scatter
+            | BuiltinId::Scatter0,
+        ) => true,
+        CallHead::User(callee) => matches!(
+            graph::callee_member(m, callee),
+            Some(flatppl_core::MemberId::ExtLinearAlgebra(_))
+        ),
+        _ => false,
+    }
 }
 
 fn reduction(op: &str) -> bool {
@@ -50,6 +82,14 @@ fn reduction(op: &str) -> bool {
 
 // A callable, conditional, empty broadcast or projection can leave a producer unused.
 fn evaluated_children(m: &Module, id: NodeId, call: &Call) -> usize {
+    if let CallHead::User(callee) = call.head
+        && matches!(
+            graph::callee_member(m, callee),
+            Some(flatppl_core::MemberId::ExtLinearAlgebra(_))
+        )
+    {
+        return 1 + call.args.len() + call.named.len();
+    }
     let Some((op, _)) = operation(m, id) else {
         return 0;
     };
@@ -64,11 +104,49 @@ fn evaluated_children(m: &Module, id: NodeId, call: &Call) -> usize {
     match op {
         // Only the first operand is unconditional. A broadcast starts with its head.
         "ifelse" | "land" | "lor" => 1 + usize::from(broadcast),
-        "add" | "sub" | "mul" | "divide" | "pow" | "neg" | "max" | "min" | "abs" | "abs2"
-        | "lt" | "le" | "gt" | "ge" | "equal" | "lnot" | "iszero" | "real" | "integer" | "exp"
-        | "expm1" | "log" | "log1p" | "log1mexp" | "logaddexp" | "sqrt" | "softplus"
-        | "invlogit" | "logit" | "tanh" | "sin" | "cos" | "transpose" | "record" | "tuple"
-        | "table" | "vector" => all,
+        "add"
+        | "sub"
+        | "mul"
+        | "divide"
+        | "pow"
+        | "neg"
+        | "max"
+        | "min"
+        | "abs"
+        | "abs2"
+        | "lt"
+        | "le"
+        | "gt"
+        | "ge"
+        | "equal"
+        | "lnot"
+        | "iszero"
+        | "real"
+        | "integer"
+        | "exp"
+        | "expm1"
+        | "log"
+        | "log1p"
+        | "log1mexp"
+        | "logaddexp"
+        | "sqrt"
+        | "softplus"
+        | "invlogit"
+        | "logit"
+        | "tanh"
+        | "sin"
+        | "cos"
+        | "transpose"
+        | "record"
+        | "tuple"
+        | "table"
+        | "vector"
+        | "builtin_logdensityof"
+        | "linsolve"
+        | "det"
+        | "logabsdet"
+        | "inv"
+        | "lower_cholesky" => all,
         // Aggregate binds its own axes. Only move a closed aggregate as a whole.
         op if op != "aggregate" && reduction(op) => all,
         _ => 0,
@@ -133,12 +211,12 @@ impl Cut<'_> {
                 result = self.dependencies(m, selected);
             }
             Node::Call(call) => {
-                result.qr = call.head == CallHead::Builtin(BuiltinId::Qr);
+                result.block = block(m, call, !self.data.is_empty());
                 result.reduction =
                     matches!(call.head, CallHead::Builtin(h) if reduction(m.resolve(h)));
                 m.for_each_child(id, |child| {
                     let child = self.dependencies(m, child);
-                    result.qr |= child.qr;
+                    result.block |= child.block;
                     result.reduction |= child.reduction;
                     result.input |= child.input;
                 });
@@ -151,7 +229,7 @@ impl Cut<'_> {
                             | BuiltinId::Indicesof0
                     )
                 ) {
-                    result.qr = false;
+                    result.block = false;
                     result.reduction = false;
                 }
             }
@@ -161,9 +239,88 @@ impl Cut<'_> {
         result
     }
 
+    fn summary(&mut self, m: &mut Module, id: NodeId) -> NodeId {
+        let (name, reference) = bind_summary(m, id, &mut self.serial);
+        self.summaries.insert(name);
+        reference
+    }
+
+    // MvNormal hides the expensive block. Keep its own validation and
+    // normalization by evaluating the density at its mean in preparation.
+    // The only remaining term is -||L⁻¹(y - mu)||²/2, L Lᵀ = cov.
+    fn gaussian(&mut self, m: &mut Module, id: NodeId) -> Option<NodeId> {
+        use super::{Expr, call, map, materialize, multivariate::real_shape, num, op};
+        use flatppl_core::{
+            MemberId, Scalar, ScalarType, StdModule, member::members::ExtLinearAlgebra,
+        };
+        let [k, params, y] = *call(m, id, "builtin_logdensityof")?.args else {
+            return None;
+        };
+        if !matches!(m.node(k),Node::Const(name) if m.resolve(*name)=="MvNormal") {
+            return None;
+        }
+        let fields = &call(m, resolve(m, params, self.inputs), "record")?.named;
+        let field = |key| {
+            fields
+                .iter()
+                .find(|f| m.resolve(f.name) == key)
+                .map(|f| (f.name, f.value))
+        };
+        let (mean_name, mu) = field("mu")?;
+        let (cov_name, cov) = field("cov")?;
+        let [n] = *real_shape(m.type_of(y)?)?.as_slice() else {
+            return None;
+        };
+        if real_shape(m.type_of(mu)?)? != [n]
+            || real_shape(m.type_of(cov)?)? != [n, n]
+            || !self.available(m, cov)
+        {
+            return None;
+        }
+        let key = resolve(m, cov, self.inputs);
+        let (l, constant) = if let Some(&pair) = self.gaussians.get(&key) {
+            pair
+        } else {
+            let zero = materialize(m, op("fill", [num(0.0), Expr::Integer(n as i64)]));
+            let args = graph::build_record(m, &[(mean_name, zero), (cov_name, cov)]);
+            let anchor = graph::call(m, BuiltinId::BuiltinLogdensityof, &[k, args, zero]);
+            m.set_type(anchor, Type::Scalar(ScalarType::Real));
+            let lower = graph::call(m, BuiltinId::LowerCholesky, &[cov]);
+            m.set_type(lower, m.type_of(cov)?.clone());
+            let pair = (self.summary(m, lower), self.summary(m, anchor));
+            self.gaussians.insert(key, pair);
+            pair
+        };
+        let alias = graph::standard_module_alias(m, StdModule::ExtLinearAlgebra, "__linalg");
+        let solve = graph::member_ref(
+            m,
+            alias,
+            MemberId::ExtLinearAlgebra(ExtLinearAlgebra::SolveTriangular),
+        );
+        let yes = m.alloc(Node::Lit(Scalar::Bool(true)));
+        let no = m.alloc(Node::Lit(Scalar::Bool(false)));
+        let residual = materialize(m, map("sub", [Expr::Node(y), Expr::Node(mu)]));
+        let z = Expr::Node(m.alloc(Node::Call(Call {
+            head: CallHead::User(solve),
+            args: Box::new([l, residual, yes, no]),
+            named: Box::default(),
+            inputs: None,
+        })));
+        Some(materialize(
+            m,
+            op(
+                "sub",
+                [
+                    Expr::Node(constant),
+                    op("mul", [num(0.5), op("sum", [map("abs2", [z])])]),
+                ],
+            ),
+        ))
+    }
+
     fn rewrite(&mut self, m: &mut Module, id: NodeId) -> NodeId {
         let deps = self.dependencies(m, id);
-        if !deps.qr && !deps.reduction {
+        if !deps.block && !deps.reduction {
             return id;
         }
         // Reading the same field twice can produce distinct get nodes.
@@ -177,13 +334,21 @@ impl Cut<'_> {
             && matches!(m.node(id), Node::Call(_))
             // A scalar statistic may feed an arbitrarily large broadcast.
             // Keep the expansion in the score and pass just the statistic.
-            && (deps.qr || matches!(m.type_of(id), Some(Type::Scalar(_))))
+            && (deps.block || matches!(m.type_of(id), Some(Type::Scalar(_))))
             // Both Q and transpose(Q) can feed the response. Pass Q once.
             && graph::expect_call(m, id, BuiltinId::Transpose).is_none()
             && self.available(m, id)
             && m.type_of(id)
                 .cloned()
                 .is_some_and(|ty| summary_set(m, &ty).is_some());
+        if !exportable
+            && !self.data.is_empty()
+            && !m.is_guarded_likelihood(id)
+            && let Some(score) = self.gaussian(m, id)
+        {
+            self.rewritten.insert(key, score);
+            return score;
+        }
         let result = match m.node(id) {
             // Rewrite this use. Another use of the same binding can belong to
             // a callable with its own inputs or to an untaken branch.
@@ -192,11 +357,7 @@ impl Cut<'_> {
                 let result = self.rewrite(m, rhs);
                 if result == rhs { id } else { result }
             }
-            Node::Call(_) if exportable => {
-                let (name, reference) = bind_summary(m, id, &mut self.serial);
-                self.summaries.insert(name);
-                reference
-            }
+            Node::Call(_) if exportable => self.summary(m, id),
             Node::Call(_) if let Some(selected) = self.selected_component(m, id) => {
                 let result = self.rewrite(m, selected);
                 if result == selected { id } else { result }
@@ -233,7 +394,7 @@ pub(super) fn prepare(
 ) -> HashSet<Symbol> {
     if !(0..m.node_count()).any(|i| {
         matches!(m.node(NodeId::from_usize(i)), Node::Call(call)
-            if matches!(call.head, CallHead::Builtin(h) if h == BuiltinId::Qr || reduction(m.resolve(h))))
+            if block(m,call,!data.is_empty()) || matches!(call.head, CallHead::Builtin(h) if reduction(m.resolve(h))))
     }) {
         return HashSet::new();
     }
@@ -245,6 +406,7 @@ pub(super) fn prepare(
         dependencies: vec![None; m.node_count()],
         rewritten: HashMap::new(),
         summaries: HashSet::new(),
+        gaussians: HashMap::new(),
         serial: 0,
     };
     let rewritten = cut.rewrite(m, output);

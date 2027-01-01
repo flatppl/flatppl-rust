@@ -569,6 +569,18 @@ pub(crate) fn data_only_cached(
                 .iter()
                 .map(|&child| (child, locals.clone(), true))
                 .collect(),
+            // A standard linear algebra function has no runtime captures.
+            // Its explicit arguments still pass through the dependency check.
+            Node::Ref(Ref {
+                ns: RefNs::Module(_),
+                ..
+            }) if matches!(
+                graph::callee_member(m, id),
+                Some(flatppl_core::MemberId::ExtLinearAlgebra(_))
+            ) =>
+            {
+                vec![]
+            }
             Node::Ref(_) | Node::Axis(_) | Node::Hole => {
                 cache.insert(key, false);
                 continue;

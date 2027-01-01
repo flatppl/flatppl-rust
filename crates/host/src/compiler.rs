@@ -992,6 +992,11 @@ impl Context {
     /// to the score query in `summaries` order. Data needed by other outputs
     /// remains an input of the score query.
     ///
+    /// Parameters that change together can also form a preparation block.
+    /// For example, prepare the covariance inputs of an MvNormal once, then
+    /// vary its mean. Recompute the summaries whenever those inputs change.
+    /// Derivatives of the score hold its summaries fixed.
+    ///
     /// To reuse a regression design or explicit `qr(X)` across responses, split
     /// the preparation too. Include fixed row weights with the design.
     /// `design.score` maps each new `y` and the saved QR factors to the inputs
