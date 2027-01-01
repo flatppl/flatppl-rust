@@ -2852,6 +2852,39 @@ fn lower_logsumexp(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value
         // Ranked terms: the reduce below contracts the stacked axis together with
         // the elements' own axes, which the scalar identity cannot express.
     }
+    // Keep an explicit row of batched terms in columns. Its pullback
+    // uses the same shift and exponentials. Packing just the forward
+    // pass into a matrix would recompute both reductions.
+    if e.source_derivative
+        && let Node::Call(call) = e.node(e.resolve_ref_one(v))
+        && matches!(call.head, CallHead::Builtin(sym) if e.resolve(sym) == "vector")
+        && call.args.len() > 2
+    {
+        let ids = call.args.clone();
+        let terms = ids
+            .into_iter()
+            .map(|t| e.lower_node(t))
+            .collect::<Result<Vec<_>, _>>()?;
+        if terms.iter().any(|t| e.batch_rank(t) != 0)
+            && terms
+                .iter()
+                .all(|t| e.cell_ty(t) == MlirTy::Scalar && t.elem == ElemKind::Real)
+        {
+            let high = terms.iter().cloned().reduce(|a, b| e.max(&a, &b)).unwrap();
+            let magnitude = e.abs(&high);
+            let inf = e.inf(MlirTy::Scalar);
+            let saturated = e.compare("EQ", &magnitude, &inf);
+            let mut sum = e.scalar(0.0);
+            for t in terms {
+                let gap = e.sub(&t, &high);
+                let x = e.exp(&gap);
+                sum = e.add(&sum, &x);
+            }
+            let correction = e.log(&sum);
+            let result = e.add(&high, &correction);
+            return Ok(e.select(&saturated, &high, &result));
+        }
+    }
     let v = e.lower_node(v)?;
     // The source pullback uses exp(v - maximum(v)) / sum(exp(...)).
     // Use that exact shift to share the maximum, numerator and denominator.
