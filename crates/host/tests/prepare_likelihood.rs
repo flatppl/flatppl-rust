@@ -1073,3 +1073,135 @@ fn grouped_indicator_prepares_only_with_its_weights() -> Result<(), Box<dyn std:
     assert!(!score.stablehlo.contains("128x"));
     Ok(())
 }
+
+#[test]
+fn exponential_families_keep_only_scalar_statistics() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let data = ["y".into(), "w".into()];
+    for expr in [
+        "sum((a-1.0) .* log.(y) .- exp(t) .* y .+ (a*t-loggamma(a)))",
+        "sum(log.(y) .* (a-1.0) .+ log1p.(.-y) .* (exp(t)-1.0))",
+        "sum(y .* t .- exp(t) .- loggamma.(y .+ 1.0))",
+        "sum(w .* logdensityof.(Gamma(a,exp(t)),y))",
+        "sum(logdensityof.(Beta.(a,exp(t)),y) .* w)",
+        "sum(w .* logdensityof.(Exponential(softplus(t)),y))",
+        "logdensityof(iid(Rayleigh(exp(t)),128),y)",
+        "sum(w .* logdensityof.(Rayleigh(a),y))",
+        "sum(logdensityof.(Beta(a,invlogit(t)),y))",
+    ] {
+        let q = context.parse(
+            &format!(
+                "a=elementof(interval(0.1,4.0))
+            t=elementof(interval(-2.0,2.0))
+            y=external(cartpow(interval(0.01,0.99),128))
+            w=external(cartpow(interval(0.0,4.0),128))
+            inputs=(a,t,y,w)
+            outputs={expr}"
+            ),
+            None,
+            None,
+        )?;
+        let parts = context
+            .prepare_likelihood(&q, &data)
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let options = EmitOptions::default();
+        let prep = parts.preparation.compile(&options)?;
+        let score = parts.score.compile(&options)?;
+        check_summary_schemas(&prep, &score, &parts.summaries)?;
+        assert!(!score.stablehlo.contains("tensor<128x"), "{expr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn poisson_log_glm_can_prepare_a_fixed_linear_predictor() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut context = Context::default();
+    let q = context.parse(
+        "reg=standard_module(\"regression\",\"0.1\")
+        X=external(cartpow(interval(-1.0,1.0),[128,2]))
+        a=elementof(reals)
+        b=elementof(cartpow(interval(-1.0,1.0),2))
+        y=external(cartpow(integers,128))
+        inputs=(X,a,b,y)
+        outputs=logdensityof(reg.PoissonLogGLM(X,a,b),y)",
+        None,
+        None,
+    )?;
+    let data = ["X".into(), "y".into(), "b".into()];
+    assert!(context.prepare_likelihood(&q, &data[..2]).is_err());
+    let parts = context.prepare_likelihood(&q, &data)?;
+    let options = EmitOptions::default();
+    let prep = parts.preparation.compile(&options)?;
+    let score = parts.score.compile(&options)?;
+    check_summary_schemas(&prep, &score, &parts.summaries)?;
+    assert!(!score.stablehlo.contains("tensor<128x"));
+    Ok(())
+}
+
+#[test]
+fn transformed_statistics_require_fixed_rows_and_safe_domains()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let source = "y=external(cartpow(interval(0.1,0.9),[16,8]))
+        w=external(cartpow(unitinterval,[16,8]))
+        a=elementof(interval(-2.0,2.0))
+        inputs=(y,w,a)
+        outputs=sum(w .* logdensityof.(Beta(2.0,exp(a)),y))";
+    let query = context.parse(source, None, None)?;
+    let data = ["y".into(), "w".into()];
+    let parts = context.prepare_likelihood(&query, &data)?;
+    let options = EmitOptions::default();
+    parts.preparation.compile(&options)?;
+    assert!(
+        !parts
+            .score
+            .compile(&options)?
+            .stablehlo
+            .contains("tensor<16x8x")
+    );
+    assert!(context.prepare_likelihood(&query, &data[..1]).is_err());
+    for candidate in [
+        source.replace("0.9", "0.999999999"),
+        source.replace("interval(-2.0,2.0)", "reals"),
+        source.replace("unitinterval", "interval(-1,1)"),
+        source.replace("[16,8]", "[8,8]").replace("w .*", "w *"),
+        source
+            .replace("0.1,0.9", "0.0,0.9")
+            .replace("w .* logdensityof.(Beta(2.0,exp(a)),y)", "a .* log.(y)"),
+    ] {
+        let q = context.parse(&candidate, None, None)?;
+        assert!(
+            context.prepare_likelihood(&q, &data).is_err(),
+            "{candidate}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_handwritten_count_score_keeps_the_log_factorials() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let source = "k=external(cartpow(nonnegintegers,64))
+        t=elementof(reals)
+        inputs=(k,t)
+        y=real.(k)
+        outputs=sum(y .* t .- exp(t) .- loggamma.(y .+ 1.0))";
+    let query = context.parse(source, None, None)?;
+    let data = ["k".into()];
+    let parts = context.prepare_likelihood(&query, &data)?;
+    let options = EmitOptions::default();
+    let prep = parts.preparation.compile(&options)?;
+    let score = parts.score.compile(&options)?;
+    assert!(prep.stablehlo.contains("chlo.lgamma"));
+    assert!(!score.stablehlo.contains("tensor<64x"));
+
+    // A promoted default gives no proof that replacement counts are nonnegative.
+    let promoted = source.replace(
+        "external(cartpow(nonnegintegers,64))",
+        "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]",
+    );
+    let query = context.parse(&promoted, None, None)?;
+    assert!(context.prepare_likelihood(&query, &data).is_err());
+    Ok(())
+}

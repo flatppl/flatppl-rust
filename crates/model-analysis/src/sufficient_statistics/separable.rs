@@ -172,6 +172,14 @@ pub(super) fn range(r: &Reducer, m: &Module, id: NodeId) -> Option<(f64, f64)> {
         }
         _ => {}
     }
+    match declared_cell(r, m, id)? {
+        ValueSet::UnitInterval => Some((0.0, 1.0)),
+        ValueSet::Interval(lo, hi) if lo.is_finite() && hi.is_finite() => Some((*lo, *hi)),
+        _ => None,
+    }
+}
+
+pub(super) fn declared_cell<'a>(r: &Reducer, m: &'a Module, id: NodeId) -> Option<&'a ValueSet> {
     let source = match m.node(id) {
         Node::Ref(x) if r.boundary.contains(&x.name) => m.binding(m.binding_by_name(x.name)?).rhs,
         _ => id,
@@ -186,11 +194,7 @@ pub(super) fn range(r: &Reducer, m: &Module, id: NodeId) -> Option<(f64, f64)> {
     while let Some(ValueSet::CartPow(cell, _)) = set {
         set = Some(cell);
     }
-    match set? {
-        ValueSet::UnitInterval => Some((0.0, 1.0)),
-        ValueSet::Interval(lo, hi) if lo.is_finite() && hi.is_finite() => Some((*lo, *hi)),
-        _ => None,
-    }
+    set
 }
 
 fn magnitude(f: Factor, r: &Reducer, m: &Module, positive: bool) -> Option<(f64, f64)> {
@@ -222,7 +226,14 @@ fn cost_and_bound(r: &Reducer, m: &Module, t: &mut Term, n: usize) -> Option<(us
     let mut bound = n as f64;
     let mut lower = 1.0;
     for &f in &t.columns {
-        let (min, max) = magnitude(f, r, m, t.distributed)?;
+        let (min, max) = magnitude(f, r, m, t.distributed).or_else(|| {
+            // A transformed statistic is already a complete data column.
+            // Do not move it across other products or into a denominator.
+            if t.distributed || t.columns.len() != 1 || !t.designs.is_empty() || f.divisor {
+                return None;
+            }
+            Some((0.0, super::exponential_family::statistic_bound(r, m, f.id)?))
+        })?;
         bound *= max.max(1.0);
         lower *= min.min(1.0);
     }

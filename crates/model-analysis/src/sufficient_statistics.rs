@@ -24,6 +24,7 @@ mod circular;
 mod common;
 mod correlation;
 mod events;
+mod exponential_family;
 mod finite_sums;
 mod fixed_qr;
 mod grouped;
@@ -644,6 +645,16 @@ fn per_cell_inner(
 ) -> Option<Factor> {
     let sum = call(m, id, "sum")?;
     let [arg] = *sum.args else { return None };
+    broadcast_factor(m, arg, boundary, scalar_captures, |_, _| None)
+}
+
+fn broadcast_factor(
+    m: &Module,
+    arg: NodeId,
+    boundary: &HashSet<Symbol>,
+    scalar_captures: bool,
+    mut lift: impl FnMut(NodeId, &dyn Fn(NodeId) -> Option<NodeId>) -> Option<NodeId>,
+) -> Option<Factor> {
     let broadcast = call(m, resolve(m, arg, boundary), "broadcast")?;
     let args = broadcast.args.as_ref();
     if let [head, kernel, input, observed] = args
@@ -675,13 +686,15 @@ fn per_cell_inner(
             .position(|(_, input)| input == r)
             .map(|at| operands[at])
     };
-    let parameter = |id| {
-        operand(id).or_else(|| {
-            (scalar_captures
-                && matches!(m.type_of(id), Some(Type::Scalar(_)))
-                && data_only(m, id, boundary, boundary))
-            .then_some(id)
-        })
+    let mut parameter = |id| {
+        operand(id)
+            .or_else(|| {
+                (scalar_captures
+                    && matches!(m.type_of(id), Some(Type::Scalar(_)))
+                    && data_only(m, id, boundary, boundary))
+                .then_some(id)
+            })
+            .or_else(|| lift(id, &operand))
     };
     // Broadcasting both the constructor and its density can leave a
     // one-cell inner sum. Only scalar outer cells can erase that axis.
@@ -981,6 +994,13 @@ impl Reducer {
         if let Some(result) = self.reduce_moments(m, id) {
             self.rule = Some(("scalar moments", None));
             return Some(result);
+        }
+        if self.preparing
+            && let Some(result) = exponential_family::reduce(self, m, id)
+        {
+            self.rule = Some(("exponential family statistics", None));
+            self.count += 1;
+            return Some(materialize(m, result));
         }
         if self.preparing
             && let Some(result) = separable::reduce(self, m, id)
