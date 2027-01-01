@@ -270,6 +270,26 @@ fn terminal_carry_keeps_nested_vector_axes() {
 }
 
 #[test]
+fn tensor_products_batch_only_factors_independent_of_the_carry() {
+    for (step, needs_loop) in [
+        ("fill(x,3) .* s", false),
+        ("s .* (s .+ x)", true),
+        ("s .* fill(get([1.0,2.0],integer(floor(x))),3)", true),
+    ] {
+        let source = format!(
+            "seed = elementof(cartpow(reals,3))\n\
+             xs = elementof(cartpow(reals,11))\n\
+             states = scan((s,x) -> {step}, seed, xs)\n\
+             inputs = (seed,xs)\noutputs = sum(states[3])"
+        );
+        let ir = emit_scan(&source, Target::Gpu, Dtype::F64, false);
+        assert_eq!(ir.contains("stablehlo.while"), needs_loop, "{step}");
+        assert!(emit(&source, Target::Cpu).contains("stablehlo.while"));
+        assert!(emit(&source, Target::Gpu).contains("stablehlo.while"));
+    }
+}
+
+#[test]
 fn compact_gpu_vector_scans_group_steps_for_history_and_terminal_state() {
     let prefix = "seed = elementof(cartpow(reals,11))\n\
                   xs = elementof(cartpow(reals,181))\n\

@@ -152,6 +152,34 @@ fn small_gpu_normal_gradients_use_forward_and_backward_substitution() {
 }
 
 #[test]
+fn gpu_product_gradients_keep_the_retained_axes_parallel() {
+    let query = Context::default()
+        .parse(
+            "x = elementof(cartpow(reals, [5, 48]))\n\
+             p = aggregate(prod, [.i], x[.i, .j])\n\
+             inputs = x\noutputs = sum(p)",
+            None,
+            None,
+        )
+        .unwrap();
+    let opts = EmitOptions {
+        target: Target::Gpu,
+        restrict_enzyme_compatible: false,
+        ..Default::default()
+    };
+    let grad = query
+        .compile_source(
+            &opts,
+            None,
+            true,
+            &[(DerivativeMode::Gradient, vec!["x".into()])],
+        )
+        .unwrap();
+    assert!(!grad.stablehlo.contains("stablehlo.while"));
+    assert!(!grad.stablehlo.contains("stablehlo.divide"));
+}
+
+#[test]
 fn normal_score_and_gradient_share_one_covariance_factor() {
     let query = Context::default()
         .parse(

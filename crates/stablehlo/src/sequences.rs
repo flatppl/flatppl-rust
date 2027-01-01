@@ -261,6 +261,31 @@ impl Emitter<'_> {
         result
     }
 
+    /// Follow module references, but stop at the step's formal arguments.
+    pub(super) fn scan_uses(&self, root: NodeId, entries: &[(Symbol, Ref)], input: Ref) -> bool {
+        let mut pending = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            if let Node::Ref(r) = self.m.node(node) {
+                if *r == input {
+                    return true;
+                }
+                if entries.iter().any(|(_, p)| r == p) {
+                    continue;
+                }
+            }
+            let resolved = self.resolve_ref_one(node);
+            if resolved != node {
+                pending.push(resolved);
+            }
+            self.m.for_each_child(node, |child| pending.push(child));
+        }
+        false
+    }
+
     pub(super) fn sequence_item_type(&self, id: NodeId) -> Result<Type, EmitError> {
         match self.type_of(id) {
             Some(Type::Array { elem, .. } | Type::TVector { elem, .. }) => Ok((**elem).clone()),

@@ -9,7 +9,8 @@
 //! their shifted sequences. A self-dependent output must be affine in its own
 //! zero: the coefficient is read off the recorded pointwise producers, and the
 //! output itself, evaluated at zero, is the offset. Anything else keeps the
-//! `while`.
+//! `while`. Short elementwise tensor products instead batch their factors
+//! and unroll the ordered products.
 
 use std::collections::HashSet;
 
@@ -49,14 +50,21 @@ impl Emitter<'_> {
 
     fn affine_scan(&mut self, scan: &AffineScan<'_>) -> Result<Option<Vec<Value>>, EmitError> {
         let state = scan.state;
-        if scan.n < 2
-            || state
-                .values
-                .iter()
-                .any(|v| v.elem == ElemKind::Bool || self.cell_ty(v) != MlirTy::Scalar)
-        {
+        if scan.n < 2 || state.values.iter().any(|v| v.elem == ElemKind::Bool) {
             return Ok(None);
         }
+        let product = if state
+            .values
+            .iter()
+            .any(|v| self.cell_ty(v) != MlirTy::Scalar)
+        {
+            let Some(factor) = self.tensor_product_factor(scan) else {
+                return Ok(None);
+            };
+            Some(factor)
+        } else {
+            None
+        };
         let mut leaves = Vec::new();
         for (sequence, length) in scan.seqs.iter().zip(scan.lengths) {
             if length.is_some() {
@@ -88,6 +96,11 @@ impl Emitter<'_> {
             })
             .collect::<Vec<_>>();
 
+        if let Some(factor) = product {
+            let history = self.tensor_product_scan(scan, &items, &frame, factor);
+            self.broadcast_frame = parent;
+            return Ok(history.map(|v| vec![v]));
+        }
         let ty = tensor(frame.clone());
         let mark = self.body.len();
         let zeros = state
@@ -153,6 +166,84 @@ impl Emitter<'_> {
         }
         self.broadcast_frame = parent;
         Ok(Some(solved.into_iter().map(Option::unwrap).collect()))
+    }
+
+    /// A fixed bound limits the cost of emitting one multiply per step.
+    fn tensor_product_factor(&self, scan: &AffineScan<'_>) -> Option<NodeId> {
+        let [init] = scan.state.values.as_slice() else {
+            return None;
+        };
+        if self.restrict_enzyme_compatible
+            || scan.n > 64
+            || !matches!(scan.types[0], Type::Array { .. })
+            || init.elem != ElemKind::Real
+            || self.axes_of(init).layers.len() != 1
+        {
+            return None;
+        }
+        let (_, [op, left, right]) = self.projection_call(scan.body, "broadcast")?;
+        if self.const_ref(op) != Some(ConstRef::Builtin(BuiltinId::Mul)) {
+            return None;
+        }
+        let carry = scan.entries[0].1;
+        let is_carry = |node| matches!(self.node(node), Node::Ref(r) if *r == carry);
+        let factor = if is_carry(left) {
+            right
+        } else if is_carry(right) {
+            left
+        } else {
+            return None;
+        };
+        (!self.scan_uses(factor, scan.entries, carry)).then_some(factor)
+    }
+
+    /// Evaluate the independent factors together. Preserve the order of the
+    /// prefix products, including at zero where division gives a wrong gradient.
+    fn tensor_product_scan(
+        &mut self,
+        scan: &AffineScan<'_>,
+        items: &[Components],
+        frame: &[Option<u64>],
+        factor: NodeId,
+    ) -> Option<Value> {
+        let init = &scan.state.values[0];
+        // A batched check can report a different first failing step.
+        let status = self.runtime_status.take();
+        let values = self
+            .call_components(factor, &scan.entries[1..], items, &scan.types[1..])
+            .ok()?
+            .tensor(factor)
+            .ok()?;
+        if self.runtime_status.is_some() {
+            return None;
+        }
+        self.runtime_status = status;
+        let axis = frame.len() - 1;
+        let terms = self.finish_broadcast(&values, frame, axis);
+        let mut dims = shape(&init.ty).to_vec();
+        dims.insert(axis, Some(scan.n));
+        if terms.elem != init.elem || shape(&terms.ty) != dims {
+            return None;
+        }
+        let axes = self.axes_of(&terms);
+        if axes.layers.len() != 2 || axis != self.batch_rank(init) {
+            return None;
+        }
+        dims[axis] = Some(1);
+        let mut product = self.reshape_axes(init, tensor(dims.clone()), axes.clone());
+        let mut end = dims.into_iter().collect::<Option<Vec<_>>>()?;
+        let mut start = vec![0; end.len()];
+        let strides = vec![1; end.len()];
+        let mut rows = Vec::with_capacity(scan.n as usize);
+        for i in 0..scan.n {
+            start[axis] = i;
+            end[axis] = i + 1;
+            let row = self.slice(&terms, &start, &end, &strides);
+            let row = self.axes_view(&row, axes.clone());
+            product = self.mul(&product, &row);
+            rows.push(product.clone());
+        }
+        self.concatenate(scan.id, &rows).ok()
     }
 
     /// A zero that constant folding and CSE cannot see through, so every use
