@@ -2707,7 +2707,7 @@ impl<'m> Emitter<'m> {
             elem: a.elem,
         };
         self.copy_range(a, &out);
-        // Reverse has no view recipe, so remember its fixed values here.
+        self.remember_pointwise(&out.ssa, &out, Pointwise::Reverse(a.clone(), dims.to_vec()));
         if let Some(values) = self.fixed_reversed(a, dims) {
             self.remember_constant(&out.ssa, values);
         }
@@ -2722,7 +2722,7 @@ impl<'m> Emitter<'m> {
 
     /// `%N = stablehlo.pad %a, %zero, low = [...], high = [...], interior = [...]`
     /// — `a` placed `low[k]` cells from the start of axis `k` in a zero tensor
-    /// `low[k] + n_k + high[k]` long. `a` must be static and unbatched.
+    /// `low[k] + n_k + high[k]` long. The padding covers physical axes.
     pub fn pad_zeros(&mut self, a: &Value, low: &[u64], high: &[u64]) -> Value {
         if let Some(value) = self.map_complex_shape(a, |e, v| e.pad_zeros(v, low, high)) {
             return value;
@@ -2757,11 +2757,17 @@ impl<'m> Emitter<'m> {
             MlirTy::Scalar.render(self.dtype, a.elem),
             out.render(self.dtype, a.elem),
         ));
-        Value {
+        let value = Value {
             ssa,
             ty: out,
             elem: a.elem,
-        }
+        };
+        self.remember_pointwise(
+            &value.ssa,
+            &value,
+            Pointwise::PadZeros(a.clone(), low.to_vec(), high.to_vec()),
+        );
+        value
     }
 
     // ---- CHLO special functions ------------------------------------------
@@ -3009,36 +3015,17 @@ impl<'m> Emitter<'m> {
         {
             return parts;
         }
-        let zero = self.scatter_zero(updates.elem);
         let mut output_shape = shape(&updates.ty).to_vec();
         output_shape[0] = Some(rows);
-        let update_window_dims = if output_shape.len() > 1 {
-            let dims: Vec<_> = (1..output_shape.len()).map(|dim| dim.to_string()).collect();
-            format!("update_window_dims = [{}], ", dims.join(", "))
-        } else {
-            String::new()
-        };
-        let ty = MlirTy::Ranked(output_shape);
-        let initial = self.broadcast_in_dim(&zero, &[], ty.clone());
-        let mut dims = shape(&indices.ty).to_vec();
-        dims.push(Some(1));
-        let indices = self.reshape(indices, MlirTy::Ranked(dims));
-        let scalar_ty = MlirTy::Scalar.render(self.dtype, updates.elem);
-        let result_ty = ty.render(self.dtype, updates.elem);
-        let left = self.fresh();
-        let right = self.fresh();
-        let sum = self.fresh();
-        let ssa = self.pure(format!(
-            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{update_window_dims}inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
-            initial.ssa, indices.ssa, updates.ssa,
-            indices.ty.render(self.dtype, ElemKind::Int),
-            updates.ty.render(self.dtype, updates.elem),
-        ));
-        Value {
-            ssa,
-            ty,
-            elem: updates.elem,
-        }
+        let window: Vec<_> = (1..output_shape.len()).collect();
+        self.scatter_add(
+            MlirTy::Ranked(output_shape),
+            &[0],
+            std::slice::from_ref(indices),
+            &window,
+            updates,
+            0,
+        )
     }
 
     /// Repeating a vector of positions is a broadcast. Its transpose
@@ -3160,8 +3147,27 @@ impl<'m> Emitter<'m> {
         }) {
             return parts;
         }
-        let zero = self.scatter_zero(updates.elem);
         let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        self.scatter_add(
+            ty,
+            selected,
+            columns,
+            window,
+            updates,
+            self.batch_rank(updates),
+        )
+    }
+
+    fn scatter_add(
+        &mut self,
+        ty: MlirTy,
+        selected: &[usize],
+        columns: &[Value],
+        window: &[usize],
+        updates: &Value,
+        batch: usize,
+    ) -> Value {
+        let zero = self.scatter_zero(updates.elem);
         let initial = self.broadcast_in_dim(&zero, &[], ty.clone());
         let mut point: Vec<_> = shape(&updates.ty)
             .iter()
@@ -3208,7 +3214,7 @@ impl<'m> Emitter<'m> {
         } else {
             format!("update_window_dims = [{}], ", list(window))
         };
-        let batching = match self.batch_rank(updates) {
+        let batching = match batch {
             0 => String::new(),
             n => {
                 let axes = list(&(0..n).collect::<Vec<_>>());
@@ -3217,25 +3223,37 @@ impl<'m> Emitter<'m> {
                 )
             }
         };
-        let selected = list(selected);
+        let axes = list(selected);
         let scalar_ty = MlirTy::Scalar.render(self.dtype, updates.elem);
         let result_ty = ty.render(self.dtype, updates.elem);
         let left = self.fresh();
         let right = self.fresh();
         let sum = self.fresh();
         let ssa = self.pure(format!(
-            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{selected}], {batching}scatter_dims_to_operand_dims = [{selected}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
+            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{axes}], {batching}scatter_dims_to_operand_dims = [{axes}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
             initial.ssa,
             indices.ssa,
             updates.ssa,
             indices.ty.render(self.dtype, ElemKind::Int),
             updates.ty.render(self.dtype, updates.elem),
         ));
-        Value {
+        let result = Value {
             ssa,
             ty,
             elem: updates.elem,
-        }
+        };
+        self.remember_pointwise(
+            &result.ssa,
+            &result,
+            Pointwise::ScatterAdd {
+                updates: updates.clone(),
+                columns: columns.to_vec(),
+                selected: selected.to_vec(),
+                window: window.to_vec(),
+                batch,
+            },
+        );
+        result
     }
 
     /// [`Emitter::reduce_sum_last_axis`] with `stablehlo.maximum`: the largest
@@ -3682,18 +3700,7 @@ impl<'m> Emitter<'m> {
             let mut limits = dims.to_vec();
             limits[axis] -= s;
             let kept = self.slice(&x, &vec![0; dims.len()], &limits, &vec![1; dims.len()]);
-            let rhs = format!(
-                "stablehlo.concatenate {}, {}, dim = {axis} : ({}, {}) -> {}",
-                fill.ssa,
-                kept.ssa,
-                fill.ty.render(self.dtype, a.elem),
-                kept.ty.render(self.dtype, a.elem),
-                a.ty.render(self.dtype, a.elem)
-            );
-            let shifted = Value {
-                ssa: self.pure_like(rhs, a),
-                ..a.clone()
-            };
+            let shifted = self.concat_time(&fill, &kept, a);
             x = self.binary(combine_op, &x, &shifted);
             s *= 2;
         }

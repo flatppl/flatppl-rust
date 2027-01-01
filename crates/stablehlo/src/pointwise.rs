@@ -32,9 +32,18 @@ pub(super) enum Pointwise {
     Reshape(Value),
     Slice(Value, Vec<u64>, Vec<u64>, Vec<u64>),
     Transpose(Value, Vec<u64>),
+    Reverse(Value, Vec<u64>),
+    PadZeros(Value, Vec<u64>, Vec<u64>),
     // In-bounds, zero-based selections, including equivalent vector concatenations.
     Gather(Value, usize, Vec<u64>),
     DynamicGather(Value, Value, GatherDimensions),
+    ScatterAdd {
+        updates: Value,
+        columns: Vec<Value>,
+        selected: Vec<usize>,
+        window: Vec<usize>,
+        batch: usize,
+    },
     // Physical contraction axes and the existing shared batch prefix.
     Dot(Value, Value, usize, usize, usize),
     Concat(Vec<Value>, usize),
@@ -63,6 +72,8 @@ impl Pointwise {
             | Self::Reshape(a)
             | Self::Slice(a, ..)
             | Self::Transpose(a, _)
+            | Self::Reverse(a, _)
+            | Self::PadZeros(a, ..)
             | Self::Gather(a, ..)
             | Self::Reduce(a, ..)
             | Self::Cholesky(a) => vec![a],
@@ -76,6 +87,9 @@ impl Pointwise {
                 vec![a, b]
             }
             Self::Select(c, a, b) => vec![c, a, b],
+            Self::ScatterAdd {
+                updates, columns, ..
+            } => std::iter::once(updates).chain(columns).collect(),
             Self::Concat(values, _) => values.iter().collect(),
         }
     }
@@ -102,8 +116,11 @@ impl Pointwise {
             | Self::Reshape(_)
             | Self::Slice(..)
             | Self::Transpose(..)
+            | Self::Reverse(..)
+            | Self::PadZeros(..)
             | Self::Gather(..)
             | Self::DynamicGather(..)
+            | Self::ScatterAdd { .. }
             | Self::Dot(..)
             | Self::Concat(..)
             | Self::Cholesky(_)
@@ -458,8 +475,11 @@ impl Emitter<'_> {
             | Pointwise::Reshape(_)
             | Pointwise::Slice(..)
             | Pointwise::Transpose(..)
+            | Pointwise::Reverse(..)
+            | Pointwise::PadZeros(..)
             | Pointwise::Gather(..)
             | Pointwise::DynamicGather(..)
+            | Pointwise::ScatterAdd { .. }
             | Pointwise::Dot(..)
             | Pointwise::Concat(..)
             | Pointwise::Reduce(..)

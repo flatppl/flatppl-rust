@@ -477,22 +477,14 @@ impl Emitter<'_> {
     }
 
     /// `a` then `b` along the time axis, typed and laid out like `like`.
-    fn concat_time(&mut self, a: &Value, b: &Value, like: &Value) -> Value {
+    pub(super) fn concat_time(&mut self, a: &Value, b: &Value, like: &Value) -> Value {
         let axis = shape(&like.ty).len() - 1;
-        let render = |v: &Value| v.ty.render(self.dtype, v.elem);
-        let rhs = format!(
-            "stablehlo.concatenate {}, {}, dim = {axis} : ({}, {}) -> {}",
-            a.ssa,
-            b.ssa,
-            render(a),
-            render(b),
-            render(like)
-        );
-        let ssa = self.pure_like(rhs, like);
-        Value {
-            ssa,
-            ..like.clone()
-        }
+        self.concatenate_parts(
+            vec![a.clone(), b.clone()],
+            axis,
+            like.ty.clone(),
+            self.axes_of(like),
+        )
     }
 }
 

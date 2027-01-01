@@ -482,8 +482,11 @@ impl Packer<'_, '_> {
                 | Pointwise::Reshape(_)
                 | Pointwise::Slice(..)
                 | Pointwise::Transpose(..)
+                | Pointwise::Reverse(..)
+                | Pointwise::PadZeros(..)
                 | Pointwise::Gather(..)
                 | Pointwise::DynamicGather(..)
+                | Pointwise::ScatterAdd { .. }
                 | Pointwise::Dot(..)
                 | Pointwise::Concat(..)
                 | Pointwise::Cholesky(_)

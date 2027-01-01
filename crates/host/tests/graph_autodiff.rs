@@ -1,4 +1,4 @@
-use flatppl_host::{Context, DerivativeMode, Dtype, EmitOptions, Target};
+use flatppl_host::{BatchSpec, Context, DerivativeMode, Dtype, EmitOptions, Target};
 
 #[test]
 fn expression_derivatives_compile_through_the_host_query_abi() {
@@ -167,16 +167,22 @@ fn gpu_product_gradients_keep_the_retained_axes_parallel() {
         restrict_enzyme_compatible: false,
         ..Default::default()
     };
-    let grad = query
-        .compile_source(
-            &opts,
-            None,
-            true,
-            &[(DerivativeMode::Gradient, vec!["x".into()])],
-        )
-        .unwrap();
-    assert!(!grad.stablehlo.contains("stablehlo.while"));
-    assert!(!grad.stablehlo.contains("stablehlo.divide"));
+    let batch = BatchSpec {
+        shape: vec![2, 4],
+        input_axes: vec![vec![Some(0), Some(1)]],
+    };
+    for spec in [None, Some(&batch)] {
+        let grad = query
+            .compile_source(
+                &opts,
+                spec,
+                true,
+                &[(DerivativeMode::Gradient, vec!["x".into()])],
+            )
+            .unwrap();
+        assert!(!grad.stablehlo.contains("stablehlo.while"));
+        assert!(!grad.stablehlo.contains("stablehlo.divide"));
+    }
 }
 
 #[test]

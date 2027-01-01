@@ -171,6 +171,19 @@ impl TensorBatch<'_, '_> {
                 let strides = [vec![1; batch], strides.clone()].concat();
                 self.out.slice(a, &starts, &limits, &strides)
             }
+            Pointwise::Reverse(_, dims) => {
+                let dims = dims.iter().map(|d| d + batch as u64).collect::<Vec<_>>();
+                let result = self.out.reverse(a, &dims);
+                self.out.remember_axes(&result.ssa, self.out.axes_of(a));
+                result
+            }
+            Pointwise::PadZeros(_, low, high) => {
+                let low = [vec![0; batch], low.clone()].concat();
+                let high = [vec![0; batch], high.clone()].concat();
+                let result = self.out.pad_zeros(a, &low, &high);
+                self.out.remember_axes(&result.ssa, self.out.axes_of(a));
+                result
+            }
             Pointwise::Transpose(_, perm) => {
                 let perm = (0..batch as u64)
                     .chain(perm.iter().map(|d| d + batch as u64))
@@ -191,6 +204,31 @@ impl TensorBatch<'_, '_> {
             }
             Pointwise::DynamicGather(_, _, dimensions) => {
                 self.gather(value, a, &inputs[1], dimensions)?
+            }
+            Pointwise::ScatterAdd {
+                selected,
+                window,
+                batch: inner,
+                ..
+            } => {
+                // New host axes precede any batch axes inside the query.
+                let inputs = self.align_batches(inputs);
+                let (updates, columns) = inputs.split_first()?;
+                let axes = self.out.axes_of(updates);
+                let rank = axes.batch;
+                let prefix = &shape(&updates.ty)[..rank];
+                let ty = batching::tensor(prefix.iter().chain(shape(&value.ty)).copied().collect());
+                let shift = |dims: &[usize]| dims.iter().map(|d| d + rank).collect::<Vec<_>>();
+                let result = self.out.scatter_add(
+                    ty,
+                    &shift(selected),
+                    columns,
+                    &shift(window),
+                    updates,
+                    rank + inner,
+                );
+                self.out.remember_axes(&result.ssa, axes);
+                result
             }
             Pointwise::Dot(_, _, left, right, existing_batch) => {
                 self.dot(value, a, &inputs[1], *left, *right, *existing_batch)?
@@ -377,44 +415,31 @@ impl TensorBatch<'_, '_> {
         })
     }
 
-    fn concatenate(&mut self, inputs: &[Value], axis: usize) -> Option<Value> {
+    fn align_batches(&mut self, inputs: &[Value]) -> Vec<Value> {
         let mut target = inputs[0].clone();
         for value in &inputs[1..] {
             target = self.out.broadcast_batches(&target, value).0;
         }
-        let inputs = inputs
+        inputs
             .iter()
             .map(|value| self.out.broadcast_batches(value, &target).0)
-            .collect::<Vec<_>>();
-        let axis = self.out.batch_rank(&target) + axis;
+            .collect()
+    }
+
+    fn concatenate(&mut self, inputs: &[Value], axis: usize) -> Option<Value> {
+        let inputs = self.align_batches(inputs);
+        let target = &inputs[0];
+        let axis = self.out.batch_rank(target) + axis;
         let mut dims = shape(&target.ty).to_vec();
         dims[axis] = Some(
             inputs
                 .iter()
                 .try_fold(0u64, |n, v| n.checked_add(shape(&v.ty)[axis]?))?,
         );
-        let ty = batching::tensor(dims);
-        let names = inputs
-            .iter()
-            .map(|v| v.ssa.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let types = inputs
-            .iter()
-            .map(|v| v.ty.render(self.out.dtype, v.elem))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ssa = self.out.pure_axes(
-            format!(
-                "stablehlo.concatenate {names}, dim = {axis} : ({types}) -> {}",
-                ty.render(self.out.dtype, target.elem),
-            ),
-            self.out.axes_of(&target),
-        );
-        Some(Value {
-            ssa,
-            ty,
-            elem: target.elem,
-        })
+        let axes = self.out.axes_of(target);
+        Some(
+            self.out
+                .concatenate_parts(inputs, axis, batching::tensor(dims), axes),
+        )
     }
 }
