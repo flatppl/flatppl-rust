@@ -1,8 +1,7 @@
 //! Callable state is flattened into tensor leaves. A scan emits one while,
 //! with a fixed state type and an output buffer for each leaf.
 
-use flatppl_core::BuiltinId;
-use flatppl_core::Call;
+use flatppl_core::{BuiltinId, Call, Dim};
 
 use super::batching::tensor;
 use super::*;
@@ -1332,12 +1331,13 @@ impl Emitter<'_> {
         }
         // A vector pullback also carries the accumulated parameter derivatives.
         // Keep scalar scans on their existing schedule.
+        const COMPACT_VECTOR: u64 = 16;
         let vector = state.values.iter().any(|v| v.ty != MlirTy::Scalar);
         let (max_fields, max_nodes) = if vector { (8, 512) } else { (4, 48) };
         let compact_state = |v: &Value| {
             v.elem == ElemKind::Real
                 && (v.ty == MlirTy::Scalar
-                    || matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [Some(1..=16)])))
+                    || matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [Some(1..=COMPACT_VECTOR)])))
         };
         let compact_items = |v: &Value| matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [_] | [_, Some(1..=8)]));
         if (!vector && terminal)
@@ -1369,6 +1369,18 @@ impl Emitter<'_> {
             let node = self.m.node(id);
             if let Node::Call(call) = node {
                 if call.args.len() + call.named.len() > max_nodes {
+                    return 1;
+                }
+                // A short carry can still gather a long vector or a matrix
+                // each step. Such gathers already have parallel work and
+                // grouping duplicates their bounds checks and reductions.
+                if vector
+                    && matches!(call.head.builtin(), Some(BuiltinId::Get | BuiltinId::Get0))
+                    && call.args.iter().skip(1).any(|&index| {
+                        matches!(self.type_of(index), Some(Type::Array { shape, .. })
+                            if matches!(shape.as_ref(), [Dim::Static(n)] if u64::from(*n) > COMPACT_VECTOR))
+                    })
+                {
                     return 1;
                 }
                 if matches!(

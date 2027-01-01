@@ -274,6 +274,22 @@ fn compact_gpu_vector_scans_group_steps_for_history_and_terminal_state() {
 }
 
 #[test]
+fn gpu_vector_scans_keep_one_copy_of_a_long_gather() {
+    for n in [100, 200] {
+        let source = format!(
+            "days = indicesof(zeros({n}))\n\
+             xs = elementof(cartpow(reals, {n}))\n\
+             seed = elementof(cartpow(reals, 3))\n\
+             step(s, i, data) = tanh.(s .+ sum(data[ifelse.(days .< i, i .- days, 1)]))\n\
+             states = scan(step, seed, days, xs)\n\
+             inputs = (seed, xs)\noutputs = sum(states[{n}])"
+        );
+        let ir = emit_scan(&source, Target::Gpu, Dtype::F64, false);
+        assert_eq!(ir.matches("\"stablehlo.gather\"").count(), 1, "{ir}");
+    }
+}
+
+#[test]
 fn gpu_steps_keep_short_vectors_of_scalars_available_by_component() {
     let source = "init = elementof(cartpow(reals,2))
 xs = elementof(cartpow(reals,128))

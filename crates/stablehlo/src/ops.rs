@@ -116,7 +116,17 @@ pub(crate) fn lower_builtin(
         "div" => binary(e, id, args, Emitter::floor_div),
         "mod" => binary(e, id, args, Emitter::floor_mod),
         "neg" => unary(e, id, args, Emitter::neg),
-        "log" => unary(e, id, args, Emitter::log),
+        "log" => {
+            let [value] = args_exact(id, args)?;
+            // Complex logarithms already took the principal-branch path above.
+            // Cancel before folding exp, which can lose even a fixed operand.
+            if let Some(x) = exp_argument(e, value) {
+                let x = e.lower_node(x)?;
+                return Ok(e.convert(&x, ElemKind::Real));
+            }
+            let value = e.lower_node(value)?;
+            Ok(e.log(&value))
+        }
         "exp" => unary(e, id, args, Emitter::exp),
         "sqrt" => unary(e, id, args, Emitter::sqrt),
         "cos" => unary(e, id, args, Emitter::cos),
@@ -439,6 +449,26 @@ pub(crate) fn args_exact<const N: usize>(
 ) -> Result<[NodeId; N], EmitError> {
     <[NodeId; N]>::try_from(args)
         .map_err(|_| EmitError::at(id, format!("expected {N} argument(s), got {}", args.len())))
+}
+
+// Both scalar and dotted exp preserve their operand's shape. Follow a
+// shared definition only up to the query input or callback boundary.
+fn exp_argument(e: &Emitter, value: NodeId) -> Option<NodeId> {
+    let Node::Call(call) = e.definition(value)? else {
+        return None;
+    };
+    if call.inputs.is_some() || !call.named.is_empty() {
+        return None;
+    }
+    match (call.head.builtin(), call.args.as_ref()) {
+        (Some(BuiltinId::Exp), [x]) => Some(*x),
+        (Some(BuiltinId::Broadcast), [f, x])
+            if e.const_ref(*f) == Some(ConstRef::Builtin(BuiltinId::Exp)) =>
+        {
+            Some(*x)
+        }
+        _ => None,
+    }
 }
 
 fn unary<'m>(

@@ -32,6 +32,20 @@ fn real_rounding_and_conjugation_emit_differentiable_real_queries() {
 }
 
 #[test]
+fn atan2_broadcast_reduces_to_a_differentiable_scalar() {
+    // d/dp sum(atan2.(p, [1,2])) at p=1 is 1/2 + 2/5.
+    for args in ["p, [1.0,2.0]", "[1.0,2.0], p"] {
+        let module = lower(&format!(
+            "p=elementof(reals)\ninputs=p\noutputs=sum(atan2.({args}))"
+        ));
+        for differentiate in [gradient, jvp, vjp] {
+            let d = differentiate(&module, &["p"]).unwrap();
+            lower(&flatppl_syntax::print(&d));
+        }
+    }
+}
+
+#[test]
 fn power_exponent_slope_reads_log_one_at_a_zero_base() {
     let module =
         lower("x = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\noutputs = pow(x, y)\n");
