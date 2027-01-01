@@ -424,6 +424,16 @@ outputs = mapped.(points)
 }
 
 #[test]
+fn reductions_keep_their_order_around_a_scatter_region() {
+    let ir = emit(
+        "x = elementof(cartpow(reals, 32))\ni = elementof(cartpow(integers, 32))\n\
+         inputs = (x, i)\noutputs = (sum(x), scatter(x, 32, i), prod(x))",
+    );
+    assert!(ir.contains("\"stablehlo.scatter\""), "{ir}");
+    assert!(!ir.contains("\"stablehlo.reduce\""), "{ir}");
+}
+
+#[test]
 fn segment_packing_keeps_variadic_reductions_on_both_sides() {
     // All six reductions have width 32. Only the middle pair packs as segments.
     let indices = |first| {

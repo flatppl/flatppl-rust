@@ -339,10 +339,12 @@ pub(super) fn finish(
         let Some((ssa, rhs)) = line.split_once(" = ") else {
             return lines.join("\n");
         };
-        // Region and multi-result forms retain their original scoped lowering.
-        if !ssa
-            .strip_prefix('%')
-            .is_some_and(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()))
+        // A region can share a line with its parent, as in scatter. Keep
+        // regions and multi-result operations out of this straight-line pass.
+        if (rhs.starts_with('"') && rhs.contains("({"))
+            || !ssa
+                .strip_prefix('%')
+                .is_some_and(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()))
         {
             return lines.join("\n");
         }
