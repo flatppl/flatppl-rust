@@ -163,6 +163,27 @@ fn short_dense_updates_gather_direct_reads() {
 }
 
 #[test]
+fn dense_gpu_updates_gather_from_several_vectors() {
+    let terms = (1..=64)
+        .flat_map(|i| {
+            [
+                format!("scatter(a[{i}], 128, {})", 2 * i - 1),
+                format!("scatter(b[{i}], 128, {})", 2 * i),
+            ]
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!(
+        "x = elementof(cartpow(reals, 64))\na = sin.(x)\nb = exp.(x)\n\
+        inputs = x\noutputs = {terms}\n"
+    );
+    let ir = emit_for(&source, Target::Gpu).unwrap();
+    assert_eq!(ir.matches("\"stablehlo.gather\"").count(), 1);
+    assert!(ir.contains("dense<[0, 64, 1, 65, 2, 66,"));
+    assert_eq!(ir.matches("stablehlo.select").count(), 1);
+}
+
+#[test]
 fn dense_updates_gather_a_shared_term_in_destination_order() {
     let terms = (1..=128)
         .map(|i| {

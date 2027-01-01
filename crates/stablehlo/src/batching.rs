@@ -1216,10 +1216,96 @@ impl Emitter<'_> {
         Some((source?, indices))
     }
 
+    /// Identify a read of one cell of a real vector, including a scalar
+    /// taken from a one-element gather.
+    fn scalar_read(&self, value: &Value) -> Option<(&Value, u64, u64)> {
+        let mut op = self.selection_producer(value)?;
+        loop {
+            let (base, index) = match op {
+                Pointwise::Slice(base, start, end, strides)
+                    if strides == &[1] && start[0].checked_add(1) == Some(end[0]) =>
+                {
+                    (base, start[0])
+                }
+                Pointwise::Gather(base, 0, indices) if indices.len() == 1 => (base, indices[0]),
+                _ => return None,
+            };
+            let [Some(width)] = shape(&base.ty) else {
+                return None;
+            };
+            if self.batch_rank(base) != 0 || index >= *width {
+                return None;
+            }
+            if *width > 1 {
+                return Some((base, index, *width));
+            }
+            op = self.selection_producer(base)?;
+        }
+    }
+
+    /// Reading several short vectors cell by cell creates large GPU fusions.
+    /// Join the sources once and gather in destination order. Keep any sums
+    /// at repeated positions as computed scalars at the end of the pool.
+    fn gather_point_reads(&mut self, values: &[Value]) -> Option<Value> {
+        if self.target != crate::Target::Gpu {
+            return None;
+        }
+        let mut offsets = HashMap::new();
+        let mut parts = Vec::new();
+        let mut indices = Vec::with_capacity(values.len());
+        let mut extra = Vec::new();
+        let mut size = 0u64;
+        for v in values {
+            if let Some((base, index, width)) = self.scalar_read(v) {
+                let offset = *offsets.entry(&base.ssa).or_insert_with(|| {
+                    parts.push(base.clone());
+                    let start = size;
+                    size += width;
+                    start
+                });
+                indices.push(offset + index);
+            } else {
+                extra.push((indices.len(), v.clone()));
+                indices.push(0);
+            }
+            // Skip scattered reads from large arrays and sparsely filled results.
+            if size > 4 * values.len() as u64
+                || extra.len() * 4 > values.len()
+                || parts.len() * 4 > values.len()
+            {
+                return None;
+            }
+        }
+        if matches!(self.dtype, Dtype::F32) && size + extra.len() as u64 > i32::MAX as u64 {
+            return None;
+        }
+        if extra.is_empty() && parts.len() == 1 {
+            return self.gather_selection(&parts[0], &indices);
+        }
+        if !extra.is_empty() {
+            let mut cells = Vec::with_capacity(extra.len());
+            for (position, cell) in extra {
+                indices[position] = size;
+                size += 1;
+                cells.push(cell);
+            }
+            parts.push(self.vector(&cells));
+        }
+        let axes = Axes {
+            batch: 0,
+            layers: vec![1],
+        };
+        let pool = self.concatenate_parts(parts, 0, tensor(vec![Some(size)]), axes);
+        self.gather_selection(&pool, &indices)
+    }
+
     /// A dense scatter sum can read a different cell of the same computed
     /// tensor in each update. Gather those cells in destination order, keeping
     /// the final addition on the original side of each scalar expression.
     pub(crate) fn gather_point_sums(&mut self, values: &[Value]) -> Option<Value> {
+        if let Some(joined) = self.gather_point_reads(values) {
+            return Some(joined);
+        }
         let mut left = Vec::with_capacity(values.len());
         let mut right = Vec::with_capacity(values.len());
         for v in values {
@@ -1234,12 +1320,16 @@ impl Emitter<'_> {
         }
         if let Some((source, indices)) = self.static_selections(&right, false) {
             let b = self.gather_selection(&source, &indices)?;
-            let a = self.vector(&left);
+            let a = self
+                .gather_point_reads(&left)
+                .unwrap_or_else(|| self.vector(&left));
             return Some(self.add(&a, &b));
         }
         let (source, indices) = self.static_selections(&left, false)?;
         let a = self.gather_selection(&source, &indices)?;
-        let b = self.vector(&right);
+        let b = self
+            .gather_point_reads(&right)
+            .unwrap_or_else(|| self.vector(&right));
         Some(self.add(&a, &b))
     }
 

@@ -236,7 +236,7 @@ pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, Emi
     {
         return None;
     }
-    if e.target() == crate::Target::Gpu && !e.host_batch && !has_zero {
+    if e.target() == crate::Target::Gpu && !e.host_batch && !has_zero && updates < 128 {
         return None;
     }
     // Merge only overlapping cells. The postorder traversal keeps the
