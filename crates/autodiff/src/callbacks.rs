@@ -1540,7 +1540,11 @@ impl Scope<'_> {
                 let vector = graph::call(self.module, BuiltinId::Vector, &columns);
                 graph::call(self.module, BuiltinId::Logsumexp, &[vector])
             } else {
-                map_vector(self.module, &columns, Some(BuiltinId::Logsumexp))
+                let rows = map_vector(self.module, &columns, Some(BuiltinId::Logsumexp));
+                if columns.len() == 2 {
+                    self.shared.insert(rows);
+                }
+                rows
             };
             return Some(Cell { value, shape });
         }
