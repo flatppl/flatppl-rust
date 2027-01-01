@@ -50,6 +50,17 @@ fn runtime_groups_prepare_multiple_slopes_and_validate_each_selector()
         let projected = context.parse(&projected, None, None)?;
         assert!(context.prepare_likelihood(&projected, &data).is_err());
     }
+    let mixed =
+        source.replace("outputs=", "outputs=(logdensityof(iid(Normal(d,s),512),y),") + ")[1]";
+    let mixed = context.parse(&mixed, None, None)?;
+    let live = context.prepare_likelihood(&mixed, &data)?;
+    assert!(
+        live.preparation
+            .compile(&EmitOptions::default())?
+            .runtime_status
+            .is_none()
+    );
+    live.score.compile(&EmitOptions::default())?;
     let prepared = context.prepare_likelihood(&query, &data)?;
     for dtype in [Dtype::F32, Dtype::F64] {
         let options = EmitOptions {

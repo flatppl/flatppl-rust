@@ -1739,7 +1739,13 @@ impl Reducer {
         if self.preparing
             && let Some(part) = selected_component(m, root, &self.boundary)
         {
-            let selected = self.walk(m, part, mapped);
+            // Keep fixed data columns as projections. Their field paths
+            // supply the design and range proofs for regression.
+            let selected = if self.fixed(m, root) {
+                root
+            } else {
+                self.walk(m, part, mapped)
+            };
             mapped.insert(root, selected);
             return selected;
         }
