@@ -400,6 +400,41 @@ fn gpu_affine_scans_batch_the_solved_offset() -> Result<(), Box<dyn std::error::
 }
 
 #[test]
+fn gpu_scans_check_vector_support_per_point() -> Result<(), Box<dyn std::error::Error>> {
+    let query = Context::default().parse(
+        r#"
+        sf = standard_module("special-functions", "0.1")
+        p = external(cartpow(reals, 2))
+        xs = external(cartpow(reals, 24))
+        step(s, x, rates) = tanh(s * rates[1] + x * rates[2])
+        states = scan(step, 0.1, reverse(xs), p)
+        inputs = (p, xs)
+        score = ifelse(lall(p .< 1.0), sf.digamma(1 + abs(sum(states))), -inf)
+        outputs = (p in cartpow(posreals, 2), p in ordered(2), score)
+        "#,
+        None,
+        None,
+    )?;
+    let export = query.compile_batched(
+        &EmitOptions {
+            target: flatppl_host::Target::Gpu,
+            restrict_enzyme_compatible: false,
+            ..Default::default()
+        },
+        &BatchSpec {
+            shape: vec![3, 5],
+            input_axes: vec![vec![Some(0), Some(2)], vec![None, Some(0)]],
+        },
+    )?;
+    let ir = export.stablehlo;
+    assert_eq!(ir.matches("stablehlo.while").count(), 1, "{ir}");
+    assert!(ir.contains("tensor<3x5x24xf32>"), "{ir}");
+    assert!(ir.contains("tensor<3x5xi1>"), "{ir}");
+    assert!(ir.contains("chlo.digamma"), "{ir}");
+    Ok(())
+}
+
+#[test]
 fn batched_scan_keeps_one_time_loop() -> Result<(), Box<dyn std::error::Error>> {
     let query = Context::default().parse(
         "alpha = 0.5\nxs = external(cartpow(reals, 8))\nupdate(s, x) = tanh(alpha*s+x)\nstates = scan(update, 0.2, xs)\ninputs = (alpha, xs)\noutputs = sum(states)",

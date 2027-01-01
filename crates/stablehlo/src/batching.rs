@@ -4,6 +4,7 @@
 
 use super::*;
 use flatppl_core::Idx;
+use flatppl_core::member::members::SpecialFunctions;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Axes {
@@ -41,6 +42,9 @@ impl Emitter<'_> {
         types: &HashMap<NodeId, Type>,
     ) -> bool {
         let type_of = |id| types.get(&id).or_else(|| self.type_of(id));
+        // A GPU can run one time loop across all host lanes. On CPU the
+        // scalar loop can be faster, particularly for reverse scatters.
+        let gpu = self.target == crate::Target::Gpu && !self.restrict_enzyme_compatible;
         let mut pending = outputs.to_vec();
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -56,6 +60,21 @@ impl Emitter<'_> {
                     pending.push(self.m.binding(binding).rhs);
                 }
                 Node::Call(call) => {
+                    // The standard unary CHLO operations preserve every lane.
+                    if gpu
+                        && let CallHead::User(callee) = call.head
+                        && matches!(
+                            self.member(callee),
+                            Some(MemberId::SpecialFunctions(
+                                SpecialFunctions::Erf
+                                    | SpecialFunctions::Erfc
+                                    | SpecialFunctions::Digamma
+                            ))
+                        )
+                    {
+                        pending.extend(self.m.node(id).children());
+                        continue;
+                    }
                     let CallHead::Builtin(name) = call.head else {
                         return false;
                     };
@@ -115,10 +134,11 @@ impl Emitter<'_> {
                         pending.extend(sequences.iter().copied());
                         continue;
                     }
-                    if name == "mul" && !matches!(type_of(id), Some(Type::Scalar(_))) {
+                    if !gpu && name == "mul" && !matches!(type_of(id), Some(Type::Scalar(_))) {
                         return false;
                     }
-                    if name == "in"
+                    if !gpu
+                        && name == "in"
                         && !call
                             .args
                             .first()
@@ -126,7 +146,8 @@ impl Emitter<'_> {
                     {
                         return false;
                     }
-                    if matches!(name, "get" | "get0")
+                    if !gpu
+                        && matches!(name, "get" | "get0")
                         && !call
                             .args
                             .get(1)
@@ -142,6 +163,43 @@ impl Emitter<'_> {
                             self.m.const_ref(kernel)
                                 == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::Cauchy)))
                         })
+                    {
+                        pending.extend(self.m.node(id).children());
+                        continue;
+                    }
+                    if gpu
+                        && matches!(
+                            name,
+                            "array"
+                                | "table"
+                                | "zeros"
+                                | "ones"
+                                | "fill"
+                                | "linspace"
+                                | "reverse"
+                                | "cat"
+                                | "joinblocks"
+                                | "rowstack"
+                                | "addaxes"
+                                | "transpose"
+                                | "scatter"
+                                | "scatter0"
+                                | "conv"
+                                | "crosscorr"
+                                | "cumsum"
+                                | "std"
+                                | "loggamma"
+                                | "invprobit"
+                                | "equal"
+                                | "land"
+                                | "lor"
+                                | "lall"
+                                | "lany"
+                                | "ordered"
+                                | "zerosum"
+                                | "stdsimplex"
+                                | "cartpow"
+                        )
                     {
                         pending.extend(self.m.node(id).children());
                         continue;
@@ -221,6 +279,37 @@ impl Emitter<'_> {
                     }
                     pending.extend(self.m.node(id).children());
                 }
+                Node::Const(name)
+                    if gpu
+                        && matches!(
+                            self.m.resolve(*name),
+                            "reals"
+                                | "posreals"
+                                | "unitinterval"
+                                | "all"
+                                | "pi"
+                                | "Beta"
+                                | "Dirichlet"
+                                | "LogNormal"
+                                | "StudentT"
+                                | "Poisson"
+                                | "NegativeBinomial2"
+                                | "land"
+                                | "lor"
+                                | "ifelse"
+                                | "ge"
+                                | "gt"
+                                | "le"
+                                | "lt"
+                                | "max"
+                                | "iszero"
+                                | "isfinite"
+                                | "isinf"
+                                | "logit"
+                                | "log1p"
+                                | "loggamma"
+                                | "invprobit"
+                        ) => {}
                 Node::Const(name)
                     if !matches!(
                         self.m.resolve(*name),
