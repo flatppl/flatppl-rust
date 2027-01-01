@@ -21,6 +21,7 @@ use crate::RealPrecision;
 pub(crate) mod categorical;
 pub use categorical::repeated_pairs;
 mod circular;
+mod common;
 mod correlation;
 mod events;
 mod finite_sums;
@@ -735,6 +736,7 @@ struct Reducer {
     boundary: HashSet<Symbol>,
     allowed: HashSet<Symbol>,
     summaries: Vec<Symbol>,
+    common: common::CommonInputs,
     cache: HashMap<(Vec<DataKey>, &'static str), NodeId>,
     count: usize,
     next_serial: usize,
@@ -781,6 +783,7 @@ impl Reducer {
             boundary,
             allowed,
             summaries: Vec::new(),
+            common: common::CommonInputs::default(),
             cache: HashMap::new(),
             count: 0,
             next_serial: 0,
@@ -843,7 +846,12 @@ impl Reducer {
     ) -> Expr {
         let key = data
             .iter()
-            .map(|&data| self.data_key(m, data))
+            .map(|&data| match self.data_key(m, data) {
+                DataKey::Node(id) if self.preparing => {
+                    DataKey::Node(self.common.representative(m, id))
+                }
+                key => key,
+            })
             .collect::<Vec<_>>();
         if let Some(&id) = self.cache.get(&(key.clone(), kind)) {
             return Expr::Node(id);

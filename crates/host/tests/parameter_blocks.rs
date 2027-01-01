@@ -119,3 +119,57 @@ outputs=sum(({rhs})*x)+sum(y)"
     }
     Ok(())
 }
+
+#[test]
+fn identical_transforms_share_a_summary_across_different_terms() -> Result {
+    let mut context = Context::default();
+    for (second, expected) in [("x", 1), ("y", 2)] {
+        let q = context.parse(
+            &format!(
+                "x=external(cartpow(reals,40))
+y=external(cartpow(reals,40))
+a=elementof(reals)
+b=elementof(reals)
+inputs=(x,y,a,b)
+outputs=a * logsumexp(abs.(x)) + b * logsumexp(abs.({second}))"
+            ),
+            None,
+            None,
+        )?;
+        let split = context.prepare_likelihood_with_options(
+            &q,
+            &["x".into(), "y".into()],
+            &flatppl_host::PreparationOptions {
+                pack_summaries: false,
+            },
+        )?;
+        assert_eq!(
+            split.summaries.len(),
+            expected,
+            "{}",
+            split.preparation.source()
+        );
+        split.preparation.compile(&EmitOptions::default())?;
+        split.score.compile(&EmitOptions::default())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn separate_covariance_expressions_share_their_checked_factor() -> Result {
+    let mut context = Context::default();
+    let q = context.parse(
+        "K=external(cartpow(reals,[13,13]))
+s=elementof(posreals)
+u=elementof(cartpow(reals,13))
+v=elementof(cartpow(reals,13))
+y=external(cartpow(reals,13))
+inputs=(K,s,y,u,v)
+outputs=logdensityof(MvNormal(u,K + s * eye(13)), y) + logdensityof(MvNormal(v,K + s * eye(13)),y)",
+        None,
+        None,
+    )?;
+    let split = context.prepare_likelihood(&q, &["K".into(), "s".into()])?;
+    assert_eq!(split.summaries.len(), 2, "{}", split.preparation.source());
+    Ok(())
+}

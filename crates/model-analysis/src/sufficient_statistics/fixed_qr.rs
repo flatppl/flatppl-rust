@@ -23,6 +23,8 @@ struct Cut<'a> {
     dependencies: Vec<Option<Dependencies>>,
     rewritten: HashMap<(NodeId, Option<query::Component>), NodeId>,
     summaries: HashSet<Symbol>,
+    common: super::common::CommonInputs,
+    exported: HashMap<NodeId, NodeId>,
     gaussians: HashMap<NodeId, (NodeId, NodeId)>,
     serial: usize,
 }
@@ -240,7 +242,12 @@ impl Cut<'_> {
     }
 
     fn summary(&mut self, m: &mut Module, id: NodeId) -> NodeId {
+        let key = self.common.representative(m, id);
+        if let Some(&reference) = self.exported.get(&key) {
+            return reference;
+        }
         let (name, reference) = bind_summary(m, id, &mut self.serial);
+        self.exported.insert(key, reference);
         self.summaries.insert(name);
         reference
     }
@@ -277,7 +284,7 @@ impl Cut<'_> {
         {
             return None;
         }
-        let key = resolve(m, cov, self.inputs);
+        let key = self.common.representative(m, resolve(m, cov, self.inputs));
         let (l, constant) = if let Some(&pair) = self.gaussians.get(&key) {
             pair
         } else {
@@ -406,6 +413,8 @@ pub(super) fn prepare(
         dependencies: vec![None; m.node_count()],
         rewritten: HashMap::new(),
         summaries: HashSet::new(),
+        common: super::common::CommonInputs::default(),
+        exported: HashMap::new(),
         gaussians: HashMap::new(),
         serial: 0,
     };
