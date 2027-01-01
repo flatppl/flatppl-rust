@@ -732,6 +732,21 @@ P = bayesupdate(likelihoodof(kernelof(y,x),{data}), lawof((x=x)))"
 }
 
 #[test]
+fn binary_mixture_score_reuses_the_shifted_sum_from_the_gradient() {
+    let target = prepare(
+        "p ~ Uniform(unitinterval)
+m = normalize(superpose(weighted(p, Normal(0.0, 1.0)), weighted(1.0-p, Normal(1.0, 1.0))))
+y ~ iid(m, 3)
+posterior = bayesupdate(likelihoodof(kernelof(y, p), [0.0, 0.5, 1.0]), lawof(record(p = p)))",
+        "posterior",
+    );
+    let source = target["source"].as_str().unwrap();
+    // A second logsumexp in the value would traverse every observation again.
+    assert!(!source.contains("logsumexp("), "{source}");
+    assert_eq!(source.matches("log1p.(").count(), 1, "{source}");
+}
+
+#[test]
 fn score_and_gradient_share_the_mixture_component_densities() {
     let target = prepare(
         "p ~ Uniform(unitinterval)
