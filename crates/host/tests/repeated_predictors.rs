@@ -193,7 +193,10 @@ fn fixed_normal_design_groups_repeated_instrument_calibrations()
     }
     let query = context.parse(&calibrations(4, 13, "a,b,s,readings"), None, None)?;
     let report = context.analyze_query(&query, &["readings".into()], true, true)?;
-    assert!(report.preparation_refusal.is_some());
+    assert!(report.preparation_refusal.is_none());
+    assert!(report.reductions.decisions.iter().any(
+        |d| matches!(&d.outcome, ReductionOutcome::Reduced {partition:Some(p), ..} if p.groups==13)
+    ));
     Ok(())
 }
 
