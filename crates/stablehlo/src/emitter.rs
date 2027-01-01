@@ -3229,8 +3229,17 @@ impl<'m> Emitter<'m> {
         let left = self.fresh();
         let right = self.fresh();
         let sum = self.fresh();
+        // live_region drops unused pure operations by line. Keep the
+        // combiner on the same line as the scatter that owns it.
         let ssa = self.pure(format!(
-            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{axes}], {batching}scatter_dims_to_operand_dims = [{axes}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
+            "\"stablehlo.scatter\"({}, {}, {}) \
+             <{{indices_are_sorted = false, \
+             scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{axes}], \
+             {batching}scatter_dims_to_operand_dims = [{axes}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{ \
+             ^bb0({left}: {scalar_ty}, {right}: {scalar_ty}): \
+             {sum} = stablehlo.add {left}, {right} : {scalar_ty} \
+             stablehlo.return {sum} : {scalar_ty} \
+             }}) : ({result_ty}, {}, {}) -> {result_ty}",
             initial.ssa,
             indices.ssa,
             updates.ssa,
@@ -6874,6 +6883,20 @@ mod tests {
         assert!(ir.contains("stablehlo.compare"), "{ir}");
         assert_eq!(ir.matches("stablehlo.add").count(), 1, "{ir}");
         assert!(!ir.contains("stablehlo.multiply"), "{ir}");
+    }
+
+    #[test]
+    fn unused_scatter_drops_its_combiner() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let index = e.int_value_const(1);
+        let x = e.scalar(2.0);
+        let indices = e.vector(&[index.clone(), index]);
+        let updates = e.vector(&[x.clone(), x.clone()]);
+        e.scatter_add_rows(3, &indices, &updates);
+        let ir = e.finish("main", &[], &[&x]);
+        assert!(!ir.contains("stablehlo.scatter"), "{ir}");
+        assert!(!ir.contains("^bb0"), "{ir}");
     }
 
     #[test]
