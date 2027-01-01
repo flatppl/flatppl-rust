@@ -395,9 +395,7 @@ fn op_rule(
         Some(BuiltinId::Cross) => cross_type(inf, id, args),
         Some(BuiltinId::Pow) => promote2(arg_ty(args, 0), arg_ty(args, 1)),
         Some(BuiltinId::Neg) => arg_ty(args, 0).map_or(Type::Deferred, neg_type),
-        Some(BuiltinId::Min | BuiltinId::Max | BuiltinId::Atan2) => {
-            promote2(arg_ty(args, 0), arg_ty(args, 1))
-        }
+        Some(BuiltinId::Min | BuiltinId::Max) => promote2(arg_ty(args, 0), arg_ty(args, 1)),
         // `divide(a, b) = a / b` over real OR complex scalars (spec §07):
         // complex if either operand is complex, else real (true division —
         // integer operands still divide to real). NOT a constant Scalar(Real):

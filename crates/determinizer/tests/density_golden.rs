@@ -2645,8 +2645,8 @@ lp = logdensityof(lawof(y), 0.3)";
 // guard reading the map's RESULT type as "unreadable map" once refused the bare spelling
 // when that type was `%deferred`, while the record one kept lowering. Same bar
 // `bare_lawof_of_derived_scalar_lowers_like_pushfwd` holds for the scalar case. The
-// second test keeps the `%deferred` result: its shift `atan2.(c, c)` is a valid vector
-// that inference has no broadcast rule for yet.
+// In the second test the extra broadcast applies atan2 to scalar pairs.
+// This has the same shift as atan2.(c, c), but its type is still deferred.
 #[test]
 fn bare_matrix_affine_value_law_lowers_like_the_record_spelling() {
     let prelude = "\
@@ -2678,7 +2678,7 @@ fn bare_matrix_affine_value_law_with_a_deferred_result_lowers_like_the_record_sp
     let prelude = "\
 A = rowstack([[2.0, 0.0], [0.0, 3.0]])
 c = [1.0, 1.0]
-b = atan2.(c, c)
+b = broadcasted(atan2).(c, c)
 x = draw(MvNormal(mu = [0.0, 0.0], cov = rowstack([[1.0, 0.0], [0.0, 1.0]])))
 y = A * x + b
 ";
