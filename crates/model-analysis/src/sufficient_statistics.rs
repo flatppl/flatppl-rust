@@ -210,7 +210,7 @@ fn relative_log(x: Expr, center: Expr) -> Expr {
         [
             near,
             map("log1p", [safe]),
-            map("sub", [map("log", [x]), op("log", [center])]),
+            map("sub", [map("log", [x]), map("log", [center])]),
         ],
     )
 }

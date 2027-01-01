@@ -1,8 +1,8 @@
 //! Runtime count partitions retain native kernels and endpoint derivatives.
 
 use super::grouped::factor;
-use super::multivariate::{held_cells, shared, vector};
-use super::runtime_partition::Partition;
+use super::multivariate::{shared, vector};
+use super::runtime_partition::{Partition, anchors, column};
 use super::{Expr, Reducer, map, materialize, num, op, resolve};
 use flatppl_core::{Module, Node, NodeId, Scalar, ScalarType};
 
@@ -26,63 +26,35 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
         return geometric(r, m, f, &partition);
     }
     let (counts, outcomes, trials) = binomial_counts(r, m, f, &partition)?;
-    let bins = partition.labels.groups * outcomes;
-    let axes = op(
-        "indicesof",
-        [op(
-            "fill",
-            [Expr::Integer(0), Expr::Integer(i64::from(bins))],
-        )],
-    );
-    let cell = op("sub", [Expr::Local, Expr::Integer(1)]);
-    let group = op(
-        "add",
-        [
-            op("div", [cell.clone(), Expr::Integer(i64::from(outcomes))]),
-            Expr::Integer(1),
-        ],
-    );
-    let outcome = op("mod", [cell, Expr::Integer(i64::from(outcomes))]);
-    let count = op("get", [Expr::Held(partition.parameters.len()), Expr::Local]);
-    let empty = op("iszero", [count.clone()]);
+    let cell = op("indicesof0", [counts.clone()]);
+    let width = Expr::Integer(outcomes.into());
+    let group = map("div", [cell.clone(), width.clone()]);
+    let outcome = map("mod", [cell, width]);
+    let empty = map("iszero", [counts.clone()]);
     let mut selected = Vec::new();
-    for (i, &(name, _, gathered)) in partition.parameters.iter().enumerate() {
+    for &(name, value, gathered) in &partition.parameters {
         let value = if gathered {
-            op("get", [Expr::Held(i), group.clone()])
+            let p = op("get0", [Expr::Node(value), group.clone()]);
+            map("ifelse", [empty.clone(), num(0.5), p])
         } else {
-            Expr::Held(i)
+            Expr::Node(value)
         };
-        let fallback = if m.resolve(name) == "p" {
-            num(0.5)
-        } else {
-            Expr::Integer(trials)
-        };
-        selected.push((
-            name,
-            materialize(m, op("ifelse", [empty.clone(), fallback, value])),
-        ));
+        selected.push((name, value));
     }
-    let point = op(
+    let point = map(
         "ifelse",
         [
-            op("equal", [outcome.clone(), Expr::Integer(trials + 1)]),
+            map("equal", [outcome.clone(), Expr::Integer(trials + 1)]),
             Expr::Integer(-1),
             outcome,
         ],
     );
-    let point = op("ifelse", [empty, Expr::Integer(0), point]);
-    let anchor = r.anchor(m, f, &selected, point);
-    let anchor = shared(m, anchor);
-    let terms = op("mul", [count, anchor]);
-    let mut held = partition
-        .parameters
-        .iter()
-        .map(|(_, value, _)| Expr::Node(*value))
-        .collect::<Vec<_>>();
-    held.push(counts);
+    let point = map("ifelse", [empty, Expr::Integer(0), point]);
+    let anchor = anchors(r, m, f, &selected, point);
+    let terms = map("mul", [counts, anchor]);
     r.count += 1;
     r.rule = Some(("runtime grouped Binomial outcomes", None));
-    Some(materialize(m, op("sum", [held_cells(terms, axes, held)])))
+    Some(materialize(m, op("sum", [terms])))
 }
 
 pub(super) fn binomial_counts(
@@ -138,7 +110,7 @@ fn geometric(
     f: &super::Factor,
     partition: &Partition,
 ) -> Option<NodeId> {
-    let [(name, probability, gathered)] = *partition.parameters else {
+    let [(name, probability, _)] = *partition.parameters else {
         return None;
     };
     let (lo, hi) = super::regression::bounds(m, probability, r)?;
@@ -166,32 +138,25 @@ fn geometric(
             [vector([map("real", [supported_counts]), totals])],
         ),
     );
-    let n = op("get", [Expr::Held(1), Expr::Local]);
-    let p = if gathered {
-        op("get", [Expr::Held(0), Expr::Local])
-    } else {
-        Expr::Held(0)
-    };
-    let p = shared(m, op("ifelse", [op("iszero", [n]), num(0.5), p]));
-    let selected = [(name, materialize(m, p.clone()))];
-    let anchor = r.anchor(m, f, &selected, Expr::Integer(0));
-    let supported = op("get", [Expr::Held(2), Expr::Local, Expr::Integer(1)]);
-    let total = op("get", [Expr::Held(2), Expr::Local, Expr::Integer(2)]);
-    let term = op(
+    let p = shared(
+        m,
+        map(
+            "ifelse",
+            [map("iszero", [counts]), num(0.5), Expr::Node(probability)],
+        ),
+    );
+    let anchor = anchors(r, m, f, &[(name, p.clone())], Expr::Integer(0));
+    let term = map(
         "add",
         [
-            op("mul", [supported, anchor]),
-            op("mul", [total, op("log1p", [op("neg", [p])])]),
+            map("mul", [column(&statistics, 1), anchor]),
+            map(
+                "mul",
+                [column(&statistics, 2), map("log1p", [map("neg", [p])])],
+            ),
         ],
     );
-    let result = op(
-        "sum",
-        [held_cells(
-            term,
-            partition.axes(),
-            [Expr::Node(probability), counts, statistics],
-        )],
-    );
+    let result = op("sum", [term]);
     let penalty = op(
         "ifelse",
         [all_valid, num(0.0), op("neg", [Expr::Constant("inf")])],

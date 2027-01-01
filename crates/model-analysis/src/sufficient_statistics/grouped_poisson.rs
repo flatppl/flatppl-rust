@@ -1,9 +1,9 @@
 //! Runtime Poisson partitions use native data-centered primitive anchors.
 
 use super::grouped::factor;
-use super::multivariate::{held_cells, shared, vector};
+use super::multivariate::{shared, vector};
 use super::regression::bounds;
-use super::runtime_partition::Partition;
+use super::runtime_partition::{Partition, anchors, column};
 use super::{Expr, Reducer, map, materialize, num, op, relative_log};
 use flatppl_core::{Module, NodeId, ScalarType};
 
@@ -23,7 +23,7 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
         return None;
     }
     let partition = Partition::new(m, f, r, ScalarType::Integer)?;
-    let [(name, rate, gathered)] = *partition.parameters else {
+    let [(name, rate, _)] = *partition.parameters else {
         return None;
     };
     let (lo, hi) = bounds(m, rate, r)?;
@@ -98,48 +98,36 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
             ])],
         ),
     );
-    let n = op("get", [Expr::Held(1), Expr::Local]);
-    let parameter = if gathered {
-        op("get", [Expr::Held(0), Expr::Local])
-    } else {
-        Expr::Held(0)
-    };
-    let parameter = shared(m, op("ifelse", [op("iszero", [n]), num(1.0), parameter]));
-    let parameter_id = materialize(m, parameter.clone());
-    let center = op("get", [Expr::Held(2), Expr::Local]);
-    let anchor = r.anchor(m, f, &[(name, parameter_id)], center);
-    let anchor = shared(m, anchor);
-    let finite = op("isfinite", [anchor.clone()]);
-    let at = |column| op("get", [Expr::Held(3), Expr::Local, Expr::Integer(column)]);
-    let base = op("mul", [at(2), anchor]);
-    let reference = at(1);
-    let active = op(
-        "land",
-        [finite.clone(), op("lnot", [op("iszero", [at(4)])])],
+    let parameter = shared(
+        m,
+        map(
+            "ifelse",
+            [map("iszero", [counts]), num(1.), Expr::Node(rate)],
+        ),
     );
-    let safe_rate = op("ifelse", [active, parameter, reference.clone()]);
-    let corrected = op(
+    let anchor = anchors(r, m, f, &[(name, parameter.clone())], centers);
+    let anchor = shared(m, anchor);
+    let finite = map("isfinite", [anchor.clone()]);
+    let base = map("mul", [column(&statistics, 2), anchor]);
+    let reference = column(&statistics, 1);
+    let residual = column(&statistics, 4);
+    let active = map(
+        "land",
+        [
+            finite.clone(),
+            map("lnot", [map("iszero", [residual.clone()])]),
+        ],
+    );
+    let safe_rate = map("ifelse", [active, parameter, reference.clone()]);
+    let adjustment = map("mul", [residual, relative_log(safe_rate, reference)]);
+    let corrected = map(
         "add",
         [
             base.clone(),
-            op(
-                "add",
-                [
-                    at(3),
-                    op("mul", [at(4), relative_log(safe_rate, reference)]),
-                ],
-            ),
+            map("add", [column(&statistics, 3), adjustment]),
         ],
     );
-    let term = op("ifelse", [finite, corrected, base]);
-    let result = op(
-        "sum",
-        [held_cells(
-            term,
-            partition.axes(),
-            [Expr::Node(rate), counts, centers, statistics],
-        )],
-    );
+    let result = op("sum", [map("ifelse", [finite, corrected, base])]);
     let penalty = op(
         "ifelse",
         [all_valid, num(0.0), op("neg", [Expr::Constant("inf")])],

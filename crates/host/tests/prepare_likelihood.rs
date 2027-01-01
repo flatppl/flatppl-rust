@@ -1056,6 +1056,17 @@ fn runtime_groups_prepare_without_row_by_group_tensors() -> Result<(), Box<dyn s
             assert!(!prep.stablehlo.contains("65536x97x"), "{law}");
             assert!(!score.stablehlo.contains("65536x"), "{law}");
             assert!(!score.stablehlo.contains("97x97x"), "{law}");
+            let gradient = prepared
+                .score
+                .compile_source(
+                    &options,
+                    None,
+                    false,
+                    &[(flatppl_host::DerivativeMode::Gradient, vec!["a".into()])],
+                )
+                .unwrap_or_else(|e| panic!("{law}: {e}"));
+            assert!(!gradient.stablehlo.contains("65536x"), "{law}");
+            assert!(!gradient.stablehlo.contains("97x97x"), "{law}");
         }
     }
     Ok(())

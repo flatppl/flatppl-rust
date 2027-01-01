@@ -2,7 +2,7 @@
 
 use super::grouped::{fixed_indices, gather_parts};
 use super::grouped_moments::{Groups, MAX_ROWS};
-use super::{Expr, Factor, Reducer, map, op, resolve};
+use super::{Expr, Factor, Reducer, map, materialize, op, resolve};
 use flatppl_core::{Dim, Module, NodeId, ScalarType, Symbol, Type};
 
 pub(super) fn size(m: &Module, id: NodeId, kind: ScalarType) -> Option<u32> {
@@ -13,6 +13,35 @@ pub(super) fn size(m: &Module, id: NodeId, kind: ScalarType) -> Option<u32> {
         },
         _ => None,
     }
+}
+
+/// Zip the points and parameters directly. Source AD recognizes the mapped
+/// density without expanding one callback (and gather) per group.
+pub(super) fn anchors(
+    r: &Reducer,
+    m: &mut Module,
+    f: &Factor,
+    parameters: &[(Symbol, Expr)],
+    points: Expr,
+) -> Expr {
+    let locals = parameters
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (*name, materialize(m, Expr::Held(i))))
+        .collect::<Vec<_>>();
+    let body = r.anchor(m, f, &locals, Expr::Local);
+    Expr::Cells(
+        Box::new(body),
+        Box::new(points),
+        parameters.iter().map(|(_, x)| x.clone()).collect(),
+    )
+}
+
+pub(super) fn column(matrix: &Expr, index: i64) -> Expr {
+    op(
+        "get",
+        [matrix.clone(), Expr::Constant("all"), Expr::Integer(index)],
+    )
 }
 
 pub(super) struct Partition {

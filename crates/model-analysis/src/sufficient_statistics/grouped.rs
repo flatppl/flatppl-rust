@@ -246,20 +246,18 @@ fn runtime_bernoulli(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<Node
         return None;
     }
     let counts = runtime_bernoulli_counts(r, m, f.observed, &partition);
-    let p = op("get", [Expr::Held(0), Expr::Local]);
-    let index = op("mul", [Expr::Integer(2), Expr::Local]);
-    let failures = op(
-        "get",
-        [Expr::Held(1), op("sub", [index.clone(), Expr::Integer(1)])],
-    );
-    let successes = op("get", [Expr::Held(1), index]);
-    let no = super::weighted_bernoulli(m, name, p.clone(), failures, false);
-    let yes = super::weighted_bernoulli(m, name, p, successes, true);
-    let terms = super::multivariate::held_cells(
-        op("add", [no, yes]),
-        partition.axes(),
-        [Expr::Node(array), counts],
-    );
+    let end = map("mul", [Expr::Integer(2), partition.axes()]);
+    let mut weighted = |indices, success| {
+        let count = op("get", [counts.clone(), indices]);
+        let empty = map("iszero", [count.clone()]);
+        let p = map("ifelse", [empty, super::num(0.5), Expr::Node(array)]);
+        let point = Expr::Node(m.alloc(Node::Lit(flatppl_core::Scalar::Bool(success))));
+        let density = super::runtime_partition::anchors(r, m, f, &[(name, p)], point);
+        map("mul", [count, density])
+    };
+    let no = weighted(map("sub", [end.clone(), Expr::Integer(1)]), false);
+    let yes = weighted(end, true);
+    let terms = map("add", [no, yes]);
     r.count += 1;
     r.rule = Some(("runtime grouped Bernoulli counts", None));
     Some(materialize(m, op("sum", [terms])))
