@@ -193,7 +193,7 @@ impl TensorBatch<'_, '_> {
                 self.gather(value, a, &inputs[1], dimensions)?
             }
             Pointwise::Dot(_, _, left, right, existing_batch) => {
-                self.dot(value, a, &inputs[1], *left, *right, *existing_batch)
+                self.dot(value, a, &inputs[1], *left, *right, *existing_batch)?
             }
             Pointwise::Reduce(_, axis, op, init) => {
                 self.out.reduce_axis_lit(op, init, a, batch + axis)
@@ -215,31 +215,96 @@ impl TensorBatch<'_, '_> {
         left: usize,
         right: usize,
         existing_batch: usize,
-    ) -> Value {
-        let (a, b) = self.out.broadcast_batches(a, b);
-        let batch = self.out.batch_rank(&a);
-        let ty = batching::tensor(
-            shape(&a.ty)[..batch]
-                .iter()
-                .chain(shape(&value.ty))
-                .copied()
-                .collect(),
-        );
-        let dimensions = (0..batch + existing_batch)
-            .map(|axis| axis.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let left = left + batch;
-        let right = right + batch;
+    ) -> Option<Value> {
+        // A host axis mapped on just one side is a free dimension of the
+        // contraction. Only paired axes and the original cell batches zip.
+        let lhs = &shape(&a.ty)[..self.out.batch_rank(a)];
+        let rhs = &shape(&b.ty)[..self.out.batch_rank(b)];
+        let batch = lhs.len().max(rhs.len());
+        let mut dims = Vec::new();
+        let mut paired = Vec::new();
+        for i in 0..batch {
+            dims.push(match (lhs.get(i), rhs.get(i)) {
+                (Some(l), Some(r)) if l == r => {
+                    paired.push(i);
+                    *l
+                }
+                (Some(l), None | Some(Some(1))) => *l,
+                (None | Some(Some(1)), Some(r)) => *r,
+                _ => return None,
+            });
+        }
+        dims.extend_from_slice(shape(&value.ty));
+        // Number the results in ABI order. dot_general emits paired axes
+        // first, then the free axes of each operand in operand order.
+        let mut next_cell = batch + existing_batch;
+        let mut operand = |v: &Value, contract: usize| {
+            let mut free = Vec::new();
+            let mut batches = Vec::new();
+            let mut kept = Vec::new();
+            let rank = self.out.batch_rank(v);
+            let cell = &shape(&v.ty)[rank..];
+            for (i, &extent) in shape(&v.ty)[..rank].iter().enumerate() {
+                if extent != dims[i] {
+                    continue; // squeeze a singleton placeholder for a shared axis
+                }
+                if lhs.get(i) == rhs.get(i) {
+                    batches.push(kept.len());
+                } else {
+                    free.push(i);
+                }
+                kept.push(extent);
+            }
+            let n = kept.len();
+            batches.extend(n..n + existing_batch);
+            let end = next_cell + (cell.len() - existing_batch - 1);
+            free.extend(next_cell..end);
+            next_cell = end;
+            let v = if n == rank {
+                v.clone()
+            } else {
+                kept.extend_from_slice(cell);
+                let mut axes = self.out.axes_of(v);
+                axes.batch = n;
+                self.out.reshape_axes(v, batching::tensor(kept), axes)
+            };
+            (free, (v, batches, n + contract))
+        };
+        let (lf, l) = operand(a, left);
+        let (rf, r) = operand(b, right);
+        let mut order = paired;
+        order.extend(batch..batch + existing_batch);
+        // Put a batch of vectors first so B Xᵀ already has ABI order.
+        let ((a, lb, left), (b, rb, right)) = if matches!((rf.last(), lf.first()), (Some(i), Some(j)) if i < j)
+        {
+            order.extend(rf);
+            order.extend(lf);
+            (r, l)
+        } else {
+            order.extend(lf);
+            order.extend(rf);
+            (l, r)
+        };
+        let ty = batching::tensor(order.iter().map(|&i| dims[i]).collect());
         let ssa = self.out.pure_axes(format!(
-            "stablehlo.dot_general {}, {}, batching_dims = [{dimensions}] x [{dimensions}], contracting_dims = [{left}] x [{right}], precision = [HIGHEST, HIGHEST] : ({}, {}) -> {}",
+            "stablehlo.dot_general {}, {}, batching_dims = {lb:?} x {rb:?}, contracting_dims = [{left}] x [{right}], precision = [HIGHEST, HIGHEST] : ({}, {}) -> {}",
             a.ssa, b.ssa, a.ty.render(self.out.dtype, a.elem), b.ty.render(self.out.dtype, b.elem), ty.render(self.out.dtype, value.elem)
         ), Axes { batch, layers: vec![shape(&value.ty).len()] });
-        Value {
+        let dot = Value {
             ssa,
             ty,
             elem: value.elem,
+        };
+        if order.is_sorted() {
+            return Some(dot);
         }
+        let mut perm = vec![0; order.len()];
+        for (physical, logical) in order.into_iter().enumerate() {
+            perm[logical] = physical as u64;
+        }
+        let result = self.out.transpose(&dot, &perm);
+        self.out.remember_axes(&result.ssa, self.out.axes_of(&dot));
+        Some(result)
     }
 
     fn gather(
