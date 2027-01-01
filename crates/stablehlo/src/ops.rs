@@ -116,7 +116,17 @@ pub(crate) fn lower_builtin(
         "div" => binary(e, id, args, Emitter::floor_div),
         "mod" => binary(e, id, args, Emitter::floor_mod),
         "neg" => unary(e, id, args, Emitter::neg),
-        "log" => unary(e, id, args, Emitter::log),
+        "log" => {
+            let [value] = args_exact(id, args)?;
+            // Complex logarithms already took the principal-branch path above.
+            // Cancel before folding exp, which can lose even a fixed operand.
+            if let Some(x) = exp_argument(e, value) {
+                let x = e.lower_node(x)?;
+                return Ok(e.convert(&x, ElemKind::Real));
+            }
+            let value = e.lower_node(value)?;
+            Ok(e.log(&value))
+        }
         "exp" => unary(e, id, args, Emitter::exp),
         "sqrt" => unary(e, id, args, Emitter::sqrt),
         "cos" => unary(e, id, args, Emitter::cos),
@@ -439,6 +449,26 @@ pub(crate) fn args_exact<const N: usize>(
 ) -> Result<[NodeId; N], EmitError> {
     <[NodeId; N]>::try_from(args)
         .map_err(|_| EmitError::at(id, format!("expected {N} argument(s), got {}", args.len())))
+}
+
+// Both scalar and dotted exp preserve their operand's shape. Follow a
+// shared definition only up to the query input or callback boundary.
+fn exp_argument(e: &Emitter, value: NodeId) -> Option<NodeId> {
+    let Node::Call(call) = e.definition(value)? else {
+        return None;
+    };
+    if call.inputs.is_some() || !call.named.is_empty() {
+        return None;
+    }
+    match (call.head.builtin(), call.args.as_ref()) {
+        (Some(BuiltinId::Exp), [x]) => Some(*x),
+        (Some(BuiltinId::Broadcast), [f, x])
+            if e.const_ref(*f) == Some(ConstRef::Builtin(BuiltinId::Exp)) =>
+        {
+            Some(*x)
+        }
+        _ => None,
+    }
 }
 
 fn unary<'m>(
@@ -2857,6 +2887,39 @@ fn lower_logsumexp(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value
         }
         // Ranked terms: the reduce below contracts the stacked axis together with
         // the elements' own axes, which the scalar identity cannot express.
+    }
+    // Keep an explicit row of batched terms in columns. Its pullback
+    // uses the same shift and exponentials. Packing just the forward
+    // pass into a matrix would recompute both reductions.
+    if e.source_derivative
+        && let Node::Call(call) = e.node(e.resolve_ref_one(v))
+        && matches!(call.head, CallHead::Builtin(sym) if e.resolve(sym) == "vector")
+        && call.args.len() > 2
+    {
+        let ids = call.args.clone();
+        let terms = ids
+            .into_iter()
+            .map(|t| e.lower_node(t))
+            .collect::<Result<Vec<_>, _>>()?;
+        if terms.iter().any(|t| e.batch_rank(t) != 0)
+            && terms
+                .iter()
+                .all(|t| e.cell_ty(t) == MlirTy::Scalar && t.elem == ElemKind::Real)
+        {
+            let high = terms.iter().cloned().reduce(|a, b| e.max(&a, &b)).unwrap();
+            let magnitude = e.abs(&high);
+            let inf = e.inf(MlirTy::Scalar);
+            let saturated = e.compare("EQ", &magnitude, &inf);
+            let mut sum = e.scalar(0.0);
+            for t in terms {
+                let gap = e.sub(&t, &high);
+                let x = e.exp(&gap);
+                sum = e.add(&sum, &x);
+            }
+            let correction = e.log(&sum);
+            let result = e.add(&high, &correction);
+            return Ok(e.select(&saturated, &high, &result));
+        }
     }
     let v = e.lower_node(v)?;
     if let Some((_, total)) = e.unshifted_weights(&v) {

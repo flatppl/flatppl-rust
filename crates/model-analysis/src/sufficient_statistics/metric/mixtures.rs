@@ -63,11 +63,11 @@ pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)>
     let max = match components {
         Components::Atom { point, count } => fixed(point)?.max(upper(count)?),
         Components::Terms(values) => {
-            if let Some(repeated) = call(m, values, "broadcast") {
-                return fixed_normals(m, &rows, repeated);
-            }
+            let Some(entries) = call(m, values, "vector") else {
+                return fixed_normals(m, &rows, values);
+            };
             let mut max = 0;
-            for &entry in call(m, values, "vector")?.args.iter() {
+            for &entry in entries.args.iter() {
                 let [_, k] = *call(m, entry, "add")?.args else {
                     return None;
                 };
@@ -100,7 +100,8 @@ pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)>
 
 // For known Normal kernels, integrate the information in the mixture weights
 // on a common grid. The likelihood still uses the original observations.
-fn fixed_normals(m: &Module, rows: &Iid, cells: &flatppl_core::Call) -> Option<(Expr, f64)> {
+fn fixed_normals(m: &mut Module, rows: &Iid, values: NodeId) -> Option<(Expr, f64)> {
+    let cells = call(m, values, "broadcast")?;
     let (head, args) = cells.args.split_first()?;
     let lambda = call(m, *head, "functionof")?;
     let Some(Inputs::Spec(inputs)) = &lambda.inputs else {
@@ -111,7 +112,7 @@ fn fixed_normals(m: &Module, rows: &Iid, cells: &flatppl_core::Call) -> Option<(
             return None;
         };
         let j = inputs.iter().position(|(_, input)| input == r)?;
-        rows.value(m, *args.get(j)?)
+        args.get(j).copied()
     };
     let [log_w, k] = *call(m, lambda.args[0], "add")?.args else {
         return None;
@@ -121,14 +122,14 @@ fn fixed_normals(m: &Module, rows: &Iid, cells: &flatppl_core::Call) -> Option<(
     if m.resolve(f.constructor) != "Normal" {
         return None;
     }
-    let [label] = *call(m, operand(f.observed)?, "vector")?.args else {
+    let [label] = *call(m, rows.value(m, operand(f.observed)?)?, "vector")?.args else {
         return None;
     };
     if !rows.data(m, label) {
         return None;
     }
     let column = |name| {
-        let id = operand(parameter(m, &f, name)?)?;
+        let id = rows.value(m, operand(parameter(m, &f, name)?)?)?;
         call(m, graph::resolve_ref(m, id).0, "vector")?
             .args
             .iter()
@@ -144,6 +145,8 @@ fn fixed_normals(m: &Module, rows: &Iid, cells: &flatppl_core::Call) -> Option<(
     };
     let means = column("mu")?;
     let scales = column("sigma")?;
+    // The iid broadcast can capture individual entries of the weight vector.
+    let weights = rows.parameter(m, weights)?;
     if means.len() != scales.len() || !scales.iter().all(|s| *s > 0.) {
         return None;
     }

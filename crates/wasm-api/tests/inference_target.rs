@@ -384,6 +384,17 @@ P=bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))"
 }
 
 #[test]
+fn fisher_resolves_weights_computed_inside_an_iid_mixture() {
+    let source = "x~Normal(0,1)
+p=invlogit(x)
+M=normalize(ksuperpose(Normal,[p,1-p],table(mu=[-1.0,1.0],sigma=[1.0,1.0])))
+y~iid(M,2)
+P=bayesupdate(likelihoodof(kernelof(y,x),[-2.0,1.0]),lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+    assert!(target["fisher"].is_object());
+}
+
+#[test]
 fn fisher_names_unsupported_iid_mixtures() {
     for (first, second, data) in [
         ("Poisson(1.0)", "Poisson(3.0)", "[0,1,1]"),
