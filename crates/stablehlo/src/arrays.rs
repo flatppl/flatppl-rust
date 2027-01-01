@@ -202,7 +202,6 @@ pub(crate) fn lower_onehot(
 }
 
 /// At high update density, avoid a full mask per update and batch lane.
-/// Keep parallel masks on a single GPU lane unless a vector gather replaces the updates.
 pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, EmitError>> {
     use flatppl_core::{Dim, ScalarType};
 
@@ -221,23 +220,27 @@ pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, Emi
     }
     let mut terms = Vec::new();
     let has_zero = point_terms(e, id, n, &mut HashSet::new(), &mut terms)?;
-    // Each binary sum has one fewer join than updates. For short sums,
-    // a mask fuses better than a concatenation of computed expressions.
-    // Direct reads can instead become one gather.
+    // Each binary sum has one fewer join than updates.
     let updates = terms.len().div_ceil(2);
-    if updates < n || updates < 64 {
+    if updates < 64 || updates < n.div_ceil(2) {
         return None;
     }
-    if updates < 128
-        && !terms.iter().flatten().all(|&(_, v)| {
-            matches!(e.unbound_node(v), Some(Node::Call(c))
-                if matches!(c.head.builtin(), Some(BuiltinId::Get | BuiltinId::Get0)))
-        })
-    {
-        return None;
-    }
-    if e.target() == crate::Target::Gpu && !e.host_batch && !has_zero && updates < 128 {
-        return None;
+    if updates < n || updates < 128 {
+        // Short sums usually fuse better as masks. Direct reads can become a
+        // gather. Clustered writes still pay after egglog combines neighbours
+        // because most additions run on scalars instead of whole vectors.
+        let direct = updates >= n
+            && (e.target() != crate::Target::Gpu || e.host_batch || has_zero)
+            && terms.iter().flatten().all(|&(_, v)| {
+                matches!(e.unbound_node(v), Some(Node::Call(c))
+                    if matches!(c.head.builtin(), Some(BuiltinId::Get | BuiltinId::Get0)))
+            });
+        if !direct {
+            let cells: HashSet<_> = terms.iter().flatten().map(|&(i, _)| i).collect();
+            if cells.len() > updates / 3 {
+                return None;
+            }
+        }
     }
     // Merge only overlapping cells. The postorder traversal keeps the
     // original grouping of additions even when several reads share a cell.
@@ -265,11 +268,9 @@ pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, Emi
     for (index, value) in values {
         entries[index] = value;
     }
-    let result = match e.gather_point_sums(&entries) {
-        Some(sums) => sums,
-        None if e.target() == crate::Target::Gpu && !e.host_batch => return None,
-        None => e.vector(&entries),
-    };
+    let result = e
+        .gather_point_sums(&entries)
+        .unwrap_or_else(|| e.vector(&entries));
     // A zero initializer or a contribution to a different cell adds +0.
     // Preserve its effect on negative zero without materializing every mask.
     Some(Ok(if add_zero {
@@ -325,14 +326,17 @@ fn point_terms(
             Some(left || right)
         }
         (op @ (BuiltinId::Scatter | BuiltinId::Scatter0), &[value, size, index]) => {
-            let (Node::Lit(Scalar::Int(size)), Node::Lit(Scalar::Int(i))) =
-                (e.unbound_node(size)?, e.unbound_node(index)?)
-            else {
-                return None;
+            // Egglog may share the same literal across sums. A memo entry
+            // still denotes a fixed index when its tensor is a known scalar.
+            let fixed = |v| match e.unbound_node(v) {
+                Some(Node::Lit(Scalar::Int(i))) => Some(*i),
+                _ => e.bound_tensor(v).and_then(|value| e.constant_int(&value)),
             };
+            let size = fixed(size)?;
+            let i = fixed(index)?;
             let index =
                 usize::try_from(i.checked_sub(i64::from(op == BuiltinId::Scatter))?).ok()?;
-            if *size != n as i64 || index >= n {
+            if size != n as i64 || index >= n {
                 return None;
             }
             terms.push(Some((index, value)));

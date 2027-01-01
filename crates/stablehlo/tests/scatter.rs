@@ -128,6 +128,25 @@ fn repeated_point_updates_share_one_literal_mask() {
     }
 }
 
+#[test]
+fn coincident_points_sum_the_scalars_before_applying_the_mask() {
+    for (op, k, add) in [("scatter", 5, "+"), ("scatter0", 0, ".+")] {
+        let source = format!(
+            "x = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\n\
+             outputs = {op}(x, 5, {k}) {add} {op}(y, 5, {k})\n"
+        );
+        for target in [Target::Cpu, Target::Gpu] {
+            let ir = emit_for(&source, target).unwrap();
+            assert_eq!(ir.matches("stablehlo.select").count(), 1, "{ir}");
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains("stablehlo.add") && line.ends_with("tensor<f64>")),
+                "{ir}"
+            );
+        }
+    }
+}
+
 fn point_updates(last: &str) -> String {
     let terms = (1..128)
         .map(|i| format!("scatter(x[{i}], 128, {i})"))
@@ -148,6 +167,22 @@ fn sum_of_fixed_updates_keeps_repeated_additions_scalar_on_cpu() {
     assert_eq!(ir.matches("stablehlo.add").count(), 1, "{ir}");
     assert_eq!(ir.matches("stablehlo.select").count(), 1, "{ir}");
     assert!(ir.contains("stablehlo.concatenate"), "{ir}");
+}
+
+#[test]
+fn clustered_updates_need_only_one_output_mask() {
+    let terms = (1..=96)
+        .map(|i| format!("scatter(x[{i}], 128, {})", (i - 1) / 8 + 1))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!(
+        "x = elementof(cartpow(reals, 128))\ninputs = x\n\
+         outputs = {terms}\n"
+    );
+    for target in [Target::Cpu, Target::Gpu] {
+        let ir = emit_for(&source, target).unwrap();
+        assert_eq!(ir.matches("stablehlo.select").count(), 1);
+    }
 }
 
 #[test]

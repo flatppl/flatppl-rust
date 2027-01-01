@@ -536,6 +536,9 @@ fn has_non_glm_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> b
                 op(*m) == "normalize" || matches!(&terms[*m], Term::Call(head, args)
                     if head == "truncate" && args.first().is_some_and(|&base| op(base) == "truncate"))
             }
+            ("add" | "broadcast.add", [x, y]) if hlo && matches!(op(*x), "scatter" | "scatter0") => {
+                op(*x) == op(*y) && children(&terms[*x]).get(1..) == children(&terms[*y]).get(1..)
+            }
             ("reverse", [x]) => op(*x) == "reverse" || singleton_vectors.contains(x),
             ("lnot", [x]) => op(*x) == "lnot" || boolean(*x),
             ("transpose" | "adjoint", [x]) => {

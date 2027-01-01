@@ -91,7 +91,7 @@ fn trigger(m: &Module, profile: Profile) -> bool {
             ) => true,
             Some(
                 "tile" | "addaxes" | "splitblocks" | "joinblocks" | "trace" | "diag" | "diagmat"
-                | "logsumexp" | "fill" | "pow",
+                | "logsumexp" | "fill" | "pow" | "scatter" | "scatter0",
             )
             | None => matches!(profile, Profile::StableHlo { .. }),
             Some("draw") => rewrites_source_laws(profile),
@@ -647,12 +647,12 @@ impl<'a> Project<'a> {
                 "broadcast"
                     if let Some(&op) = c.args.first()
                         && let Node::Const(op) = m.node(op)
-                        && (matches!(m.resolve(*op), "abs" | "mul" | "pow")
+                        && (matches!(m.resolve(*op), "abs" | "add" | "mul" | "pow")
                             || (rates && matches!(m.resolve(*op), "exp" | "ge" | "sub"))
                             || (rewrites_source_laws(self.profile)
                                 && matches!(
                                     m.resolve(*op),
-                                    "add" | "Normal" | "Bernoulli" | "Poisson" | "invlogit" | "exp"
+                                    "Normal" | "Bernoulli" | "Poisson" | "invlogit" | "exp"
                                 ))) =>
                 {
                     return Some(format!("broadcast.{}", m.resolve(*op)));
@@ -661,7 +661,7 @@ impl<'a> Project<'a> {
                 "broadcast"
                     if c.args.first().is_some_and(|&a| {
                         matches!(m.node(a), Node::Const(op)
-                    if matches!(m.resolve(*op),"add"|"sub"|"div"|"neg") || (self.hlo() && m.resolve(*op) == "divide"))
+                    if matches!(m.resolve(*op),"sub"|"div"|"neg") || (self.hlo() && m.resolve(*op) == "divide"))
                     }) => {}
                 "identity" | "normalize" | "truncate" | "interval" | "cat" | "densityof"
                 | "logdensityof" | "totalmass" | "lengthof" | "transpose" | "adjoint"
@@ -951,6 +951,34 @@ impl<'a> Project<'a> {
             }
             Node::Const(s) if allowed && m.resolve(*s) == "inf" => {
                 Term::Real(f64::INFINITY.to_bits() as i64)
+            }
+            Node::Call(c)
+                if allowed
+                    && self.hlo()
+                    && let Some(head @ ("scatter" | "scatter0")) = builtin(m, c)
+                    && c.named.is_empty()
+                    && c.inputs.is_none()
+                    && let [value, n, k] = *c.args
+                    && matches!(m.type_of(value), Some(Type::Scalar(ScalarType::Real)))
+                    && matches!(m.node(n), Node::Lit(Scalar::Int(_)))
+                    && matches!(m.node(k), Node::Lit(Scalar::Int(_))) =>
+            {
+                // The sum rule needs the scalar and its type, not the graph
+                // that produced it. Pullbacks can contain thousands of updates.
+                let v = *self
+                    .indices
+                    .entry(Term::Leaf(value.index()))
+                    .or_insert_with(|| {
+                        let i = self.terms.len();
+                        self.terms.push(Term::Leaf(value.index()));
+                        self.origins.push(value);
+                        self.facts.push(fact("real-value", i, []));
+                        i
+                    });
+                Term::Call(
+                    head.to_owned(),
+                    vec![v, self.project(n, depth + 1)?, self.project(k, depth + 1)?],
+                )
             }
             Node::Call(c)
                 if allowed
