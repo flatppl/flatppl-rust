@@ -448,3 +448,24 @@ fn log_softmax_products_reuse_normalized_weights() {
         assert_eq!(ir.matches("applies stablehlo.maximum").count(), 1, "{ir}");
     }
 }
+
+#[test]
+fn poisson_glm_masks_unsupported_response_rows() {
+    for set in ["integers", "reals"] {
+        let src = format!(
+            "reg=standard_module(\"regression\",\"0.1\")
+X=external(cartpow(reals,[4,1]))
+a=elementof(reals)
+y=external(cartpow({set},4))
+s=logdensityof(reg.PoissonLogGLM(X,a,[1.0]),y)
+inputs=(X,a,y)
+outputs=gradient(s,a).a"
+        );
+        let m = Context::default().parse(&src, None, None).unwrap();
+        let ir = m.compile(&EmitOptions::default()).unwrap().stablehlo;
+        assert!(ir.contains("stablehlo.select"), "{ir}");
+        if set == "reals" {
+            assert!(ir.contains("stablehlo.floor"), "{ir}")
+        }
+    }
+}
