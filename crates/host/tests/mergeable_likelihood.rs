@@ -72,3 +72,18 @@ fn selected_rows_cannot_escape_or_depend_on_partition_boundaries() {
         );
     }
 }
+
+#[test]
+fn an_extra_broadcast_axis_cannot_change_the_chunk_size() {
+    let mut context = Context::default();
+    let src = "y=external(cartpow(reals,1))
+a=1.0
+inputs=y
+outputs=sum(broadcast((v,z) -> builtin_logdensityof(Normal,record(mu=a,sigma=1.0),v),y,[1,2,3]))";
+    let query = context.parse(src, None, None).unwrap();
+    assert!(
+        context
+            .prepare_mergeable_likelihood(&query, &["y".into()])
+            .is_err()
+    );
+}

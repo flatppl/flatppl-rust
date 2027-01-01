@@ -645,7 +645,20 @@ fn per_cell_inner(
 ) -> Option<Factor> {
     let sum = call(m, id, "sum")?;
     let [arg] = *sum.args else { return None };
-    broadcast_factor(m, arg, boundary, scalar_captures, |_, _| None)
+    let factor = broadcast_factor(m, arg, boundary, scalar_captures, |_, _| None)?;
+    // An additional operand can repeat a singleton observation. Only
+    // collapse rows when each observation contributes exactly once.
+    if let (
+        Some(Type::Array { shape: rows, .. }),
+        Some(Type::Array {
+            shape: observed, ..
+        }),
+    ) = (m.type_of(arg), m.type_of(factor.observed))
+        && rows != observed
+    {
+        return None;
+    }
+    Some(factor)
 }
 
 fn broadcast_factor(
