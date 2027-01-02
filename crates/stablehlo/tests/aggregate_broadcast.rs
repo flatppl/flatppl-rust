@@ -116,6 +116,26 @@ fn long_permutations_of_computed_scalars_pack_as_one_gather() {
 }
 
 #[test]
+fn mixed_reads_share_one_pool_in_either_order() {
+    let rows = ["a", "b"].map(|first| {
+        let second = if first == "a" { "b" } else { "a" };
+        (0..8)
+            .map(|i| format!("{first}[{}], {second}[{}]", i % 4 + 1, 4 - i % 4))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let ir = emit(&format!(
+        "x = elementof(cartpow(reals, 4))\na = sin.(x)\nb = exp.(x)\n\
+         inputs = x\noutputs = [{}] .+ [{}]\n",
+        rows[0], rows[1]
+    ));
+    assert_eq!(ir.matches("stablehlo.concatenate").count(), 1, "{ir}");
+    assert_eq!(ir.matches("\"stablehlo.gather\"").count(), 2, "{ir}");
+    assert!(ir.contains("dense<[0, 7, 1, 6, 2, 5, 3, 4,"), "{ir}");
+    assert!(ir.contains("dense<[4, 3, 5, 2, 6, 1, 7, 0,"), "{ir}");
+}
+
+#[test]
 fn batched_input_vector_uses_one_ordered_gather() {
     let ir = emit(
         r#"

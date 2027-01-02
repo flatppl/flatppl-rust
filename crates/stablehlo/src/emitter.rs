@@ -2594,6 +2594,11 @@ impl<'m> Emitter<'m> {
         {
             return value;
         }
+        if elem_ty == MlirTy::Scalar
+            && let Some(value) = self.gather_vector_reads(elems, axes.clone())
+        {
+            return value;
+        }
 
         let reshaped: Vec<Value> = elems
             .iter()
