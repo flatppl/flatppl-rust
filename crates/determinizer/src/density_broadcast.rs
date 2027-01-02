@@ -292,6 +292,23 @@ pub(crate) fn specialize_callable_sequences(m: &mut Module) -> bool {
 }
 
 fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
+    fn parameterized(node: &Node) -> Option<&Call> {
+        let Node::Call(call) = node else {
+            return None;
+        };
+        match (call.head, call.args.len()) {
+            (CallHead::Builtin(BuiltinId::Scan), 4) | (CallHead::Builtin(BuiltinId::Reduce), 3) => {
+                Some(call)
+            }
+            _ => None,
+        }
+    }
+
+    // Both the boundary walk and the rewrite require a sequence with an extra input.
+    if !(0..m.node_count()).any(|i| parameterized(m.node(NodeId::from_usize(i))).is_some()) {
+        return false;
+    }
+
     // A later application may replace an entire parameter object, including
     // its callable components. Preserve that cut until boundary substitution
     // has copied the body; expanding it here would bake in the ambient object.
@@ -372,22 +389,9 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
         callable_only: bool,
         boundaries: &[Ref],
     ) -> Option<NodeId> {
-        let Node::Call(call) = m.node(id) else {
-            return None;
-        };
-        let CallHead::Builtin(head) = call.head else {
-            return None;
-        };
-        // Objects are non-collection additional inputs, held constant at every step.
-        let base_arity = match m.resolve(head) {
-            "scan" => 3,
-            "reduce" => 2,
-            _ => return None,
-        };
-        if call.args.len() != base_arity + 1 {
-            return None;
-        }
-        let parameter = call.args[base_arity];
+        let call = parameterized(m.node(id))?;
+        let head = call.head;
+        let (&parameter, args) = call.args.split_last()?;
         let (resolved, _) = resolve_ref_chain(m, parameter);
         if !m
             .type_of(parameter)
@@ -409,7 +413,7 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
         if function.auto || function.inputs.len() != 3 {
             return None;
         }
-        let mut args = call.args[..base_arity].to_vec();
+        let mut args = args.to_vec();
         let (_, parameter_ref) = function.inputs.pop()?;
         let body = crate::kernel::substitute_admitted(
             m,
@@ -486,7 +490,7 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
             inputs: Some(Inputs::Spec(function.inputs.into())),
         }));
         Some(m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(head),
+            head,
             args: args.into(),
             named: Box::new([]),
             inputs: None,
