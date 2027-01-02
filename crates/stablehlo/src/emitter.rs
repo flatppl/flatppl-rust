@@ -2421,11 +2421,15 @@ impl<'m> Emitter<'m> {
             result[axis] = Some(indices.len() as u64);
             value = self.reshape_axes(&value, MlirTy::Ranked(result), self.axes_of(operand));
         }
-        self.remember_pointwise(
-            &value.ssa,
-            &value,
-            Pointwise::Gather(operand.clone(), axis, indices.to_vec()),
-        );
+        // A folded singleton may reuse the operand's constant. Recording a
+        // gather for that literal would make it its own producer.
+        if !self.constants.contains_key(&value.ssa) {
+            self.remember_pointwise(
+                &value.ssa,
+                &value,
+                Pointwise::Gather(operand.clone(), axis, indices.to_vec()),
+            );
+        }
         Some(value)
     }
 

@@ -116,6 +116,15 @@ fn long_permutations_of_computed_scalars_pack_as_one_gather() {
 }
 
 #[test]
+fn nested_singleton_reads_of_fixed_data_terminate() {
+    let ir = emit(
+        "x = elementof(reals)\na = [2.0, 3.0]\nb = a[[1]]\nc = b[[1]]\nd = c[only]\n\
+         inputs = x\noutputs = [d, x, d, x, d, x, d, x, d, x, d, x, d, x, d, x]\n",
+    );
+    assert!(ir.contains("tensor<16xf32>"), "{ir}");
+}
+
+#[test]
 fn mixed_reads_share_one_pool_in_either_order() {
     let rows = ["a", "b"].map(|first| {
         let second = if first == "a" { "b" } else { "a" };
