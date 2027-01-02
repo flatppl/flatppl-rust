@@ -932,7 +932,7 @@ fn desugar_restrict(
 /// primitive data constructors that remain as arguments to `draw` after β-law, or
 /// as arguments to `logdensityof`/`densityof` in Task 3+. Scanning by op name
 /// (not type) ensures we target algebra operations, not their primitive operands.
-fn is_measure_layer(m: &Module, id: NodeId) -> bool {
+pub(crate) fn is_measure_layer(m: &Module, id: NodeId) -> bool {
     matches!(m.node(id), Node::Call(c)
         if matches!(c.head, CallHead::Builtin(op) if MEASURE_VOCAB.contains(&op)))
 }

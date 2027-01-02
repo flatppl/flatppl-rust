@@ -89,22 +89,23 @@ fn inline_walk(
     projections: Option<&HashSet<Symbol>>,
     reduce: Reduce,
 ) -> NodeId {
+    // Literals, references and other atoms have no children or call to rewrite.
+    if !matches!(m.node(id), Node::Call(_)) {
+        return id;
+    }
     if let Some(&result) = mapped.get(&id) {
         return result;
     }
-    let children: Vec<NodeId> = m.node(id).children();
+    let mut children = m.node(id).children();
     let mut any_child_changed = false;
-    let new_children: Vec<NodeId> = children
-        .iter()
-        .map(|&c| {
-            let nc = inline_walk(m, c, mapped, projections, reduce);
-            any_child_changed |= nc != c;
-            nc
-        })
-        .collect();
+    for child in &mut children {
+        let next = inline_walk(m, *child, mapped, projections, reduce);
+        any_child_changed |= next != *child;
+        *child = next;
+    }
     let original = id;
     let mut id = if any_child_changed {
-        rebuild_with_children(m, id, &new_children)
+        rebuild_with_children(m, id, &children)
     } else {
         id
     };
@@ -238,6 +239,11 @@ fn normalize_builtin_call(m: &mut Module, id: NodeId) -> Option<NodeId> {
     let CallHead::Builtin(op) = call.head else {
         return None;
     };
+    // Only a sole positional argument can splat. All other positional
+    // arguments are already in binding order.
+    if call.named.is_empty() && call.args.len() != 1 {
+        return None;
+    }
     if call.inputs.is_some() || call.named.iter().any(|arg| arg.kind != NamedKind::Kwarg) {
         return None;
     }
@@ -247,6 +253,9 @@ fn normalize_builtin_call(m: &mut Module, id: NodeId) -> Option<NodeId> {
         return None;
     }
     let names = cat.base_param_names(name)?;
+    if call.named.is_empty() && names.len() == 1 {
+        return None;
+    }
     let arity = cat.base_arity(name)?;
     if arity.max != Some(names.len()) {
         return None;
@@ -254,9 +263,6 @@ fn normalize_builtin_call(m: &mut Module, id: NodeId) -> Option<NodeId> {
     let mut call = call.clone();
     let names: Vec<_> = names.iter().map(|name| m.intern(name)).collect();
     let args = crate::kernel::bind_call_args(m, &names, &call.args, &call.named, false)?;
-    if call.named.is_empty() && call.args.as_ref() == args {
-        return None;
-    }
     call.args = args.into();
     call.named = Box::default();
     Some(m.alloc(Node::Call(call)))

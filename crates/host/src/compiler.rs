@@ -142,6 +142,18 @@ pub struct LoadedModule {
     data: Arc<Mutex<HashMap<String, DataSource>>>,
     shared_normal_scale_score: Option<Arc<LoadedModule>>,
     chart_density: bool,
+    source_stage: Mutex<Option<Box<SourceStage>>>,
+}
+
+/// The last scalar source export can supply the next derivative or batch.
+/// The consuming call takes ownership of the graph before doing any work.
+struct SourceStage {
+    options: EmitOptions,
+    rules: RulePolicy,
+    prepare_fixed_data: bool,
+    derivatives: Vec<(DerivativeMode, Vec<String>)>,
+    score: Module,
+    preparation: Option<(Module, Vec<String>)>,
 }
 
 /// Data preparation and scoring queries with an explicit summary boundary.
@@ -395,7 +407,6 @@ impl LoadedModule {
             return score.compile_export(options, batch, prepare_fixed_data, rules, derivatives);
         }
         let typed = &self.typed;
-        let lowered = self.lower_query(options, None, rules)?;
         let locate = |stage, node: Option<NodeId>, message| {
             Diagnostic::new(stage, self.source_name(), message).at(
                 typed,
@@ -403,45 +414,77 @@ impl LoadedModule {
                 self.source(),
             )
         };
-        // Some fixed-data rules match before load_data is materialized.
-        // Split the ordinarily lowered query to retain their summary bindings.
-        let split = if prepare_fixed_data && options.sufficient_statistics {
-            flatppl_determinizer::prepare_fixed_likelihood_for_precision(
-                &lowered,
-                real_precision(options.dtype),
-            )
-            .map_err(|e| locate("prepare_likelihood", Some(e.node), e.reason))?
+        // Source lowering and differentiation are independent of batch axes.
+        // Consume a matching prefix once. Each module holds at most one graph.
+        let previous = if options.source_derivative {
+            self.source_stage.lock().unwrap().take_if(|s| {
+                s.options == *options
+                    && s.rules == *rules
+                    && s.prepare_fixed_data == prepare_fixed_data
+                    && derivatives.starts_with(&s.derivatives)
+            })
         } else {
             None
         };
-        // Differentiate the prepared score, keeping the summary arguments fixed.
-        // Its output tuple, unlike the primal's, supplies its own ABI names.
-        let source = derivatives.is_empty().then_some(typed);
-        let differentiate = |mut score: Module| {
-            let lowering = options.lowering_options();
-            if !derivatives.is_empty() {
-                score = options.prepare_source_ad(score, rules);
+        let (mut score, preparation, done) = if let Some(s) = previous {
+            (s.score, s.preparation, s.derivatives.len())
+        } else {
+            let lowered = self.lower_query(options, None, rules)?;
+            // Some fixed-data rules match before load_data is materialized.
+            // Split the ordinarily lowered query to retain their summary bindings.
+            let split = if prepare_fixed_data && options.sufficient_statistics {
+                flatppl_determinizer::prepare_fixed_likelihood_for_precision(
+                    &lowered,
+                    real_precision(options.dtype),
+                )
+                .map_err(|e| locate("prepare_likelihood", Some(e.node), e.reason))?
+            } else {
+                None
+            };
+
+            match split {
+                Some(p) => (p.score, Some((p.preparation, p.summaries)), 0),
+                None => (lowered, None, 0),
             }
-            for (mode, names) in derivatives {
-                let wrt: Vec<_> = names.iter().map(String::as_str).collect();
-                let transform = match mode {
-                    DerivativeMode::Gradient => flatppl_autodiff::gradient_with_options,
-                    DerivativeMode::Jvp => flatppl_autodiff::jvp_with_options,
-                    DerivativeMode::Vjp => flatppl_autodiff::vjp_with_options,
-                };
-                score = transform(&score, &wrt, &lowering)
-                    .map_err(|error| locate("autodiff", error.node, error.to_string()))?;
-            }
-            Ok::<_, Diagnostic>(score)
         };
-        match split {
-            Some(mut prepared) => {
-                drop(lowered);
-                prepared.score = differentiate(prepared.score)?;
-                emit_prepared(prepared, source, options, batch, rules, self.chart_density)
-            }
+        // Summary arguments are fixed during differentiation.
+        let lowering = options.lowering_options();
+        if done == 0 && !derivatives.is_empty() {
+            score = options.prepare_source_ad(score, rules);
+        }
+        for (mode, names) in &derivatives[done..] {
+            let wrt: Vec<_> = names.iter().map(String::as_str).collect();
+            let transform = match mode {
+                DerivativeMode::Gradient => flatppl_autodiff::gradient_with_options,
+                DerivativeMode::Jvp => flatppl_autodiff::jvp_with_options,
+                DerivativeMode::Vjp => flatppl_autodiff::vjp_with_options,
+            };
+            score = transform(&score, &wrt, &lowering)
+                .map_err(|error| locate("autodiff", error.node, error.to_string()))?;
+        }
+        if options.source_derivative && batch.is_none() {
+            *self.source_stage.lock().unwrap() = Some(Box::new(SourceStage {
+                options: options.clone(),
+                rules: rules.clone(),
+                prepare_fixed_data,
+                derivatives: derivatives.to_vec(),
+                score: score.clone(),
+                preparation: preparation.clone(),
+            }));
+        }
+        let source = derivatives.is_empty().then_some(typed);
+        match preparation {
+            Some(data) => emit_prepared(
+                score,
+                data,
+                source,
+                options,
+                batch,
+                rules,
+                self.chart_density,
+            ),
             None => emit_query(
-                differentiate(lowered)?,
+                score,
                 source,
                 options,
                 batch,
@@ -1552,6 +1595,7 @@ impl Context {
             data: self.data.clone(),
             shared_normal_scale_score: None,
             chart_density: false,
+            source_stage: Mutex::default(),
         }))
     }
 

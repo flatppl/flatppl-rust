@@ -37,6 +37,21 @@ impl BatchSpec {
             .collect())
     }
 
+    /// Validate the flattened input count and return the number of cells.
+    /// Tensorized and mapped calls accept the same batch sizes.
+    pub fn checked_size(&self, inputs: usize) -> Result<u64, EmitError> {
+        if self.input_axes.len() != inputs {
+            return Err(EmitError::whole(
+                "one batch axis row is required per ABI input",
+            ));
+        }
+        self.shape
+            .iter()
+            .try_fold(1_u64, |a, &b| a.checked_mul(b))
+            .filter(|&n| n <= i32::MAX as u64)
+            .ok_or_else(|| EmitError::whole("batch size must fit a signed 32-bit loop index"))
+    }
+
     pub(crate) fn wrapper(
         &self,
         name: &str,
@@ -45,17 +60,7 @@ impl BatchSpec {
         outputs: &[(&MlirTy, ElemKind)],
         dtype: Dtype,
     ) -> Result<String, EmitError> {
-        if self.input_axes.len() != inputs.len() {
-            return Err(EmitError::whole(
-                "one batch axis row is required per ABI input",
-            ));
-        }
-        let count = self
-            .shape
-            .iter()
-            .try_fold(1_u64, |a, &b| a.checked_mul(b))
-            .filter(|&n| n <= i32::MAX as u64)
-            .ok_or_else(|| EmitError::whole("batch size must fit a signed 32-bit loop index"))?;
+        let count = self.checked_size(inputs.len())?;
         let cells = inputs
             .iter()
             .map(|(_, ty, _)| static_shape(ty))

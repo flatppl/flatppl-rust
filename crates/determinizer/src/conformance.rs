@@ -1,6 +1,6 @@
 use crate::refuse::{NonConformKind, NonConformance};
 use flatppl_core::BuiltinId;
-use flatppl_core::{CallHead, Inputs, Module, Node, NodeId, Phase, Ref, RefNs, Type};
+use flatppl_core::{CallHead, Idx, Inputs, Module, Node, NodeId, Phase, Ref, RefNs, Type};
 use std::collections::HashSet;
 
 /// FlatPDL conformance over `flatppl-infer` output: no `Measure`/`Likelihood`-typed node;
@@ -31,16 +31,18 @@ pub fn is_flatpdl_with_options(
     options: &crate::LoweringOptions<'_>,
 ) -> Result<(), Vec<NonConformance>> {
     let mut bad = Vec::new();
-    check_integrals(m, options, &mut bad);
-    let tags = kernel_tag_slots(m);
-    let mut seen = HashSet::new();
+    let (tags, has_integrals) = scan_calls(m);
+    if has_integrals {
+        check_integrals(m, options, &mut bad);
+    }
+    let mut seen = vec![[false; 2]; m.node_count()];
     let mut pending = Vec::new();
     for (_bid, binding) in m.bindings() {
         pending.push((binding.rhs, false));
         while let Some((id, kernel_allowed)) = pending.pop() {
             // A shared kernel can occur both inside and outside a builtin_* call.
             // Its two contexts must be checked independently.
-            if !seen.insert((id, kernel_allowed)) {
+            if std::mem::replace(&mut seen[id.index()][usize::from(kernel_allowed)], true) {
                 continue;
             }
             check_node(m, id, kernel_allowed, &tags, options, &mut bad);
@@ -56,27 +58,34 @@ pub fn is_flatpdl_with_options(
     if bad.is_empty() { Ok(()) } else { Err(bad) }
 }
 
-/// The exact node ids in a kernel-TAG SLOT, from
-/// `flatppl_infer::builtins::kernel_tag_node` — the same table spec-§04 name
-/// resolution uses, so the resolver and this scan cannot disagree about which
-/// argument is a tag.
-fn kernel_tag_slots(m: &Module) -> HashSet<NodeId> {
+/// Collect kernel tags using the same slots as name resolution. The lexical
+/// check also needs to run for a stray integration point without an integral.
+fn scan_calls(m: &Module) -> (HashSet<NodeId>, bool) {
     let mut out = HashSet::new();
-    let mut seen = HashSet::new();
+    let mut has_integrals = false;
+    let mut seen = vec![false; m.node_count()];
     let mut pending = Vec::new();
     for (_bid, b) in m.bindings() {
         pending.push(b.rhs);
         while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
+            if std::mem::replace(&mut seen[id.index()], true) {
                 continue;
             }
             if let Node::Call(c) = m.node(id) {
                 out.extend(flatppl_infer::builtins::kernel_tag_node(m, c));
+                has_integrals |= matches!(
+                    c.head.builtin(),
+                    Some(
+                        BuiltinId::LogIntegral
+                            | BuiltinId::MassIntegral
+                            | BuiltinId::IntegrationPoint
+                    )
+                );
             }
-            m.node(id).for_each_child(|child| pending.push(child));
+            m.for_each_child(id, |child| pending.push(child));
         }
     }
-    out
+    (out, has_integrals)
 }
 
 /// Required argument count of a `builtin_*` primitive, and whether that count is

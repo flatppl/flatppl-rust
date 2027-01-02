@@ -650,20 +650,20 @@ fn fold_roots(
                 }
                 weights.insert(id, w);
             }
-        } else if open.contains(&id) {
-            continue;
-        } else {
-            open.insert(id);
+        } else if read_constants && crate::driver::is_measure_layer(m, id) {
+            // A scalar proof cannot evaluate a measure query. Only the full
+            // folding pass needs its arguments, which may span the whole model.
+            scalars.insert(id, None);
+        } else if open.insert(id) {
             pending.push((id, true));
             match self_ref_target(m, id, &promoted) {
                 Some(rhs) => pending.push((rhs, false)),
-                None => pending.extend(
+                None => {
+                    let start = pending.len();
                     m.node(id)
-                        .children()
-                        .into_iter()
-                        .rev()
-                        .map(|id| (id, false)),
-                ),
+                        .for_each_child(|child| pending.push((child, false)));
+                    pending[start..].reverse();
+                }
             }
         }
     }
@@ -955,9 +955,6 @@ fn fold_scalar(
     scalars: &HashMap<NodeId, Option<Scalar>>,
     out: &mut HashMap<NodeId, NodeId>,
 ) -> Option<Scalar> {
-    let children: Vec<NodeId> = m.node(id).children();
-    let child_scalars: Vec<Option<Scalar>> = children.iter().map(|c| scalars[c].clone()).collect();
-
     let Node::Call(c) = m.node(id) else {
         if let Node::Lit(s) = m.node(id) {
             return Some(s.clone());
@@ -967,11 +964,11 @@ fn fold_scalar(
     let CallHead::Builtin(sym) = c.head else {
         return None;
     };
-    let op = m.resolve(sym).to_string();
+    let op = sym.name();
     let nargs = c.args.len();
-    if op == "checked" && nargs == 2 && child_scalars[1] == Some(Scalar::Bool(true)) {
+    if op == "checked" && nargs == 2 && scalars[&c.args[1]] == Some(Scalar::Bool(true)) {
         out.insert(id, c.args[0]);
-        return child_scalars[0].clone();
+        return scalars[&c.args[0]].clone();
     }
     // Binary arithmetic on two literal operands. IEEE-754-EXACT cases only, so
     // the folded literal is bit-identical to what the JS engine computes (the
@@ -987,11 +984,11 @@ fn fold_scalar(
     //   exponentiation is transcendental, not rounding-mandated, and libm/JS can
     //   disagree in the last bit — folding it would break the bit-identical gate.
     if nargs == 2 && c.named.is_empty() {
-        let (l, r) = (&child_scalars[0], &child_scalars[1]);
+        let (l, r) = (&scalars[&c.args[0]], &scalars[&c.args[1]]);
         // Int × Int add/sub/mul → exact Int; divide/pow on ints fall through to
         // the f64 path (divide is real division; pow uses `powi`).
         if let (Some(Scalar::Int(a)), Some(Scalar::Int(b))) = (l, r) {
-            let folded = match op.as_str() {
+            let folded = match op {
                 "add" => Some(a.checked_add(*b)),
                 "sub" => Some(a.checked_sub(*b)),
                 "mul" => Some(a.checked_mul(*b)),
@@ -1022,7 +1019,7 @@ fn fold_scalar(
             _ => None,
         };
         if let (Some(a), Some(b)) = (as_f(l), as_f(r)) {
-            let rf = canonical_real(match op.as_str() {
+            let rf = canonical_real(match op {
                 "add" => a + b,
                 "sub" => a - b,
                 "mul" => a * b,
@@ -1037,7 +1034,7 @@ fn fold_scalar(
                 && b != 0.
                 && a.is_finite()
                 && b.is_finite()
-                && matches!(op.as_str(), "mul" | "divide" | "pow")
+                && matches!(op, "mul" | "divide" | "pow")
             {
                 return None;
             }
@@ -1063,9 +1060,9 @@ fn fold_scalar(
     // erase that documented, human-legible structure for no numeric benefit.
     if nargs == 1
         && c.named.is_empty()
-        && let Some(Scalar::Real(a)) = &child_scalars[0]
+        && let Some(Scalar::Real(a)) = &scalars[&c.args[0]]
     {
-        let r = canonical_real(match op.as_str() {
+        let r = canonical_real(match op {
             "neg" => -a,
             "sqrt" => a.sqrt(),
             _ => return None,
@@ -1358,6 +1355,15 @@ mod tests {
             .binding(m.binding_by_name(m.symbol("w").unwrap()).unwrap())
             .rhs;
         (m, id)
+    }
+
+    #[test]
+    fn scalar_proofs_leave_measure_arguments_to_the_folding_pass() {
+        let (mut m, id) = expression("logdensityof(Normal(1.0 + 2.0, 1.0), 0.0)");
+        let nodes = m.node_count();
+        assert!(folded_scalar(&mut m, id).is_none());
+        assert_eq!(m.node_count(), nodes);
+        assert!(const_fold(&mut m));
     }
 
     #[test]
