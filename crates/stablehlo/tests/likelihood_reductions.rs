@@ -428,6 +428,21 @@ fn promoted_or_out_of_domain_log_arguments_keep_elementwise_logs() {
 }
 
 #[test]
+fn fixed_poisson_score_is_accurate_near_the_mode_in_f32() {
+    // Pooled observations use the score at the total count as a reference.
+    let expected = 60.0 * 60.0_f64.ln() - 60.0 - libm::lgamma(61.0);
+    for rate in ["60.0", "exp(log(60.0))"] {
+        let source = format!("outputs = logdensityof(Poisson({rate}), 60)");
+        let ir = emit(&source, Dtype::F32);
+        let score = returned_constant(&ir, Dtype::F32);
+        assert!(
+            (score - expected).abs() < 1e-6,
+            "{rate}: {score} != {expected}"
+        );
+    }
+}
+
+#[test]
 fn fixed_iid_scores_keep_the_full_normalizing_constants() {
     let log_two_pi = (2.0 * std::f64::consts::PI).ln();
     assert_fixed(

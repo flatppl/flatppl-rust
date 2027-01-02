@@ -3099,6 +3099,15 @@ fn continued_poisson_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Va
     poisson_score(e, p, v, false)
 }
 
+// Use the saddle-point form sooner when the calculation folds at compile time.
+// Near the mode, x log(rate) - rate - log(x!) loses precision in f32.
+// Relative scores must use the same cutoff on both sides of the subtraction.
+fn poisson_cutoff(e: &mut Emitter, x: &Value, rate: &Value, relative: bool) -> Value {
+    let fold =
+        !relative && matches!(e.dtype(), Dtype::F32) && e.is_literal(rate) && e.is_literal(x);
+    e.scalar(if fold { 16.0 } else { 64.0 })
+}
+
 fn poisson_score(
     e: &mut Emitter,
     p: &Params,
@@ -3142,7 +3151,7 @@ fn poisson_score(
             e.sub(&product, &safe_rate)
         } else {
             // Small counts retain the direct formula without saddle-point overhead.
-            let cutoff = e.scalar(64.0);
+            let cutoff = poisson_cutoff(e, v, &rate, relative);
             let large = e.compare("GE", v, &cutoff);
             // Guard unused branches before arithmetic: select alone cannot prevent
             // an overflowing lgamma or singular reciprocal from poisoning AD.
@@ -3234,7 +3243,7 @@ fn poisson_log_score(
             let product = e.mul(v, &finite_eta);
             e.sub(&product, &rate)
         } else {
-            let cutoff = e.scalar(64.0);
+            let cutoff = poisson_cutoff(e, v, eta, relative);
             let large = e.compare("GE", v, &cutoff);
             let small_x = e.select(&large, &safe, v);
             let x_eta = e.mul(&small_x, &finite_eta);
