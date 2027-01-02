@@ -650,6 +650,10 @@ fn fold_roots(
                 }
                 weights.insert(id, w);
             }
+        } else if read_constants && crate::driver::is_measure_layer(m, id) {
+            // A scalar proof cannot evaluate a measure query. Only the full
+            // folding pass needs its arguments, which may span the whole model.
+            scalars.insert(id, None);
         } else if open.contains(&id) {
             continue;
         } else {
@@ -1358,6 +1362,15 @@ mod tests {
             .binding(m.binding_by_name(m.symbol("w").unwrap()).unwrap())
             .rhs;
         (m, id)
+    }
+
+    #[test]
+    fn scalar_proofs_leave_measure_arguments_to_the_folding_pass() {
+        let (mut m, id) = expression("logdensityof(Normal(1.0 + 2.0, 1.0), 0.0)");
+        let nodes = m.node_count();
+        assert!(folded_scalar(&mut m, id).is_none());
+        assert_eq!(m.node_count(), nodes);
+        assert!(const_fold(&mut m));
     }
 
     #[test]
