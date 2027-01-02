@@ -389,6 +389,10 @@ impl Emitter<'_> {
         )
     }
 
+    pub(crate) fn is_literal(&self, value: &Value) -> bool {
+        self.constants.contains_key(&value.ssa)
+    }
+
     /// The value of a fixed, unbatched real scalar at the emitted precision.
     pub(crate) fn constant_real(&self, value: &Value) -> Option<f64> {
         if value.ty != MlirTy::Scalar || self.batch_rank(value) != 0 {
