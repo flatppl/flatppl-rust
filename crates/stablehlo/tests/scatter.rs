@@ -65,6 +65,21 @@ fn every_selector_kind_lowers_to_one_scatter_add() {
     }
 }
 
+#[test]
+fn a_scatter_keeps_its_local_add_when_neighbouring_expressions_pack() {
+    let source = "x = elementof(cartpow(reals, 4))
+        y = scatter([sin(x[1]), sin(x[2]), sin(x[3]), sin(x[4])], 4, [2, 4, 2, 1])
+        inputs = x
+        outputs = [exp(y[3]), exp(y[1]), exp(y[4]), exp(y[2])]";
+    for target in [Target::Cpu, Target::Gpu] {
+        let ir = emit_for(source, target).unwrap();
+        assert_eq!(ir.matches("stablehlo.sine ").count(), 1, "{ir}");
+        assert_eq!(ir.matches("stablehlo.exponential ").count(), 1, "{ir}");
+        assert_eq!(ir.matches("\"stablehlo.scatter\"").count(), 1, "{ir}");
+        assert!(ir.contains("stablehlo.add "), "{ir}");
+    }
+}
+
 /// One value at a fixed point is a select under a fixed mask.
 #[test]
 fn a_fixed_point_is_a_select_under_a_fixed_mask() {
@@ -95,6 +110,145 @@ fn a_fixed_point_is_a_select_under_a_fixed_mask() {
         assert!(ir.contains("stablehlo.select"), "`{call}`:\n{ir}");
         assert!(ir.contains(&format!("-> {result}")), "`{call}`:\n{ir}");
     }
+}
+
+#[test]
+fn repeated_point_updates_share_one_literal_mask() {
+    let source = "x = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\n\
+                  outputs = scatter(x, 5, 3) .+ scatter(y, 5, 3)\n";
+    for target in [Target::Cpu, Target::Gpu] {
+        let ir = emit_for(source, target).unwrap();
+        assert_eq!(
+            ir.matches("dense<[false, false, true, false, false]>")
+                .count(),
+            1,
+            "{ir}"
+        );
+        assert!(!ir.contains("stablehlo.iota"), "{ir}");
+    }
+}
+
+#[test]
+fn coincident_points_sum_the_scalars_before_applying_the_mask() {
+    for (op, k, add) in [("scatter", 5, "+"), ("scatter0", 0, ".+")] {
+        let source = format!(
+            "x = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\n\
+             outputs = {op}(x, 5, {k}) {add} {op}(y, 5, {k})\n"
+        );
+        for target in [Target::Cpu, Target::Gpu] {
+            let ir = emit_for(&source, target).unwrap();
+            assert_eq!(ir.matches("stablehlo.select").count(), 1, "{ir}");
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains("stablehlo.add") && line.ends_with("tensor<f64>")),
+                "{ir}"
+            );
+        }
+    }
+}
+
+fn point_updates(last: &str) -> String {
+    let terms = (1..128)
+        .map(|i| format!("scatter(x[{i}], 128, {i})"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    format!(
+        "x = elementof(cartpow(reals, 128))\ni = elementof(integers)\n\
+             inputs = (x, i)\noutputs = {terms} + scatter0(x[128], 128, {last})\n"
+    )
+}
+
+#[test]
+fn sum_of_fixed_updates_keeps_repeated_additions_scalar_on_cpu() {
+    let source = point_updates("1");
+    let ir = emit(&source).unwrap();
+    assert!(!ir.contains("stablehlo.iota"), "{ir}");
+    // One scalar addition at cell 2 and one vector select to preserve signed zero.
+    assert_eq!(ir.matches("stablehlo.add").count(), 1, "{ir}");
+    assert_eq!(ir.matches("stablehlo.select").count(), 1, "{ir}");
+    assert!(ir.contains("stablehlo.concatenate"), "{ir}");
+}
+
+#[test]
+fn clustered_updates_need_only_one_output_mask() {
+    let updates = |stride: usize| {
+        let terms = (1..=96)
+            .map(|i| format!("scatter(x[{i}], 128, {})", stride * ((i - 1) / 8) + 1))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        format!("x = elementof(cartpow(reals, 128))\ninputs = x\noutputs = {terms}\n")
+    };
+    for target in [Target::Cpu, Target::Gpu] {
+        let ir = emit_for(&updates(1), target).unwrap();
+        assert_eq!(ir.matches("stablehlo.select").count(), 1);
+    }
+    // On a single GPU lane, gaps between the groups favour separate masks.
+    let sparse = emit_for(&updates(10), Target::Gpu).unwrap();
+    assert!(sparse.matches("stablehlo.select").count() > 1);
+}
+
+#[test]
+fn short_dense_updates_gather_direct_reads() {
+    let terms = (1..=64)
+        .map(|i| format!("scatter(x[{i}], 64, {})", (7 * i) % 64 + 1))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!("x = elementof(cartpow(reals, 64))\ninputs = x\noutputs = {terms}\n");
+    let ir = emit(&source).unwrap();
+    assert!(ir.contains("\"stablehlo.gather\""));
+    assert_eq!(ir.matches("stablehlo.select").count(), 1);
+}
+
+#[test]
+fn dense_gpu_updates_gather_from_several_vectors() {
+    let terms = (1..=64)
+        .flat_map(|i| {
+            [
+                format!("scatter(a[{i}], 128, {})", 2 * i - 1),
+                format!("scatter(b[{i}], 128, {})", 2 * i),
+            ]
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!(
+        "x = elementof(cartpow(reals, 64))\na = sin.(x)\nb = exp.(x)\n\
+        inputs = x\noutputs = {terms}\n"
+    );
+    let ir = emit_for(&source, Target::Gpu).unwrap();
+    assert_eq!(ir.matches("\"stablehlo.gather\"").count(), 1);
+    assert!(ir.contains("dense<[0, 64, 1, 65, 2, 66,"));
+    assert_eq!(ir.matches("stablehlo.select").count(), 1);
+}
+
+#[test]
+fn dense_updates_gather_a_shared_term_in_destination_order() {
+    let terms = (1..=128)
+        .map(|i| {
+            format!(
+                "scatter(x[{i}] + v[{}], 128, {})",
+                (5 * i) % 128 + 1,
+                (7 * i) % 128 + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!(
+        "x = elementof(cartpow(reals, 128))\nv = sin.(x)\n\
+        inputs = x\noutputs = fill(0.0,128) + {terms}\n"
+    );
+    for target in [Target::Cpu, Target::Gpu] {
+        let ir = emit_for(&source, target).unwrap();
+        assert_eq!(ir.matches("stablehlo.add").count(), 1);
+        assert!(ir.contains("\"stablehlo.gather\""));
+        assert_eq!(ir.matches("stablehlo.select").count(), 1);
+    }
+}
+
+#[test]
+fn sum_with_a_runtime_position_keeps_its_mask() {
+    let ir = emit(&point_updates("i")).unwrap();
+    assert!(ir.contains("stablehlo.iota"), "{ir}");
+    assert!(ir.contains("stablehlo.compare"), "{ir}");
 }
 
 /// One value at a runtime point is a select under a coordinate mask.

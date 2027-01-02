@@ -259,17 +259,53 @@ outputs = sum(total.(states))";
 }
 
 #[test]
+fn terminal_carry_keeps_nested_vector_axes() {
+    let source = "xs = elementof(cartpow(reals,11))\n\
+                  seed = fill(fill(1.0,3),2)\n\
+                  states = scan((s,x) -> s, seed, xs)\n\
+                  inputs = xs\noutputs = sum(sum.(states[11]))";
+    let ir = emit_scan(source, Target::Gpu, Dtype::F64, false);
+    assert!(ir.contains("stablehlo.while"));
+    assert!(!ir.contains("stablehlo.dynamic_update_slice"));
+}
+
+#[test]
+fn tensor_products_batch_only_factors_independent_of_the_carry() {
+    for (step, needs_loop) in [
+        ("fill(x,3) .* s", false),
+        ("s .* (s .+ x)", true),
+        ("s .* fill(get([1.0,2.0],integer(floor(x))),3)", true),
+    ] {
+        let source = format!(
+            "seed = elementof(cartpow(reals,3))\n\
+             xs = elementof(cartpow(reals,11))\n\
+             states = scan((s,x) -> {step}, seed, xs)\n\
+             inputs = (seed,xs)\noutputs = sum(states[3])"
+        );
+        let ir = emit_scan(&source, Target::Gpu, Dtype::F64, false);
+        assert_eq!(ir.contains("stablehlo.while"), needs_loop, "{step}");
+        assert!(emit(&source, Target::Cpu).contains("stablehlo.while"));
+        assert!(emit(&source, Target::Gpu).contains("stablehlo.while"));
+    }
+}
+
+#[test]
 fn compact_gpu_vector_scans_group_steps_for_history_and_terminal_state() {
     let prefix = "seed = elementof(cartpow(reals,11))\n\
                   xs = elementof(cartpow(reals,181))\n\
                   states = scan((s,x) -> tanh.(s .+ x), seed, xs)\n\
                   inputs = (seed,xs)\n";
-    for result in ["sum(states[181])", "sum(states[23]) + sum(states[181])"] {
+    for (result, history) in [
+        ("sum(states[181])", false),
+        ("sum(states[23]) + sum(states[181])", true),
+    ] {
         let source = format!("{prefix}outputs = {result}");
         for (target, steps) in [(Target::Cpu, 1), (Target::Gpu, 8 + 5)] {
             let ir = emit(&source, target);
             assert_eq!(ir.matches("stablehlo.tanh").count(), steps, "{ir}");
         }
+        let ir = emit_scan(&source, Target::Gpu, Dtype::F64, false);
+        assert_eq!(ir.contains("stablehlo.dynamic_update_slice"), history);
     }
 }
 
@@ -310,6 +346,29 @@ outputs = sum(states[128])";
                 .any(|line| line.contains(" = stablehlo.add ") && line.contains("tensor<2xf"));
             assert_eq!(adds_vectors, !split, "{ir}");
         }
+    }
+}
+
+#[test]
+fn gpu_steps_keep_fixed_point_updates_in_components() {
+    let source = "init = elementof(cartpow(reals,3))
+rows = elementof(cartpow(cartpow(reals,3),64))
+step(s,i,p) = (s .+ p[i]) .+ (scatter(s[1],3,2) .+ scatter0(s[2],3,0))
+states = scan(step,init,indicesof(rows),rows)
+inputs = (init,rows)
+outputs = sum(states[64])";
+    for (target, enzyme, masks) in [
+        (Target::Gpu, false, false),
+        (Target::Gpu, true, true),
+        (Target::Cpu, false, true),
+    ] {
+        let ir = emit_scan(source, target, Dtype::F64, enzyme);
+        assert!(ir.contains("stablehlo.while"));
+        assert_eq!(ir.contains("stablehlo.select"), masks, "{ir}");
+        let vector_add = ir
+            .lines()
+            .any(|line| line.contains(" = stablehlo.add ") && line.contains("tensor<3xf64>"));
+        assert_eq!(vector_add, masks);
     }
 }
 

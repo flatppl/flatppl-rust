@@ -32,6 +32,61 @@ impl Sum {
     }
 }
 
+/// Multiply scaled significands in blocks so even a run of maximal
+/// factors stays below 2^514. Keep the product residual for inputs close
+/// to one, where even rounding one multiplication can erase the result.
+fn sum_logs<T>(values: &[T], plus_one: bool, read: impl Fn(&T) -> Option<f64>) -> Option<f64> {
+    if values.len() < 2 {
+        return None;
+    }
+    let mut product: f64 = 1.0;
+    let mut residual: f64 = 0.0;
+    let mut exponent = 0i64;
+    let mut correction = Sum::default();
+    for block in values.chunks(512) {
+        for value in block {
+            let raw = read(value)?;
+            let x = if plus_one { 1.0 + raw } else { raw };
+            if x < f64::MIN_POSITIVE || !x.is_finite() {
+                return None;
+            }
+            if plus_one {
+                // Add back the low part of 1+x, especially when 1+x == 1.
+                let lost = if raw.abs() < 1.0 {
+                    raw - (x - 1.)
+                } else {
+                    1. - (x - raw)
+                };
+                if lost != 0.0 {
+                    correction.add((lost / x).ln_1p());
+                }
+            }
+            let bits = x.to_bits();
+            exponent += (bits >> 52) as i64 - 1023;
+            let factor = f64::from_bits((bits & ((1 << 52) - 1)) | 1.0f64.to_bits());
+            let next = product * factor;
+            residual = residual.mul_add(factor, product.mul_add(factor, -next));
+            product = next;
+        }
+        let shift = (product.to_bits() >> 52) - 1023;
+        let scale = f64::from_bits((1023 - shift) << 52);
+        exponent += shift as i64;
+        product *= scale;
+        residual *= scale;
+    }
+    // Centre around one before taking the log to avoid cancellation
+    // between nearly equal log(2) terms.
+    if product > 1.5 {
+        product *= 0.5;
+        residual *= 0.5;
+        exponent += 1;
+    }
+    correction.add(
+        (exponent as f64).mul_add(std::f64::consts::LN_2, ((product - 1.0) + residual).ln_1p()),
+    );
+    Some(correction.total())
+}
+
 /// The constructor, the parameters by name and the observations of a per-cell density.
 pub(crate) type PerCellDensity = (String, Vec<(String, NodeId)>, NodeId);
 
@@ -258,11 +313,127 @@ impl Emitter<'_> {
         (rounded.is_finite() && (x == 0.0 || rounded != 0.0)).then(|| self.scalar(rounded))
     }
 
+    // On CPU a product over a short leading axis replaces most of the
+    // elementwise transcendental work. Only use one-sided, bounded factors
+    // so that no prefix underflows, overflows or nearly cancels in log space.
+    fn block_log_sum(&mut self, id: NodeId, x: &Value, plus_one: bool) -> Option<Value> {
+        use flatppl_core::ValueSet;
+        if self.target != crate::Target::Cpu
+            || self.restrict_enzyme_compatible
+            || self.batch_rank(x) != 0
+            || x.elem != ElemKind::Real
+        {
+            return None;
+        }
+        let &[Some(n)] = shape(&x.ty) else {
+            return None;
+        };
+        let (min_len, limit) = match self.dtype {
+            Dtype::F32 => (32768, 120.0),
+            Dtype::F64 => (4096, 1000.0),
+        };
+        if n < min_len {
+            return None;
+        }
+        // An input may replace a default value, including an array literal.
+        let Node::Call(call) = self.m.node(self.resolve_ref_one(id)) else {
+            return None;
+        };
+        if !matches!(
+            call.head,
+            CallHead::Builtin(BuiltinId::Elementof | BuiltinId::External | BuiltinId::LoadData)
+        ) {
+            return None;
+        }
+        let ValueSet::CartPow(cell, _) = self.valueset_of(id)? else {
+            return None;
+        };
+        let ValueSet::Interval(lo, hi) = cell.as_ref() else {
+            return None;
+        };
+        let shift = if plus_one { 1.0 } else { 0.0 };
+        let (lo, hi) = (lo + shift, hi + shift);
+        if !(lo > 0. && hi.is_finite() && (hi <= 0.9 || lo >= 1.1)) {
+            return None;
+        }
+        let magnitude = lo.log2().abs().max(hi.log2().abs());
+        let rows = [64, 32, 16]
+            .into_iter()
+            .find(|&r| magnitude * r as f64 <= limit)?;
+        let cols = n / rows;
+        let end = cols * rows;
+        let values = if end == n {
+            x.clone()
+        } else {
+            self.slice(x, &[0], &[end], &[1])
+        };
+        let factors = if plus_one {
+            let one = self.scalar(1.);
+            self.add(&values, &one)
+        } else {
+            values
+        };
+        let blocks = self.reshape(&factors, MlirTy::Ranked(vec![Some(rows), Some(cols)]));
+        let product = self.reduce_axis("stablehlo.multiply", "1.000000e+00", &blocks, 0);
+        let logs = self.log(&product);
+        let sum = self.reduce_sum(&logs);
+        if end == n {
+            return Some(sum);
+        }
+        let tail = self.slice(x, &[end], &[n], &[1]);
+        let rest = if plus_one {
+            self.log1p(&tail)
+        } else {
+            self.log(&tail)
+        };
+        let extra = self.reduce_sum(&rest);
+        Some(self.add(&sum, &extra))
+    }
+
     pub(crate) fn reduce_fixed_likelihood(
         &mut self,
         sum: NodeId,
         arg: NodeId,
     ) -> Result<Option<Value>, EmitError> {
+        // A previous output may have emitted the individual logs. Their
+        // cache entry does not change the definition of the reduction.
+        if let Some(Node::Call(call)) = self.definition(arg)
+            && call.head == CallHead::Builtin(BuiltinId::Broadcast)
+            && call.named.is_empty()
+            && let [head, input] = call.args.as_ref()
+            && let Some(ConstRef::Builtin(log @ (BuiltinId::Log | BuiltinId::Log1p))) =
+                self.m.const_ref(*head)
+        {
+            let plus_one = log == BuiltinId::Log1p;
+            // Avoid formatting a whole literal tensor that only feeds this sum.
+            if let Some(Node::Call(xs)) = self.definition(*input)
+                && xs.head == CallHead::Builtin(BuiltinId::Vector)
+                && xs.named.is_empty()
+                && let Some(total) = sum_logs(&xs.args, plus_one, |&id| {
+                    let Node::Lit(Scalar::Real(x)) = self.definition(id)? else {
+                        return None;
+                    };
+                    Some(match self.dtype {
+                        Dtype::F32 => (*x as f32) as f64,
+                        Dtype::F64 => *x,
+                    })
+                })
+            {
+                return Ok(self.summary_scalar(total));
+            }
+            let id = *input;
+            let input = self.lower_node(id)?;
+            if self.batch_rank(&input) == 0
+                && let Some(data) = self.constants.get(&input.ssa)
+                && let Some(total) = sum_logs(data, plus_one, |v| match v {
+                    Scalar::Real(x) => Some(*x),
+                    _ => None,
+                })
+            {
+                return Ok(self.summary_scalar(total));
+            }
+            return Ok(self.block_log_sum(id, &input, plus_one));
+        }
         let Some(call) = self.density_call(arg, "broadcast") else {
             return Ok(None);
         };

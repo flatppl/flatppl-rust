@@ -1754,6 +1754,17 @@ pub(crate) fn lower_bare_arith<'m>(
     {
         return result;
     }
+    if head == "add"
+        && let Some(result) = crate::arrays::point_sum(e, id)
+    {
+        return result;
+    }
+    if head == "sub"
+        && e.sufficient_statistics
+        && let Some(score) = crate::registry::relative_score(e, a, b)?
+    {
+        return Ok(score);
+    }
     let (sa, sb) = (arith_shape(e, a), arith_shape(e, b));
     let shape = |n: NodeId| match e.type_of(n) {
         Some(t) => format!("{t:?}"),
@@ -2916,6 +2927,9 @@ fn lower_logsumexp(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value
         }
     }
     let v = e.lower_node(v)?;
+    if let Some((_, total)) = e.unshifted_weights(&v) {
+        return Ok(e.log(&total));
+    }
     // The source pullback uses exp(v - maximum(v)) / sum(exp(...)).
     // Use that exact shift to share the maximum, numerator and denominator.
     // Enzyme never differentiates a source derivative.
@@ -3555,8 +3569,8 @@ fn lower_membership(
     // membership holds when EVERY cell is in `S`, so the per-cell predicate is
     // all-reduced to the scalar `i1` the enclosing `ifelse` needs.
     if let Some((elem_id, n_id)) = cartpow_parts(e, set_id) {
-        let dims = match &v.ty {
-            MlirTy::Ranked(dims) if dims.len() == 1 => dims.clone(),
+        let dims = match e.cell_ty(v) {
+            MlirTy::Ranked(dims) if dims.len() == 1 => dims,
             other => {
                 return Err(EmitError::at(
                     id,
@@ -3633,12 +3647,7 @@ fn vector_set_membership(
     set: VectorSet,
     n_id: NodeId,
 ) -> Result<Value, EmitError> {
-    let point_ty = if matches!(set, VectorSet::StdSimplex) {
-        e.cell_ty(v)
-    } else {
-        v.ty.clone()
-    };
-    let len = match &point_ty {
+    let len = match e.cell_ty(v) {
         MlirTy::Ranked(dims) if dims.len() == 1 => dims[0],
         other => {
             return Err(EmitError::at(
@@ -3673,8 +3682,24 @@ fn vector_set_membership(
         VectorSet::Ordered if len < 2 => real,
         VectorSet::Ordered => {
             // `NaN` makes a difference `NaN`, and `NaN > 0` is false.
-            let upper = e.slice(v, &[1], &[len], &[1]);
-            let lower = e.slice(v, &[0], &[len - 1], &[1]);
+            let MlirTy::Ranked(dims) = &v.ty else {
+                unreachable!("the point is a vector")
+            };
+            let mut limits = dims
+                .iter()
+                .copied()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    EmitError::at(id, "ordered membership needs static batch dimensions")
+                })?;
+            let mut starts = vec![0; dims.len()];
+            let strides = vec![1; dims.len()];
+            let axis = e.batch_rank(v);
+            starts[axis] = 1;
+            let upper = e.slice(v, &starts, &limits, &strides);
+            starts[axis] = 0;
+            limits[axis] = len - 1;
+            let lower = e.slice(v, &starts, &limits, &strides);
             let gap = e.sub(&upper, &lower);
             let zero = e.constant_like(0.0, &gap);
             e.compare("GT", &gap, &zero)

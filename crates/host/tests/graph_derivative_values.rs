@@ -264,6 +264,14 @@ fn continued_poisson_differentiates_nonnegative_real_counts() {
 }
 
 #[test]
+fn poisson_exposure_preserves_a_small_count_residual() {
+    let score = "x = 1.0\nscore = logdensityof(Poisson(1000000000.0 * x), 1000000001)\n";
+    for expr in ["gradient(score, x).x", "jvp(score, tangent((x = 1.0)), x)"] {
+        close(&folded(&format!("{score}outputs = {expr}")), &[1.0], expr);
+    }
+}
+
+#[test]
 fn off_support_poisson_counts_have_zero_derivatives() {
     for y in ["-1", "0.5"] {
         let score = format!("x = 1000.0\nscore = logdensityof(Poisson(exp(x)), {y})\n");

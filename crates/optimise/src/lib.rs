@@ -16,6 +16,7 @@ mod outputs;
 mod policy;
 mod project;
 mod selectors;
+mod stages;
 mod types;
 
 pub use categorical_counts::{SimplexRowCheck, plan_simplex_rows, plan_simplex_rows_with_rules};
@@ -139,7 +140,7 @@ pub fn optimise_fixed_counts(module: &Module) -> Option<Module> {
     if !lowered::has_counts(module) {
         return None;
     }
-    let rules = RulePolicy::new(&[], &["links"]).expect("known lowered ruleset");
+    let rules = RulePolicy::new(&[], &["links", "stable-logs"]).expect("known lowered ruleset");
     lowered_query(module, None, &rules, true)
 }
 
@@ -159,7 +160,8 @@ pub fn optimise_count_tails(module: &Module, rules: &RulePolicy) -> Option<Modul
         .filter(|rule| rule.ruleset == "fixed-counts" && rule.name != TAILS)
         .map(|rule| rule.name)
         .collect();
-    let rules = RulePolicy::new(&other_counts, &["links"]).expect("known lowered count rules");
+    let rules = RulePolicy::new(&other_counts, &["links", "stable-logs"])
+        .expect("known lowered count rules");
     lowered_query(module, None, &rules, true)
 }
 

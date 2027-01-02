@@ -102,6 +102,29 @@ fn logsumexp_guards_allow_independent_rows_to_pack() {
 }
 
 #[test]
+fn bounded_logsumexp_shares_unshifted_weights_with_the_source_pullback() {
+    for outputs in ["(logsumexp(v), p)", "(p, logsumexp(v))"] {
+        let source = format!(
+            "x = elementof(cartpow(reals, 128))\nv = sin.(x)\n\
+                  w = exp.(v .- maximum(v))\np = w ./ sum(w)\ninputs = x\noutputs = {outputs}"
+        );
+        let ir = emit_with(
+            &source,
+            EmitOptions {
+                source_derivative: true,
+                restrict_enzyme_compatible: false,
+                dtype: flatppl_stablehlo::Dtype::F64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ir.matches("stablehlo.exponential ").count(), 1, "{ir}");
+        assert!(!ir.contains("stablehlo.maximum"), "{ir}");
+        assert!(ir.contains("stablehlo.optimization_barrier"), "{ir}");
+    }
+}
+
+#[test]
 fn logsumexp_shares_its_weights_with_the_source_pullback() {
     let source = "x = elementof(cartpow(reals, 16))\n\
                   w = exp.(x .- maximum(x))\n\

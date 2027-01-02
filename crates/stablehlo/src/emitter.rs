@@ -194,6 +194,59 @@ impl BoundTuple {
     }
 }
 
+/// A fresh frame only shadows the values it writes. The rest of the
+/// enclosing graph stays available without copying its entire SSA cache.
+#[derive(Clone, Default)]
+struct NodeMemo {
+    values: HashMap<NodeId, Value>,
+    frames: Vec<HashMap<NodeId, Option<Value>>>,
+}
+
+impl NodeMemo {
+    fn get(&self, id: &NodeId) -> Option<&Value> {
+        self.values.get(id)
+    }
+
+    fn contains_key(&self, id: &NodeId) -> bool {
+        self.values.contains_key(id)
+    }
+
+    fn enter(&mut self) {
+        self.frames.push(HashMap::new());
+    }
+
+    fn insert(&mut self, id: NodeId, value: Value) -> Option<Value> {
+        let old = self.values.insert(id, value);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.entry(id).or_insert_with(|| old.clone());
+        }
+        old
+    }
+
+    fn remove(&mut self, id: &NodeId) {
+        if let Some(old) = self.values.remove(id)
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.entry(*id).or_insert(Some(old));
+        }
+    }
+
+    fn leave(&mut self, keep: impl Fn(NodeId) -> bool) {
+        for (id, old) in self.frames.pop().expect("active memo frame") {
+            if let Some(previous) = old {
+                self.values.insert(id, previous);
+            } else if keep(id) {
+                // A retained value is still local to the enclosing frame.
+                if let Some(parent) = self.frames.last_mut() {
+                    parent.entry(id).or_insert(None);
+                }
+            } else {
+                self.values.remove(&id);
+            }
+        }
+    }
+}
+
 /// Emits textual StableHLO into an internal buffer while assigning fresh SSA
 /// names and tracking which FlatPDL [`NodeId`]s have already been lowered.
 #[derive(Clone)]
@@ -215,7 +268,7 @@ pub struct Emitter<'m> {
     target: crate::Target,
     rules: crate::RulePolicy,
     /// The program is replayed over host batch axes after lowering.
-    host_batch: bool,
+    pub(crate) host_batch: bool,
     runtime_batch_rank: usize,
     runtime_status: Option<Value>,
     runtime_unmapped_check: bool,
@@ -233,7 +286,7 @@ pub struct Emitter<'m> {
     /// point for a caller-bound leaf (a function/kernel argument's `NodeId`
     /// pre-bound to its `%argN` `Value` via [`Emitter::bind`]) before the body
     /// graph that references it is walked.
-    memo: HashMap<NodeId, Value>,
+    memo: NodeMemo,
     /// A caller-supplied value can replace the source expression. Memoized
     /// computations retain their definition, even if a sibling used them first.
     bound: HashSet<NodeId>,
@@ -291,6 +344,8 @@ pub struct Emitter<'m> {
     scan_terminals: HashMap<NodeId, sequences::Components>,
     /// The scalar item and its inclusive bounds during a scan callback.
     scan_index: Option<(String, i64, i64)>,
+    /// A step with sparse updates can consume short rows by component.
+    step_point_updates: bool,
     /// The fan-out batch shape, set by [`crate::registry::lower_sample`] around
     /// a batched `builtin_sample(rng, ctor, input, n)` (spec §07 size dims).
     /// When `Some`, [`Emitter::rng`] OVERRIDES the per-element `out_ty` the
@@ -332,7 +387,7 @@ impl<'m> Emitter<'m> {
             pooling_yields: false,
             integrating: false,
             next: 0,
-            memo: HashMap::new(),
+            memo: NodeMemo::default(),
             bound: HashSet::new(),
             scoped_types: HashMap::new(),
             scoped_inputs: HashMap::new(),
@@ -358,6 +413,7 @@ impl<'m> Emitter<'m> {
             scan_demand: None,
             scan_terminals: HashMap::new(),
             scan_index: None,
+            step_point_updates: false,
             batch_shape: None,
             columns: HashMap::new(),
             tuple_inputs: HashMap::new(),
@@ -635,9 +691,25 @@ impl<'m> Emitter<'m> {
         b: &Value,
         combine: impl Fn((i64, i64), (i64, i64)) -> Option<(i64, i64)>,
     ) {
+        // Even an unknown integer acquires one bound from min or max.
+        // A later sum or difference may wrap at the target width.
+        let full = match self.dtype {
+            Dtype::F32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Dtype::F64 => (i64::MIN, i64::MAX),
+        };
+        // On CPU the guard on a batched gather shares the index tensor
+        // across readers. Removing it can duplicate the whole index map.
+        let infer_partial = self.target != crate::Target::Cpu || out.ty == MlirTy::Scalar;
+        let bounds = |v| {
+            self.known_range(v)
+                .or_else(|| infer_partial.then_some(full))
+        };
         if out.elem == ElemKind::Int
-            && let (Some(ra), Some(rb)) = (self.known_range(a), self.known_range(b))
-            && let Some(range) = combine(ra, rb)
+            && let (Some(a), Some(b)) = (bounds(a), bounds(b))
+            && let Some(range) = combine(a, b)
+            && range != full
+            && self.int_fits(range.0)
+            && self.int_fits(range.1)
         {
             self.set_range(out, range);
         }
@@ -814,8 +886,8 @@ impl<'m> Emitter<'m> {
             )
             && self.batch_rank(a) == 0
             && self.batch_rank(b) == 0
-            && ((self.known_rows.contains_key(&a.ssa) && self.simple_step_operand(b))
-                || (self.known_rows.contains_key(&b.ssa) && self.simple_step_operand(a)))
+            && ((self.component_step_operand(a) && self.simple_step_operand(b))
+                || (self.component_step_operand(b) && self.simple_step_operand(a)))
         {
             let rows = (0..width)
                 .map(|i| {
@@ -980,6 +1052,9 @@ impl<'m> Emitter<'m> {
     }
 
     pub fn div(&mut self, a: &Value, b: &Value) -> Value {
+        if let Some(value) = self.unshifted_softmax(a, b) {
+            return value;
+        }
         self.binary_real("stablehlo.divide", a, b)
     }
     pub fn pow(&mut self, a: &Value, b: &Value) -> Value {
@@ -2387,6 +2462,8 @@ impl<'m> Emitter<'m> {
         value
     }
 
+    const STEP_WIDTHS: std::ops::RangeInclusive<u64> = 2..=4;
+
     fn step_width(&self, v: &Value) -> Option<u64> {
         if self.region_depth == 0
             || self.target != crate::Target::Gpu
@@ -2395,17 +2472,33 @@ impl<'m> Emitter<'m> {
             return None;
         }
         match shape(&v.ty) {
-            [Some(n @ 2..=4)] if v.elem == ElemKind::Real => Some(*n),
+            [Some(n)] if v.elem == ElemKind::Real && Self::STEP_WIDTHS.contains(n) => Some(*n),
             _ => None,
         }
     }
 
-    fn simple_step_operand(&self, v: &Value) -> bool {
+    pub(crate) fn step_update_width(&self, v: &Value) -> Option<u64> {
+        self.step_width(v).filter(|_| self.step_point_updates)
+    }
+
+    fn component_step_operand(&self, v: &Value) -> bool {
         self.known_rows.contains_key(&v.ssa)
-            || matches!(
-                self.pointwise.get(&v.ssa).map(|p| &p.op),
-                None | Some(Pointwise::Broadcast(..))
-            )
+            || (self.step_point_updates
+                && matches!(
+                    self.pointwise.get(&v.ssa).map(|p| &p.op),
+                    Some(Pointwise::DynamicGather(..))
+                ))
+    }
+
+    fn simple_step_operand(&self, v: &Value) -> bool {
+        if self.component_step_operand(v) {
+            return true;
+        }
+        match self.pointwise.get(&v.ssa).map(|p| &p.op) {
+            None | Some(Pointwise::Broadcast(..)) => true,
+            Some(Pointwise::Select(c, _, _)) => self.step_point_updates && c.ty == MlirTy::Scalar,
+            _ => false,
+        }
     }
 
     fn step_component(&mut self, v: &Value, i: u64) -> Value {
@@ -2497,7 +2590,7 @@ impl<'m> Emitter<'m> {
             return value;
         }
         if let Some((source, indices)) = self.static_selections(elems, false)
-            && let Some(value) = self.gather_input_selection(&source, &indices, axes.clone())
+            && let Some(value) = self.assemble_selection(&source, &indices, axes.clone())
         {
             return value;
         }
@@ -2667,7 +2760,7 @@ impl<'m> Emitter<'m> {
             elem: a.elem,
         };
         self.copy_range(a, &out);
-        // Reverse has no view recipe, so remember its fixed values here.
+        self.remember_pointwise(&out.ssa, &out, Pointwise::Reverse(a.clone(), dims.to_vec()));
         if let Some(values) = self.fixed_reversed(a, dims) {
             self.remember_constant(&out.ssa, values);
         }
@@ -2682,7 +2775,7 @@ impl<'m> Emitter<'m> {
 
     /// `%N = stablehlo.pad %a, %zero, low = [...], high = [...], interior = [...]`
     /// — `a` placed `low[k]` cells from the start of axis `k` in a zero tensor
-    /// `low[k] + n_k + high[k]` long. `a` must be static and unbatched.
+    /// `low[k] + n_k + high[k]` long. The padding covers physical axes.
     pub fn pad_zeros(&mut self, a: &Value, low: &[u64], high: &[u64]) -> Value {
         if let Some(value) = self.map_complex_shape(a, |e, v| e.pad_zeros(v, low, high)) {
             return value;
@@ -2717,11 +2810,17 @@ impl<'m> Emitter<'m> {
             MlirTy::Scalar.render(self.dtype, a.elem),
             out.render(self.dtype, a.elem),
         ));
-        Value {
+        let value = Value {
             ssa,
             ty: out,
             elem: a.elem,
-        }
+        };
+        self.remember_pointwise(
+            &value.ssa,
+            &value,
+            Pointwise::PadZeros(a.clone(), low.to_vec(), high.to_vec()),
+        );
+        value
     }
 
     // ---- CHLO special functions ------------------------------------------
@@ -2834,7 +2933,7 @@ impl<'m> Emitter<'m> {
             current = v;
         }
         let Pointwise::Select(c, x, y) = &self.pointwise.get(&current.ssa)?.op else {
-            return None;
+            return self.masked_sum(a);
         };
         let predicate = self.scalar_source(c);
         if predicate.ty != MlirTy::Scalar || self.scalar_source(y).ty != MlirTy::Scalar {
@@ -2969,36 +3068,17 @@ impl<'m> Emitter<'m> {
         {
             return parts;
         }
-        let zero = self.scatter_zero(updates.elem);
         let mut output_shape = shape(&updates.ty).to_vec();
         output_shape[0] = Some(rows);
-        let update_window_dims = if output_shape.len() > 1 {
-            let dims: Vec<_> = (1..output_shape.len()).map(|dim| dim.to_string()).collect();
-            format!("update_window_dims = [{}], ", dims.join(", "))
-        } else {
-            String::new()
-        };
-        let ty = MlirTy::Ranked(output_shape);
-        let initial = self.broadcast_in_dim(&zero, &[], ty.clone());
-        let mut dims = shape(&indices.ty).to_vec();
-        dims.push(Some(1));
-        let indices = self.reshape(indices, MlirTy::Ranked(dims));
-        let scalar_ty = MlirTy::Scalar.render(self.dtype, updates.elem);
-        let result_ty = ty.render(self.dtype, updates.elem);
-        let left = self.fresh();
-        let right = self.fresh();
-        let sum = self.fresh();
-        let ssa = self.pure(format!(
-            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{update_window_dims}inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
-            initial.ssa, indices.ssa, updates.ssa,
-            indices.ty.render(self.dtype, ElemKind::Int),
-            updates.ty.render(self.dtype, updates.elem),
-        ));
-        Value {
-            ssa,
-            ty,
-            elem: updates.elem,
-        }
+        let window: Vec<_> = (1..output_shape.len()).collect();
+        self.scatter_add(
+            MlirTy::Ranked(output_shape),
+            &[0],
+            std::slice::from_ref(indices),
+            &window,
+            updates,
+            0,
+        )
     }
 
     /// Repeating a vector of positions is a broadcast. Its transpose
@@ -3120,8 +3200,27 @@ impl<'m> Emitter<'m> {
         }) {
             return parts;
         }
-        let zero = self.scatter_zero(updates.elem);
         let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        self.scatter_add(
+            ty,
+            selected,
+            columns,
+            window,
+            updates,
+            self.batch_rank(updates),
+        )
+    }
+
+    fn scatter_add(
+        &mut self,
+        ty: MlirTy,
+        selected: &[usize],
+        columns: &[Value],
+        window: &[usize],
+        updates: &Value,
+        batch: usize,
+    ) -> Value {
+        let zero = self.scatter_zero(updates.elem);
         let initial = self.broadcast_in_dim(&zero, &[], ty.clone());
         let mut point: Vec<_> = shape(&updates.ty)
             .iter()
@@ -3168,7 +3267,7 @@ impl<'m> Emitter<'m> {
         } else {
             format!("update_window_dims = [{}], ", list(window))
         };
-        let batching = match self.batch_rank(updates) {
+        let batching = match batch {
             0 => String::new(),
             n => {
                 let axes = list(&(0..n).collect::<Vec<_>>());
@@ -3177,25 +3276,46 @@ impl<'m> Emitter<'m> {
                 )
             }
         };
-        let selected = list(selected);
+        let axes = list(selected);
         let scalar_ty = MlirTy::Scalar.render(self.dtype, updates.elem);
         let result_ty = ty.render(self.dtype, updates.elem);
         let left = self.fresh();
         let right = self.fresh();
         let sum = self.fresh();
+        // live_region drops unused pure operations by line. Keep the
+        // combiner on the same line as the scatter that owns it.
         let ssa = self.pure(format!(
-            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{selected}], {batching}scatter_dims_to_operand_dims = [{selected}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
+            "\"stablehlo.scatter\"({}, {}, {}) \
+             <{{indices_are_sorted = false, \
+             scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{axes}], \
+             {batching}scatter_dims_to_operand_dims = [{axes}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{ \
+             ^bb0({left}: {scalar_ty}, {right}: {scalar_ty}): \
+             {sum} = stablehlo.add {left}, {right} : {scalar_ty} \
+             stablehlo.return {sum} : {scalar_ty} \
+             }}) : ({result_ty}, {}, {}) -> {result_ty}",
             initial.ssa,
             indices.ssa,
             updates.ssa,
             indices.ty.render(self.dtype, ElemKind::Int),
             updates.ty.render(self.dtype, updates.elem),
         ));
-        Value {
+        let result = Value {
             ssa,
             ty,
             elem: updates.elem,
-        }
+        };
+        self.remember_pointwise(
+            &result.ssa,
+            &result,
+            Pointwise::ScatterAdd {
+                updates: updates.clone(),
+                columns: columns.to_vec(),
+                selected: selected.to_vec(),
+                window: window.to_vec(),
+                batch,
+            },
+        );
+        result
     }
 
     /// [`Emitter::reduce_sum_last_axis`] with `stablehlo.maximum`: the largest
@@ -3232,7 +3352,7 @@ impl<'m> Emitter<'m> {
     /// applies {combine_op} across dimensions = [axis] : (in_ty, init_ty) ->
     /// out_ty` — no region block needed (unlike the generic form).
     ///
-    /// Private: used by [`Emitter::reduce_full`] (repeatedly, to reach a
+    /// Used by [`Emitter::reduce_full`] (repeatedly, to reach a
     /// scalar) and by [`Emitter::diag`]'s row-sum. The public reduction API
     /// (`reduce_sum`/`reduce_max`) always fully reduces to a scalar; a
     /// partial per-axis reduction is not yet part of the typed op-helper API.
@@ -3264,7 +3384,7 @@ impl<'m> Emitter<'m> {
     /// `infer::ops::reduced_scalar` types `sum(bool_array)` as — so the emitted
     /// ABI return type and the inferred type stay the same type. Before this,
     /// `sum([true, true, false])` IREE-executed to `false`.
-    fn reduce_axis(
+    pub(super) fn reduce_axis(
         &mut self,
         combine_op: &str,
         identity_lit: &str,
@@ -3642,18 +3762,7 @@ impl<'m> Emitter<'m> {
             let mut limits = dims.to_vec();
             limits[axis] -= s;
             let kept = self.slice(&x, &vec![0; dims.len()], &limits, &vec![1; dims.len()]);
-            let rhs = format!(
-                "stablehlo.concatenate {}, {}, dim = {axis} : ({}, {}) -> {}",
-                fill.ssa,
-                kept.ssa,
-                fill.ty.render(self.dtype, a.elem),
-                kept.ty.render(self.dtype, a.elem),
-                a.ty.render(self.dtype, a.elem)
-            );
-            let shifted = Value {
-                ssa: self.pure_like(rhs, a),
-                ..a.clone()
-            };
+            let shifted = self.concat_time(&fill, &kept, a);
             x = self.binary(combine_op, &x, &shifted);
             s *= 2;
         }
@@ -6804,6 +6913,29 @@ const NDTRI_Q2: [f64; 8] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flatppl_core::Idx;
+
+    #[test]
+    fn a_shared_aggregate_value_stays_in_its_enclosing_region() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let [arg, shared] = [0, 1].map(NodeId::from_usize);
+        let outer = e.scalar(1.0);
+        let inner = e.scalar(2.0);
+        e.memo.insert(arg, outer.clone());
+        e.memo.enter();
+        e.memo.remove(&arg);
+        e.memo.insert(arg, inner.clone());
+        e.memo.enter();
+        e.memo.insert(arg, outer.clone());
+        e.memo.insert(shared, inner.clone());
+        e.memo.leave(|id| id == shared);
+        assert_eq!(e.memo.get(&arg).unwrap().ssa, inner.ssa);
+        assert_eq!(e.memo.get(&shared).unwrap().ssa, inner.ssa);
+        e.memo.leave(|_| false);
+        assert_eq!(e.memo.get(&arg).unwrap().ssa, outer.ssa);
+        assert!(!e.memo.contains_key(&shared));
+    }
 
     #[test]
     fn loop_body_keeps_only_live_pure_results() {
@@ -6827,6 +6959,20 @@ mod tests {
         assert!(ir.contains("stablehlo.compare"), "{ir}");
         assert_eq!(ir.matches("stablehlo.add").count(), 1, "{ir}");
         assert!(!ir.contains("stablehlo.multiply"), "{ir}");
+    }
+
+    #[test]
+    fn unused_scatter_drops_its_combiner() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let index = e.int_value_const(1);
+        let x = e.scalar(2.0);
+        let indices = e.vector(&[index.clone(), index]);
+        let updates = e.vector(&[x.clone(), x.clone()]);
+        e.scatter_add_rows(3, &indices, &updates);
+        let ir = e.finish("main", &[], &[&x]);
+        assert!(!ir.contains("stablehlo.scatter"), "{ir}");
+        assert!(!ir.contains("^bb0"), "{ir}");
     }
 
     #[test]

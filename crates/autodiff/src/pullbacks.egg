@@ -457,9 +457,18 @@
 (rewrite (Pullback "Poisson log-rate log density" 2 0)
   (Ternary "ifelse" (CountAtLeast 0)
     (Binary "mul" (Bar) (Binary "sub" (Arg 1) (Unary "exp" (Arg 0)))) (Real 0.0)) :ruleset pullbacks)
+; Subtract first. Near the mode, pooling an exposure magnifies the
+; rounding error of count / rate - 1 by the total exposure.
+(constructor PoissonSlope (Expr Expr) Expr :unextractable)
+(rewrite (PoissonSlope count rate)
+  (Ternary "ifelse"
+    (Binary "lor" (Unary "iszero" count)
+      (Binary "land" (Unary "isinf" rate) (Unary "isfinite" (Unary "real" count))))
+    (Real -1.0)
+    (Binary "divide" (Binary "sub" count rate) rate)) :ruleset pullbacks)
 (rewrite (Pullback "Poisson log density" 2 0)
   (Ternary "ifelse" (CountAtLeast 0)
-    (Binary "mul" (Bar) (Binary "sub" (CountRatio (Arg 1) (Arg 0)) (Real 1.0)))
+    (Binary "mul" (Bar) (PoissonSlope (Arg 1) (Arg 0)))
     (Real 0.0)) :ruleset pullbacks)
 (constructor BernoulliScore (Expr Expr) Expr :unextractable)
 (rewrite (BernoulliScore success failure)
@@ -581,7 +590,7 @@
   (Binary "mul" (Bar) (Binary "sub" (Binary "divide" (Real 1.0) (Arg 0))
     (CountRatio (Arg 1) (Binary "sub" (Real 1.0) (Arg 0))))) :ruleset pullbacks)
 (rewrite (Pullback "ContinuedPoisson log density" 2 0)
-  (Binary "mul" (Bar) (Binary "sub" (CountRatio (Arg 1) (Arg 0)) (Real 1.0)))
+  (Binary "mul" (Bar) (PoissonSlope (Arg 1) (Arg 0)))
   :ruleset pullbacks)
 (rewrite (Pullback "ContinuedPoisson log-rate log density" 2 0)
   (Binary "mul" (Bar) (Binary "sub" (Arg 1) (Unary "exp" (Arg 0)))) :ruleset pullbacks)

@@ -28,6 +28,7 @@ mod record;
 mod recurrence;
 mod rule_program;
 mod rules;
+mod scaled_rows;
 mod scan;
 mod source;
 mod spectral;
@@ -320,6 +321,20 @@ fn run(
             || module.symbol("Binomial").is_some())
     {
         flatppl_determinizer::compact_count_scores(module.to_mut());
+    }
+    // Stabilize the primal before differentiating it. Rewriting the score
+    // afterwards would leave exp(x)/(1+exp(x)) in the pullback.
+    if !wrt.is_empty() {
+        static LOGS: std::sync::LazyLock<flatppl_optimise::RulePolicy> =
+            std::sync::LazyLock::new(|| {
+                flatppl_optimise::RulePolicy::new(&[], &["links", "fixed-counts"])
+                    .expect("lowered rulesets")
+            });
+        if let Some(stable) =
+            flatppl_optimise::optimise_lowered_with_statistics(&module, None, &LOGS, false)
+        {
+            module = Cow::Owned(stable);
+        }
     }
     let mut query = Query::read(&mut module, wrt, mode)?;
     let legalized = if wrt.is_empty() {

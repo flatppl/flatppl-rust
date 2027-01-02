@@ -161,10 +161,6 @@ pub fn emit_query(
             _ => None,
         })
         .collect();
-    if let Some((optimised, rhs)) = optimise_query_with_rules(&module, options, rules) {
-        module = optimised;
-        output_node = rhs;
-    }
     let roots = input_roots(&module, &names);
     let mut arguments = Vec::new();
     let mut inputs = Vec::new();
@@ -175,6 +171,34 @@ pub fn emit_query(
             name: name.clone(),
             value,
         });
+    }
+    // A lookup varies only along axes of its own indices. Use the flattened
+    // input positions, including any preceding record or tuple leaves.
+    let mut batched;
+    let extraction = if let Some(batch) = batch {
+        batched = rules.clone();
+        for field in &inputs {
+            if let Schema::Tensor { index, .. } = field.value
+                && arguments[index].elem == ElemKind::Int
+                && let Some(axes) = batch.input_axes.get(index)
+                && axes.iter().any(Option::is_some)
+            {
+                let shape = batch
+                    .shape
+                    .iter()
+                    .zip(axes)
+                    .map(|(&n, axis)| if axis.is_some() { n } else { 1 })
+                    .collect();
+                batched.set_input_batch(&field.name, shape);
+            }
+        }
+        &batched
+    } else {
+        rules
+    };
+    if let Some((optimised, rhs)) = optimise_query_with_rules(&module, options, extraction) {
+        module = optimised;
+        output_node = rhs;
     }
     let output_type = inferred(&module, output_node)?;
     let mut results = Vec::new();
@@ -373,7 +397,8 @@ pub(crate) fn emit_prepared(
     rules: &RulePolicy,
     chart_density: bool,
 ) -> Result<Export, EmitError> {
-    let preparation = emit_query(prepared.preparation, None, options, None, rules, false, &[])?;
+    let once = rules.clone().with_evaluations(1);
+    let preparation = emit_query(prepared.preparation, None, options, None, &once, false, &[])?;
     let outputs = match &preparation.output {
         Schema::Tuple { items } => items.as_slice(),
         single => std::slice::from_ref(single),

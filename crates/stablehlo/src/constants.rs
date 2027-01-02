@@ -447,11 +447,13 @@ impl Emitter<'_> {
         coordinates: &[(Value, Option<usize>)],
         zero: &Value,
     ) -> Value {
-        let mut trial = self.clone();
-        let before = trial.body.len();
-        let compared = trial.compared_point_mask(selected, coordinates, zero);
+        // The comparisons are pure. Dead-code elimination drops unused ones
+        // when a literal wins, without copying the entire emitter per point.
+        let before = self.body.len();
+        let compared = self.compared_point_mask(selected, coordinates, zero);
         if let Some(line) = self.fixed_point_literal(dims, selected, coordinates)
-            && line.len() + 24 < trial.body.len() - before
+            && (line.len() + 24 < self.body.len() - before
+                || self.pure_ops.contains_key(&(line.clone(), None)))
         {
             // Not recorded as fixed data: no other fold may read the mask.
             let ssa = self.pure(line);
@@ -461,7 +463,6 @@ impl Emitter<'_> {
                 elem: ElemKind::Bool,
             };
         }
-        *self = trial;
         compared
     }
 
@@ -477,7 +478,7 @@ impl Emitter<'_> {
             let index = self.broadcast_in_dim(index, &[], zero.ty.clone());
             let hit = self.compare("EQ", &positions, &index);
             mask = Some(match mask {
-                Some(previous) => self.and(&previous, &hit),
+                Some(previous) => self.emit_binary("stablehlo.and", &previous, &hit),
                 None => hit,
             });
         }
@@ -1130,6 +1131,8 @@ fn real_unary(op: &str, x: f64, dtype: Dtype) -> Option<f64> {
                 "stablehlo.ceil" => x.ceil(),
                 "stablehlo.log" => $log(x),
                 "stablehlo.exponential" => $exp(x),
+                // The sigmoid at the origin is exact in either dtype.
+                "stablehlo.logistic" if x == 0.0 => 0.5,
                 "stablehlo.sqrt" => $sqrt(x),
                 "stablehlo.log_plus_one" => $log1p(x),
                 "stablehlo.exponential_minus_one" => $expm1(x),

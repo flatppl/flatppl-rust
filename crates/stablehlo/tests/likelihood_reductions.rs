@@ -208,6 +208,11 @@ fn fixed_integer_scans_feed_counts_only_when_the_proof_succeeds() {
     let overflow = base.replace(",7,x", ",2147483646,x");
     assert!(emit(&overflow, Dtype::F32).contains("stablehlo.while"));
     assert!(!emit(&overflow, Dtype::F64).contains("stablehlo.while"));
+    let (setup, score) = base.split_once("outputs=").unwrap();
+    let score = score.replace("Bernoulli.(", "Binomial.(fill(3,12),");
+    let other = score.replace("b .*", "(-b) .*");
+    let ratio = format!("{setup}outputs={score} - {other}");
+    assert!(!emit(&ratio, Dtype::F32).contains("stablehlo.while"));
 }
 
 fn returned_constant(ir: &str, dtype: Dtype) -> f64 {
@@ -232,7 +237,10 @@ fn returned_constant(ir: &str, dtype: Dtype) -> f64 {
         .lines()
         .find_map(|line| line.trim().strip_prefix(&prefix))
         .unwrap_or_else(|| panic!("fixed reduced density must fold to a returned scalar:\n{ir}"));
-    let literal = literal.split('>').next().unwrap();
+    constant_value(literal.split('>').next().unwrap(), dtype)
+}
+
+fn constant_value(literal: &str, dtype: Dtype) -> f64 {
     if let Some(hex) = literal
         .strip_prefix("\"0x")
         .and_then(|x| x.strip_suffix('"'))
@@ -360,6 +368,62 @@ fn binary_scores_share_vector_logs_only_across_supported_rows() {
                 .unwrap();
             assert_eq!(log.contains("4x3xf64"), expanded, "{log}");
         }
+    }
+}
+
+#[test]
+fn fixed_log_sum_retains_the_product_residual_across_blocks() {
+    // Each pair contributes log(1 - eps²), even though its product rounds to one.
+    let pairs = "1.0000000000000002,0.9999999999999998,".repeat(2048);
+    let source = format!("outputs=sum(log.([{pairs}2.0,0.5]))");
+    let ir = emit(&source, Dtype::F64);
+    assert!(!ir.contains("stablehlo.reduce"));
+    assert_eq!(
+        returned_constant(&ir, Dtype::F64),
+        2048.0 * (-f64::EPSILON.powi(2)).ln_1p()
+    );
+    // Both factors round to one before the reduction.
+    assert_eq!(
+        returned_constant(&emit(&source, Dtype::F32), Dtype::F32),
+        0.0
+    );
+}
+
+#[test]
+fn log_sum_does_not_depend_on_the_order_of_the_outputs() {
+    // The rounded f32 logs cancel exactly. The log of the product is positive.
+    for outputs in ["(sum(v),v)", "(v,sum(v))", "(sum(v),v,sum(v))"] {
+        let ir = emit(
+            &format!("v=log.([0.1,10.0])\noutputs={outputs}"),
+            Dtype::F32,
+        );
+        assert!(!ir.contains("stablehlo.reduce"), "{ir}");
+    }
+}
+
+#[test]
+fn fixed_log_sum_balances_large_exponents_in_a_stored_matrix() {
+    let x = 2_f64.powi(900);
+    let source = format!(
+        "outputs=sum(log.(rowstack([[{x:e},{x:e}],[{:e},{:e}]])))",
+        x.recip(),
+        3.0 / x
+    );
+    // Neither row product fits in f64, but their product is exactly three.
+    let actual = returned_constant(&emit(&source, Dtype::F64), Dtype::F64);
+    assert!((actual - 3.0_f64.ln()).abs() <= 2.0 * f64::EPSILON);
+}
+
+#[test]
+fn promoted_or_out_of_domain_log_arguments_keep_elementwise_logs() {
+    for source in [
+        "x=[2.0,3.0]\ninputs=x\noutputs=sum(log.(x))",
+        "x=2.0\ninputs=x\noutputs=sum(log.([x,3.0]))",
+        "outputs=sum(log.([2.0,0.0]))",
+        "outputs=sum(log.([-2.0,-3.0]))",
+    ] {
+        let ir = emit(source, Dtype::F64);
+        assert!(ir.contains("stablehlo.log "), "{ir}");
     }
 }
 
@@ -664,4 +728,185 @@ fn binomial_design_preserves_each_trial_coefficient() {
             assert!(!grouped(&other), "{other}");
         }
     }
+}
+
+#[test]
+fn binomial_score_difference_cancels_only_the_same_trial_and_success_counts() {
+    let source = "n=elementof(posintegers)\nk=elementof(integers)\n\
+        p=elementof(unitinterval)\nz=elementof(reals)\ninputs=(n,k,p,z)\n\
+        outputs=logdensityof(Binomial(n,p),k) - logdensityof(Binomial(n,invlogit(z)),k)";
+    let coefficient = |source: &str| emit(source, Dtype::F64).contains("chlo.lgamma");
+    assert!(!coefficient(source));
+    assert!(coefficient(&source.replace("(n,p)", "(n+1,p)")));
+    assert!(coefficient(&source.replace("p),k", "p),k+1")));
+    assert!(coefficient(&source.replace(" - ", " + ")));
+}
+
+#[test]
+fn binomial_score_difference_keeps_a_close_balanced_pair() {
+    let source = "n=elementof(posintegers)\nk=elementof(integers)\ninputs=(n,k)\n\
+        outputs=logdensityof(Binomial(n,0.5),k) - logdensityof(Binomial(n,0.5001053810119629),k)";
+    let ir = emit(source, Dtype::F32);
+    // At k=n/2 the exact score per pair is -log(4q(1-q)).
+    // Both unpaired scores round to the same f32 at n=10000.
+    let q = 0.5001053810119629_f64;
+    let expected = -(4.0 * q * (1.0 - q)).ln();
+    assert!(
+        ir.lines().any(|line| {
+            let Some((_, literal)) = line.split_once("stablehlo.constant dense<") else {
+                return false;
+            };
+            line.ends_with("tensor<f32>")
+                && (constant_value(literal.split('>').next().unwrap(), Dtype::F32) - expected).abs()
+                    <= expected * 2.0 * f64::from(f32::EPSILON)
+        }),
+        "{ir}"
+    );
+}
+
+#[test]
+fn binomial_score_difference_requires_matching_repetitions() {
+    let source = "n=elementof(cartpow(posintegers,1))\nk=elementof(integers)\n\
+        p=elementof(cartpow(unitinterval,2))\nq=elementof(cartpow(unitinterval,3))\n\
+        inputs=(n,k,p,q)\n\
+        outputs=sum(builtin_logdensityof.(Binomial,broadcast(record,n=n,p=p),k)) - \
+                sum(builtin_logdensityof.(Binomial,broadcast(record,n=n,p=q),k))";
+    assert!(emit(source, Dtype::F64).contains("chlo.lgamma"));
+    assert!(!emit(&source.replace("interval,3", "interval,2"), Dtype::F64).contains("chlo.lgamma"));
+}
+
+#[test]
+fn binomial_score_difference_preserves_pooled_fixed_counts() {
+    let source = "n=[2,3,4]\nk=[1,2,3]\np=elementof(unitinterval)\n\
+        q=elementof(unitinterval)\ninputs=(p,q)\n\
+        outputs=logdensityof(Binomial.(n,p),k) - logdensityof(Binomial.(n,q),k)";
+    assert!(!emit(source, Dtype::F64).contains("tensor<3xf64>"));
+    let promoted = source.replace("inputs=(p,q)", "inputs=(p,q,k)");
+    let ir = emit(&promoted, Dtype::F64);
+    assert!(ir.contains("tensor<3xf64>") && !ir.contains("chlo.lgamma"));
+}
+
+#[test]
+fn shared_log_factors_preserve_small_weights_and_impossible_events() {
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let src = "prior=Normal(0.0,1.0)\nx=1.0e10\n\
+            outputs=logdensityof(logweighted(0.25,prior),x)-logdensityof(prior,x)";
+        assert_eq!(returned_constant(&emit(src, dtype), dtype), 0.25);
+        let impossible = src
+            .replace("Normal(0.0,1.0)", "Exponential(1.0)")
+            .replace("1.0e10", "-1.0");
+        let ir = emit(&impossible, dtype);
+        assert!(
+            ir.contains(match dtype {
+                Dtype::F32 => "0x7FC00000",
+                Dtype::F64 => "0x7FF8000000000000",
+            }),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn relative_poisson_uses_the_same_counts_without_the_log_factorial() {
+    let source = "k=elementof(integers)\na=elementof(posreals)\nb=elementof(reals)\n\
+        inputs=(k,a,b)\noutputs=logdensityof(Poisson(a),k) - logdensityof(Poisson(exp(b)),k)";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let factorial = |s: &str| emit(s, dtype).contains("chlo.lgamma");
+        assert!(!factorial(source));
+        assert!(factorial(&source.replace("(a),k", "(a),k+1")));
+        assert!(factorial(&source.replace(" - ", " + ")));
+        let continued = format!(
+            "hep=standard_module(\"particle-physics\",\"0.1\")\n{}",
+            source
+                .replace("Poisson", "hep.ContinuedPoisson")
+                .replace("integers", "reals")
+        );
+        assert!(!factorial(&continued));
+    }
+}
+
+#[test]
+fn relative_normal_needs_a_common_scale() {
+    let source = "x=elementof(reals)\na=elementof(reals)\ns=elementof(posreals)\n\
+        inputs=(x,a,s)\noutputs=logdensityof(Normal(a,s),x)-logdensityof(Normal(0.0,s),x)";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        assert!(!emit(source, dtype).contains("stablehlo.log "));
+        assert!(emit(&source.replace("0.0,s", "0.0,1.0"), dtype).contains("stablehlo.log "));
+    }
+}
+
+#[test]
+fn bayes_update_relative_to_the_prior_keeps_the_likelihood() {
+    let source = "t=elementof(reals)\nprior=joint(t=Normal(0,1))\n\
+        L=likelihoodof(functionof(Normal(t,1),t=t),2.0)\npost=bayesupdate(L,prior)\n\
+        x=record(t=t)\ninputs=t\noutputs=logdensityof(post,x)-logdensityof(prior,x)";
+    let ir = emit(source, Dtype::F64);
+    // Two residuals and a finiteness guard, no final subtraction of the prior.
+    assert_eq!(ir.matches("stablehlo.subtract").count(), 2, "{ir}");
+    assert!(ir.contains("stablehlo.compare LT"), "{ir}");
+}
+
+#[test]
+fn close_poisson_rates_keep_the_quadratic_term_at_the_mode() {
+    let source = "k=elementof(integers)\ninputs=k\n\
+        outputs=logdensityof(Poisson(52.001),k)-logdensityof(Poisson(52.0),k)";
+    let ir = emit(source, Dtype::F32);
+    let change = (f64::from(52.001_f32) - 52.0) / 52.0;
+    let expected = 52.0 * (change.ln_1p() - change);
+    assert!(
+        ir.lines().any(|line| {
+            let Some((_, literal)) = line.split_once("stablehlo.constant dense<") else {
+                return false;
+            };
+            line.ends_with("tensor<f32>")
+                && (constant_value(literal.split('>').next().unwrap(), Dtype::F32) - expected).abs()
+                    <= 3.0e-15
+        }),
+        "{ir}"
+    );
+}
+
+#[test]
+fn log1p_keeps_sub_ulp_increments_when_forming_a_block() {
+    for dt in [Dtype::F32, Dtype::F64] {
+        let ir = emit("outputs=sum(log1p.([1.0e-20,2.0e-20,1.0,-0.5]))", dt);
+        assert!(!ir.contains("stablehlo.reduce"), "{ir}");
+        let got = returned_constant(&ir, dt);
+        assert!((got / 3.0e-20 - 1.0).abs() < 1e-7, "{got}");
+    }
+}
+
+#[test]
+fn only_well_scaled_bounded_live_log_sums_take_products() {
+    let lower = |name, domain, target| {
+        let source =
+            format!("x=elementof(cartpow({domain},65543))\ninputs=x\noutputs=sum({name}.(x))");
+        flatppl_stablehlo::emit(
+            &model(&source),
+            Mode::LogDensity,
+            &EmitOptions {
+                dtype: Dtype::F64,
+                target,
+                restrict_enzyme_compatible: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    use flatppl_stablehlo::Target::{Cpu, Gpu};
+    for (name, domain) in [("log", "interval(0.35,0.8)"), ("log1p", "interval(1,2)")] {
+        let ir = lower(name, domain, Cpu);
+        assert!(ir.contains("applies stablehlo.multiply"), "{ir}");
+        assert!(ir.contains("tensor<7xf64>"), "{ir}");
+        assert!(!lower(name, domain, Gpu).contains("applies stablehlo.multiply"));
+    }
+    for domain in [
+        "interval(1e-100,0.2)",
+        "interval(-1,0)",
+        "posreals",
+        "interval(0.5,2)",
+    ] {
+        assert!(!lower("log", domain, Cpu).contains("applies stablehlo.multiply"));
+    }
+    assert!(!lower("log1p", "interval(0,0.01)", Cpu).contains("applies stablehlo.multiply"));
 }

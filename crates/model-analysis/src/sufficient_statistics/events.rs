@@ -23,7 +23,7 @@ fn extent(m: &Module, id: NodeId) -> Option<usize> {
 }
 
 /// The scalar leaf nodes in logical matrix row order, including column-major input data.
-fn matrix_rows(
+pub(super) fn matrix_rows(
     m: &Module,
     r: &Reducer,
     matrix: NodeId,

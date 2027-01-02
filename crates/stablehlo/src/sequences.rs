@@ -216,7 +216,7 @@ impl Emitter<'_> {
         body: NodeId,
         bindings: Vec<(NodeId, Value)>,
     ) -> Result<Value, EmitError> {
-        let mut memo = self.memo.clone();
+        self.memo.enter();
         let columns = self.columns.clone();
         let mut dependent = bindings
             .iter()
@@ -249,16 +249,35 @@ impl Emitter<'_> {
         let result = self.lower_node(body);
         // The body emits into the same block. Keep values that the temporary
         // bindings cannot change so sibling aggregate scopes can reuse them.
-        if result.is_ok() {
-            for (id, changes) in dependent {
-                if !changes && let Some(value) = self.memo.get(&id) {
-                    memo.entry(id).or_insert_with(|| value.clone());
-                }
-            }
-        }
-        self.memo = memo;
+        self.memo
+            .leave(|id| result.is_ok() && dependent.get(&id) == Some(&false));
         self.columns = columns;
         result
+    }
+
+    /// Follow module references, but stop at the step's formal arguments.
+    pub(super) fn scan_uses(&self, root: NodeId, entries: &[(Symbol, Ref)], input: Ref) -> bool {
+        let mut pending = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            if let Node::Ref(r) = self.m.node(node) {
+                if *r == input {
+                    return true;
+                }
+                if entries.iter().any(|(_, p)| r == p) {
+                    continue;
+                }
+            }
+            let resolved = self.resolve_ref_one(node);
+            if resolved != node {
+                pending.push(resolved);
+            }
+            self.m.for_each_child(node, |child| pending.push(child));
+        }
+        false
     }
 
     pub(super) fn sequence_item_type(&self, id: NodeId) -> Result<Type, EmitError> {
@@ -403,7 +422,7 @@ impl Emitter<'_> {
     ) -> Result<Components, EmitError> {
         // Region-local values must not escape through the node/column caches.
         // Captured query arguments retain their outer bindings.
-        let memo = self.memo.clone();
+        self.memo.enter();
         let columns = self.columns.clone();
         let inputs = self.scoped_inputs.clone();
         // A body can reach a scan through a self-reference. Its call frame
@@ -476,7 +495,7 @@ impl Emitter<'_> {
         } else {
             self.lower_components(body)
         };
-        self.memo = memo;
+        self.memo.leave(|_| false);
         self.columns = columns;
         self.scoped_inputs = inputs;
         self.scoped_types = previous_types;
@@ -857,11 +876,16 @@ impl Emitter<'_> {
             }
             _ => None,
         };
+        // A terminal reader can take the loop carry directly. Keep Enzyme's
+        // one-row write for its cotangent path.
+        let final_carry =
+            terminal && self.target == crate::Target::Gpu && !self.restrict_enzyme_compatible;
         let histories: Vec<_> = keys
             .iter()
             .enumerate()
             .filter_map(|(i, &key)| {
                 (!reduce
+                    && !final_carry
                     && !key
                     && selected.is_none_or(|(names, fields)| fields.contains(&names[i])))
                 .then_some(i)
@@ -968,10 +992,10 @@ impl Emitter<'_> {
             debug_assert!(!terminal && selected.is_none());
             buffers = values;
         } else if n > first {
-            let width = if reduce {
-                1
+            let (width, point_updates) = if reduce {
+                (1, false)
             } else {
-                self.scan_block_width(body, &state, xs, n, terminal)
+                self.scan_block_plan(body, &state, xs, n, terminal)
             };
             // Serial loops also save a position read, but short scans rarely
             // recover the cost of planning the integer range.
@@ -1108,7 +1132,9 @@ impl Emitter<'_> {
                     types.push(ty.clone());
                 }
                 let previous_index = std::mem::replace(&mut e.scan_index, scan_index);
+                let previous_updates = std::mem::replace(&mut e.step_point_updates, point_updates);
                 let output = e.call_components(body, &entries, &arguments, &types);
+                e.step_point_updates = previous_updates;
                 e.scan_index = previous_index;
                 let output = output?.align(&state, id)?;
                 let mut next = Vec::with_capacity(args.len());
@@ -1232,10 +1258,18 @@ impl Emitter<'_> {
                 self.scan_blocks(&inits, &types, 0..steps, width, &block)?
             };
             if terminal {
-                let values = results[out_start..]
+                let final_values = if final_carry {
+                    &results[start..out_start]
+                } else {
+                    &results[out_start..]
+                };
+                let values = final_values
                     .iter()
                     .zip(&state.values)
                     .map(|(buffer, carry)| {
+                        if final_carry {
+                            return self.axes_view(buffer, self.axes_of(carry));
+                        }
                         let limits: Vec<_> =
                             shape(&buffer.ty).iter().map(|dim| dim.unwrap()).collect();
                         let row = self.slice(
@@ -1312,51 +1346,64 @@ impl Emitter<'_> {
         Ok(result)
     }
 
+    // Independent host lanes advance together. The scan cost model uses the
+    // shape of a single carry or input, excluding those batch axes.
+    fn scan_cell<'v>(&self, v: &'v Value) -> Option<&'v [Option<u64>]> {
+        match &v.ty {
+            MlirTy::Scalar => Some(&[]),
+            MlirTy::Ranked(dims) => Some(&dims[self.batch_rank(v)..]),
+            _ => None,
+        }
+    }
+
     /// Small real carries have little device parallelism. Group ordered steps
     /// per GPU loop to amortize launch overhead without reassociating them.
-    fn scan_block_width(
+    /// A step with fixed scatter updates also benefits from keeping its row
+    /// loads in components. Doing this for dense steps adds GPU launches.
+    fn scan_block_plan(
         &self,
         body: NodeId,
         state: &Components,
         xs: &Components,
         length: u64,
         terminal: bool,
-    ) -> u64 {
+    ) -> (u64, bool) {
         if self.target.serial_scans()
             || length < 32
-            || !self.call_frame.is_empty()
+            || self.call_frame.len() != self.runtime_batch_rank
+            || (self.runtime_batch_rank != 0 && self.restrict_enzyme_compatible)
             || self.region_depth != 0
         {
-            return 1;
+            return (1, false);
         }
         // A vector pullback also carries the accumulated parameter derivatives.
         // Keep scalar scans on their existing schedule.
         const COMPACT_VECTOR: u64 = 16;
-        let vector = state.values.iter().any(|v| v.ty != MlirTy::Scalar);
+        let vector = state.values.iter().any(|v| self.scan_cell(v) != Some(&[]));
         let (max_fields, max_nodes) = if vector { (8, 512) } else { (4, 48) };
         let compact_state = |v: &Value| {
             v.elem == ElemKind::Real
-                && (v.ty == MlirTy::Scalar
-                    || matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [Some(1..=COMPACT_VECTOR)])))
+                && matches!(self.scan_cell(v), Some([] | [Some(1..=COMPACT_VECTOR)]))
         };
-        let compact_items = |v: &Value| matches!(&v.ty, MlirTy::Ranked(dims) if matches!(dims.as_slice(), [_] | [_, Some(1..=8)]));
+        let compact_items = |v: &Value| matches!(self.scan_cell(v), Some([_] | [_, Some(1..=8)]));
         if (!vector && terminal)
             || state.values.len() > max_fields
             || xs.values.len() > 4
             || !state.values.iter().all(compact_state)
             || !xs.values.iter().all(compact_items)
         {
-            return 1;
+            return (1, false);
         }
         let mut math_cost = (length >= 64
             && !vector
             && xs.fields.is_none()
             && matches!(xs.values.as_slice(), [value]
                 if value.elem == ElemKind::Real
-                    && matches!(&value.ty, MlirTy::Ranked(dims) if dims.len() == 1)))
+                    && matches!(self.scan_cell(value), Some([_]))))
         .then_some(0);
         // Bound repeated code and skip nested loops. Already-bound operands
         // are captured once in the enclosing function.
+        let mut point_updates = false;
         let mut pending = vec![body];
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -1364,12 +1411,25 @@ impl Emitter<'_> {
                 continue;
             }
             if seen.len() > max_nodes {
-                return 1;
+                return (1, false);
             }
             let node = self.m.node(id);
             if let Node::Call(call) = node {
                 if call.args.len() + call.named.len() > max_nodes {
-                    return 1;
+                    return (1, false);
+                }
+                if vector
+                    && self.runtime_batch_rank == 0
+                    && matches!(
+                        call.head.builtin(),
+                        Some(BuiltinId::Scatter | BuiltinId::Scatter0)
+                    )
+                    && let [_, size, index] = call.args.as_ref()
+                    && matches!(self.m.node(*index), Node::Lit(Scalar::Int(_)))
+                    && let Node::Lit(Scalar::Int(n)) = self.m.node(*size)
+                    && u64::try_from(*n).is_ok_and(|n| Self::STEP_WIDTHS.contains(&n))
+                {
+                    point_updates = true;
                 }
                 // A short carry can still gather a long vector or a matrix
                 // each step. Such gathers already have parallel work and
@@ -1381,13 +1441,13 @@ impl Emitter<'_> {
                             if matches!(shape.as_ref(), [Dim::Static(n)] if u64::from(*n) > COMPACT_VECTOR))
                     })
                 {
-                    return 1;
+                    return (1, false);
                 }
                 if matches!(
                     call.head.bare_name(self.m),
                     Some("scan" | "reduce" | "builtin_sample" | "integral")
                 ) {
-                    return 1;
+                    return (1, false);
                 }
                 if let Some(cost) = math_cost {
                     math_cost = self.scalar_scan_cost(call).map(|extra| cost + extra);
@@ -1399,7 +1459,7 @@ impl Emitter<'_> {
                 pending.push(target);
             }
         }
-        if vector {
+        let width = if vector {
             flatppl_optimise::ordered_vector_width_with_rules(length, seen.len(), &self.rules)
         } else if let Some(math_cost) = math_cost {
             flatppl_optimise::ordered_scalar_width_with_rules(
@@ -1410,7 +1470,8 @@ impl Emitter<'_> {
             )
         } else {
             4
-        }
+        };
+        (width, point_updates)
     }
 
     /// Only widen elementary scalar steps. Dynamic indexing, control flow and
