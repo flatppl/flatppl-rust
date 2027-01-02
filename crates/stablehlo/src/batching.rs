@@ -1243,6 +1243,53 @@ impl Emitter<'_> {
         }
     }
 
+    /// Gather a long vector of scalar reads from a common pool. Source order
+    /// is independent of the order of the reads, so other rows reuse the pool.
+    pub(super) fn gather_vector_reads(&mut self, values: &[Value], axes: Axes) -> Option<Value> {
+        // A pool can save thousands of CPU slice instructions. On GPU
+        // the wider gather can force large intermediates into device memory.
+        if self.target != crate::Target::Cpu
+            || self.restrict_enzyme_compatible
+            || values.len() < 16
+            || values[0].elem != ElemKind::Real
+        {
+            return None;
+        }
+        let mut sources = std::collections::BTreeMap::new();
+        let mut reads = Vec::with_capacity(values.len());
+        for value in values {
+            let (base, index, width) = self.scalar_read(value)?;
+            sources.entry(&base.ssa).or_insert((base, width));
+            if sources.len() > values.len() / 4 {
+                return None;
+            }
+            reads.push((&base.ssa, index));
+        }
+        if sources.len() < 2 {
+            return None;
+        }
+        let mut size = 0u64;
+        for (_, offset) in sources.values_mut() {
+            let start = size;
+            size = size.checked_add(*offset)?;
+            *offset = start;
+        }
+        // Bound the temporary even for a sparse selection from a large input.
+        if size > constants::MAX_FOLDED_ELEMENTS as u64 {
+            return None;
+        }
+        let indices: Vec<_> = reads
+            .iter()
+            .map(|(key, index)| sources[key].1 + index)
+            .collect();
+        let parts = sources
+            .into_values()
+            .map(|(base, _)| base.clone())
+            .collect();
+        let pool = self.concatenate_parts(parts, 0, tensor(vec![Some(size)]), axes);
+        self.gather_selection(&pool, &indices)
+    }
+
     /// Reading several short vectors cell by cell creates large GPU fusions.
     /// Join the sources once and gather in destination order. Keep any sums
     /// at repeated positions as computed scalars at the end of the pool.
