@@ -19,10 +19,8 @@
 //! `metricsum(g, [.i^], e)`, so a binder and a spelled-out `output_axes`
 //! argument are the same IR position.
 
-use std::collections::HashSet;
-
 use flatppl_core::BuiltinId;
-use flatppl_core::{CallHead, Module, Node, NodeId};
+use flatppl_core::{CallHead, Idx, Module, Node, NodeId};
 
 use crate::Diagnostic;
 
@@ -43,62 +41,48 @@ enum Slot {
 
 enum Work {
     Enter(NodeId, Slot, bool),
-    Leave(NodeId, usize),
+    Leave(NodeId, bool, usize),
 }
 
 /// Every §05 axis-position violation in `module`, as `(offending node,
 /// diagnostic)`. The caller marks each node `Failed` before the type trace runs,
 /// so a refused bracket raises exactly one error rather than a cascade.
-pub(crate) fn position_errors(module: &Module) -> Vec<(NodeId, Diagnostic)> {
+pub(crate) fn position_errors(m: &Module) -> Vec<(NodeId, Diagnostic)> {
     let mut out = Vec::new();
-    let mut axis_free = HashSet::new();
-    for (_id, b) in module.bindings() {
-        scan(module, b.rhs, Slot::Value, false, &mut out, &mut axis_free);
-    }
-    out
-}
-
-fn scan(
-    m: &Module,
-    root: NodeId,
-    slot: Slot,
-    in_body: bool,
-    out: &mut Vec<(NodeId, Diagnostic)>,
-    axis_free: &mut HashSet<NodeId>,
-) {
-    // Context belongs to each occurrence, not just its NodeId: a shared axis
-    // can be legal in one position and illegal in another. Reverse scheduling
-    // preserves the recursive walk's callee/positional/named diagnostic order.
-    let mut axes = 0usize;
-    let mut pending = vec![Work::Enter(root, slot, in_body)];
+    let mut valid = vec![[false; 2]; m.node_count()];
+    // Schedule in reverse to preserve source order for diagnostics.
+    let mut pending: Vec<_> = m
+        .bindings()
+        .map(|(_, b)| Work::Enter(b.rhs, Slot::Value, false))
+        .collect();
+    pending.reverse();
     while let Some(work) = pending.pop() {
         let (id, slot, in_body) = match work {
             Work::Enter(id, slot, in_body) => (id, slot, in_body),
-            Work::Leave(id, before) => {
-                // Even legal axes depend on occurrence context. Only completed
-                // subtrees with no axis or axis-list witness can be reused.
-                if axes == before && axes != usize::MAX {
-                    axis_free.insert(id);
+            Work::Leave(id, in_body, before) => {
+                // Invalid uses still report a diagnostic at each occurrence.
+                if out.len() == before {
+                    valid[id.index()][usize::from(in_body)] = true;
                 }
                 continue;
             }
         };
         let node = m.node(id);
         let Node::Call(c) = node else {
-            if let Node::Axis(ax) = node {
-                axes = axes.saturating_add(1);
-                if slot != Slot::Index {
-                    out.push((id, axis_error(m, id, ax.name)));
-                }
+            if let Node::Axis(ax) = node
+                && slot != Slot::Index
+            {
+                out.push((id, axis_error(m, id, ax.name)));
             }
             continue;
         };
 
-        if axis_free.contains(&id) {
+        // A call sets its own argument slots. Only the enclosing body
+        // changes their legality. Bare axes and axis lists always use their slot.
+        if valid[id.index()][usize::from(in_body)] {
             continue;
         }
         if is_axis_list(m, c) {
-            axes = axes.saturating_add(1);
             if slot != Slot::OutputAxes {
                 out.push((id, axis_list_error(id, c.args.is_empty())));
             }
@@ -107,7 +91,7 @@ fn scan(
             continue;
         }
 
-        pending.push(Work::Leave(id, axes));
+        pending.push(Work::Leave(id, in_body, out.len()));
 
         let head = c.head.bare_name(m);
         match head {
@@ -158,6 +142,7 @@ fn scan(
             pending.push(Work::Enter(callee, Slot::Value, in_body));
         }
     }
+    out
 }
 
 /// Is this `vector` call an `AxisList` rather than an `ArrayLiteral`?
