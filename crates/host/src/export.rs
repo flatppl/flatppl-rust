@@ -396,7 +396,8 @@ pub fn emit_query(
 }
 
 pub(crate) fn emit_prepared(
-    prepared: flatppl_determinizer::PreparedLikelihood,
+    module: Module,
+    (preparation, summaries): (Module, Vec<String>),
     source: Option<&Module>,
     options: &EmitOptions,
     batch: Option<&BatchSpec>,
@@ -404,30 +405,29 @@ pub(crate) fn emit_prepared(
     chart_density: bool,
 ) -> Result<Export, EmitError> {
     let once = rules.clone().with_evaluations(1);
-    let preparation = emit_query(prepared.preparation, None, options, None, &once, false, &[])?;
+    let preparation = emit_query(preparation, None, options, None, &once, false, &[])?;
     let outputs = match &preparation.output {
         Schema::Tuple { items } => items.as_slice(),
         single => std::slice::from_ref(single),
     };
-    let summaries = &prepared.summaries;
     if !preparation.inputs.is_empty() || outputs.len() != summaries.len() {
         return Err(EmitError::whole("invalid fixed-data preparation signature"));
     }
     let mut score = emit_query(
-        prepared.score,
+        module,
         source,
         options,
         batch,
         rules,
         chart_density,
-        summaries,
+        &summaries,
     )?;
     let declared = score
         .inputs
         .len()
         .checked_sub(summaries.len())
         .ok_or_else(|| EmitError::whole("the score lacks its summary inputs"))?;
-    for ((field, name), output) in score.inputs[declared..].iter().zip(summaries).zip(outputs) {
+    for ((field, name), output) in score.inputs[declared..].iter().zip(&summaries).zip(outputs) {
         let (
             Schema::Tensor {
                 index,

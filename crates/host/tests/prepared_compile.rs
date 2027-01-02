@@ -1,4 +1,33 @@
-use flatppl_host::{BatchSpec, Context, Dtype, EmitOptions, Export, Schema, Target};
+use flatppl_host::{
+    BatchSpec, Context, DerivativeMode, Dtype, EmitOptions, Export, Schema, Target,
+};
+
+#[test]
+fn prepared_batch_can_extend_a_scalar_gradient() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "x=elementof(cartpow(reals,2))\ns=elementof(posreals)\ng=[1,2,1,2]\n\
+                  inputs=(x,s)\noutputs=logdensityof(Normal.(x[g],s),[0.4,1.0,1.3,2.0])";
+    let query = Context::default().parse(source, None, None)?;
+    let steps = [
+        (DerivativeMode::Gradient, vec!["x".into()]),
+        (DerivativeMode::Jvp, vec!["s".into()]),
+    ];
+    let options = EmitOptions::default();
+    let scalar = query.compile_source(&options, None, true, &steps[..1])?;
+    let mut batch = BatchSpec {
+        shape: vec![4],
+        input_axes: vec![vec![Some(0)], vec![None], vec![Some(0)]],
+    };
+    let count = summary_count(scalar.preparation.as_deref().unwrap());
+    batch
+        .input_axes
+        .extend(std::iter::repeat_n(vec![None], count));
+    let warm = query.compile_source(&options, Some(&batch), true, &steps)?;
+    let fresh = Context::default()
+        .parse(source, None, None)?
+        .compile_source(&options, Some(&batch), true, &steps)?;
+    assert_eq!(serde_json::to_value(warm)?, serde_json::to_value(fresh)?);
+    Ok(())
+}
 
 #[test]
 fn fixed_count_vectors_keep_their_constant_density_terms() -> Result<(), Box<dyn std::error::Error>>

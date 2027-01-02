@@ -251,7 +251,7 @@ pub enum Mode {
 }
 
 /// Floating-point element type for emitted StableHLO tensors.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Dtype {
     F32,
     F64,
@@ -303,6 +303,7 @@ impl Target {
 /// Emitter configuration. `dtype` defaults to [`Dtype::F32`] — the emitter
 /// never assumes/hardcodes 64-bit floats. Restrictions for known Enzyme
 /// limitations are enabled by default.
+#[derive(Clone, PartialEq)]
 pub struct EmitOptions {
     /// Enable shared likelihood reductions and fixed-data emitter reductions.
     pub sufficient_statistics: bool,
@@ -324,7 +325,7 @@ pub struct EmitOptions {
 }
 
 /// Error estimates for positive scalar integrals, evaluated in log space.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IntegrationOptions {
     pub rtol: f64,
     pub atol: f64,
