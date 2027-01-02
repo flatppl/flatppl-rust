@@ -171,6 +171,13 @@ fn batch_axes_preserve_cell_shapes_in_the_host_abi() -> Result<(), Box<dyn std::
         },
     )?;
     assert_eq!(identity.stablehlo, query.compile(&options)?.stablehlo);
+    // Tensorizing a call must preserve the mapped ABI's size and arity checks.
+    let mut invalid = batch;
+    invalid.shape = vec![65536, 65536];
+    assert!(query.compile_batched(&options, &invalid).is_err());
+    invalid.shape = vec![2, 4];
+    invalid.input_axes.pop();
+    assert!(query.compile_batched(&options, &invalid).is_err());
     Ok(())
 }
 

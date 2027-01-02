@@ -315,10 +315,10 @@ pub fn emit_query(
     });
     let returned = returned.iter().collect::<Vec<_>>();
     let stablehlo = if let Some(batch) = batch {
+        if !batch.shape.is_empty() {
+            batch.checked_size(args.len())?;
+        }
         let primitives = emitter.tensorize_batched("main", &args, &returned, batch);
-        // Validate and retain a complete scalar lowering before tensorizing.
-        // Unsupported batch/cell combinations use the same scalar program.
-        let mapped = emitter.finish_batched("main", &args, &returned, batch)?;
         let tensorized = if primitives.is_some() {
             primitives
         } else if tensorize {
@@ -368,11 +368,17 @@ pub fn emit_query(
         } else {
             None
         };
+        // The scalar cell still defines the fallback. Packing and rendering
+        // it is only necessary when neither tensorization path succeeded.
+        let source = match tensorized {
+            Some(source) => source,
+            None => emitter.finish_batched("main", &args, &returned, batch)?,
+        };
         for field in &mut inputs {
             batch_schema(&mut field.value, batch, true)?;
         }
         batch_schema(&mut output, batch, false)?;
-        tensorized.unwrap_or(mapped)
+        source
     } else {
         emitter.finish("main", &args, &returned)
     };
